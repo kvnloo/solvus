@@ -28,13 +28,21 @@ _GZIP_MAGIC = b"\x1f\x8b"
 _CRAM_MAGIC = b"CRAM"
 
 
+def is_cram_file(path: str) -> bool:
+    """Return True if path has CRAM magic bytes or a .cram suffix."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        head = b""
+    return head == _CRAM_MAGIC or path.lower().endswith(".cram")
+
+
 def open_alignment_pysam(path: str, ref_fasta: str):
     """Open a BAM or CRAM file via pysam, binding ref_fasta for CRAM decoding."""
     import pysam
 
-    with open(path, "rb") as f:
-        head = f.read(4)
-    if head == _CRAM_MAGIC or path.lower().endswith(".cram"):
+    if is_cram_file(path):
         return pysam.AlignmentFile(path, "rc", reference_filename=ref_fasta)
     return pysam.AlignmentFile(path, "rb")
 
@@ -142,15 +150,22 @@ def validate_bam_and_fasta(
 
     for label, p in [("tumor_bam", tumor_bam)] + ([("normal_bam", normal_bam)] if normal_bam else []):
         p_low = p.lower()
-        has_idx = any(os.path.isfile(cand) for cand in (
-            p + ".bai", p + ".csi", p + ".crai",
-            (p[:-4] + ".bai") if p_low.endswith(".bam") else "",
-            (p[:-4] + ".csi") if p_low.endswith(".bam") else "",
-            (p[:-5] + ".crai") if p_low.endswith(".cram") else "",
-            (p[:-5] + ".csi") if p_low.endswith(".cram") else "",
-        ) if cand)
-        if not has_idx:
-            raise InputMissingError(f"Missing alignment index (.bai/.csi/.crai) for {label}: {p}")
+        if is_cram_file(p):
+            cands = (
+                p + ".crai",
+                (p[:-5] + ".crai") if p_low.endswith(".cram") else "",
+            )
+            if not any(os.path.isfile(cand) for cand in cands if cand):
+                raise InputMissingError(f"Missing CRAM index (.crai) for {label}: {p}")
+        else:
+            cands = (
+                p + ".bai",
+                p + ".csi",
+                (p[:-4] + ".bai") if p_low.endswith(".bam") else "",
+                (p[:-4] + ".csi") if p_low.endswith(".bam") else "",
+            )
+            if not any(os.path.isfile(cand) for cand in cands if cand):
+                raise InputMissingError(f"Missing BAM index (.bai/.csi) for {label}: {p}")
 
     if getattr(_core, "HAVE_HTSLIB", False):
         try:
@@ -169,12 +184,14 @@ def validate_bam_and_fasta(
             pass
         with open_alignment_pysam(tumor_bam, ref_fasta) as tf:
             if not tf.has_index():
-                raise InputMissingError(f"Missing BAM index for {tumor_bam}")
+                kind = "CRAM" if is_cram_file(tumor_bam) else "BAM"
+                raise InputMissingError(f"Missing {kind} index for {tumor_bam}")
             contigs = [(str(c), int(l)) for c, l in zip(tf.references, tf.lengths)]
         if normal_bam:
             with open_alignment_pysam(normal_bam, ref_fasta) as nf:
                 if not nf.has_index():
-                    raise InputMissingError(f"Missing BAM index for {normal_bam}")
+                    kind = "CRAM" if is_cram_file(normal_bam) else "BAM"
+                    raise InputMissingError(f"Missing {kind} index for {normal_bam}")
     except (InputMissingError, CorruptInputError):
         raise
     except Exception as exc:

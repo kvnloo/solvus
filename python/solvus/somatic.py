@@ -19,6 +19,7 @@ from solvus._io import (
     atomic_write_json,
     build_vcf_v43,
     check_safe_out_dir,
+    is_cram_file,
     open_alignment_pysam,
     sanitize_json,
     validate_bam_and_fasta,
@@ -283,6 +284,8 @@ def _scan_somatic_pysam(
     ref = pysam.FastaFile(ref_fasta)
     tf = open_alignment_pysam(tumor_bam, ref_fasta)
     nf = open_alignment_pysam(normal_bam, ref_fasta) if normal_bam else None
+    tf_pileup_kw = {"multiple_iterators": False} if is_cram_file(tumor_bam) else {}
+    nf_pileup_kw = {"multiple_iterators": False} if (normal_bam and is_cram_file(normal_bam)) else {}
     try:
         for chrom, s0, e0, sid in intervals:
             rseq = ref.fetch(chrom, s0, e0).upper()
@@ -292,7 +295,7 @@ def _scan_somatic_pysam(
             nr = sum(1 for r in nf.fetch(chrom, s0, e0) if not (r.is_unmapped or r.is_secondary or r.is_supplementary or r.is_duplicate or r.is_qcfail) and r.mapping_quality >= 20) if nf else 0
             depth_bins.append((sid, chrom, s0, e0, tr, nr, gc, acgt))
 
-            for col in tf.pileup(chrom, s0, e0, truncate=True, stepper="nofilter", max_depth=10000, multiple_iterators=False):
+            for col in tf.pileup(chrom, s0, e0, truncate=True, stepper="nofilter", max_depth=10000, **tf_pileup_kw):
                 pos0 = col.reference_pos
                 if pos0 < s0 or pos0 - s0 >= len(rseq):
                     continue
@@ -327,7 +330,7 @@ def _scan_somatic_pysam(
                 ndp = 0
                 nalt = 0
                 if nf:
-                    for ncol in nf.pileup(chrom, pos0, pos0 + 1, truncate=True, stepper="nofilter", max_depth=10000, multiple_iterators=False):
+                    for ncol in nf.pileup(chrom, pos0, pos0 + 1, truncate=True, stepper="nofilter", max_depth=10000, **nf_pileup_kw):
                         for pr in ncol.pileups:
                             if pr.is_del or pr.is_refskip:
                                 continue
