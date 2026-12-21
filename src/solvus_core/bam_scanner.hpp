@@ -712,6 +712,12 @@ inline uint8_t bin_nm(int excess_nm, int aligned_len) noexcept {
     return 2;
 }
 
+inline void attach_cram_reference(samFile* fp, const std::string& ref_fasta) {
+    if (fp && !ref_fasta.empty() && hts_set_fai_filename(fp, ref_fasta.c_str()) != 0) {
+        throw std::runtime_error("Failed to attach reference FASTA for CRAM decoding: " + ref_fasta);
+    }
+}
+
 inline std::vector<std::pair<std::string, int64_t>> validate_and_list_contigs(
     const std::string& tumor_bam,
     const std::string& normal_bam,
@@ -724,6 +730,7 @@ inline std::vector<std::pair<std::string, int64_t>> validate_and_list_contigs(
     }
     SamFilePtr tf(sam_open(tumor_bam.c_str(), "r"));
     if (!tf) throw std::runtime_error("Failed to open tumor BAM: " + tumor_bam);
+    attach_cram_reference(tf.get(), ref_fasta);
     SamHdrPtr th(sam_hdr_read(tf.get()));
     if (!th || th->n_targets <= 0) throw std::runtime_error("Corrupt or empty tumor BAM header: " + tumor_bam);
     HtsIdxPtr ti(sam_index_load(tf.get(), tumor_bam.c_str()));
@@ -732,6 +739,7 @@ inline std::vector<std::pair<std::string, int64_t>> validate_and_list_contigs(
     if (!normal_bam.empty()) {
         SamFilePtr nf(sam_open(normal_bam.c_str(), "r"));
         if (!nf) throw std::runtime_error("Failed to open normal BAM: " + normal_bam);
+        attach_cram_reference(nf.get(), ref_fasta);
         SamHdrPtr nh(sam_hdr_read(nf.get()));
         if (!nh || nh->n_targets <= 0) throw std::runtime_error("Corrupt or empty normal BAM header: " + normal_bam);
         HtsIdxPtr ni(sam_index_load(nf.get(), normal_bam.c_str()));
@@ -1917,14 +1925,17 @@ struct ThreadHandles {
     void open(const std::string& tbam, const std::string& nbam, const std::string& ref) {
         tf.reset(sam_open(tbam.c_str(), "r"));
         if (!tf) throw std::runtime_error("Cannot open tumor BAM in worker");
+        attach_cram_reference(tf.get(), ref);
         th.reset(sam_hdr_read(tf.get()));
         ti.reset(sam_index_load(tf.get(), tbam.c_str()));
         if (!th || !ti) throw std::runtime_error("Cannot load tumor BAM index in worker");
         if (!nbam.empty()) {
             nf.reset(sam_open(nbam.c_str(), "r"));
-            nh.reset(nf ? sam_hdr_read(nf.get()) : nullptr);
-            ni.reset(nf ? sam_index_load(nf.get(), nbam.c_str()) : nullptr);
-            if (!nf || !nh || !ni) throw std::runtime_error("Cannot open normal BAM in worker");
+            if (!nf) throw std::runtime_error("Cannot open normal BAM in worker");
+            attach_cram_reference(nf.get(), ref);
+            nh.reset(sam_hdr_read(nf.get()));
+            ni.reset(sam_index_load(nf.get(), nbam.c_str()));
+            if (!nh || !ni) throw std::runtime_error("Cannot open normal BAM in worker");
         }
         fai.reset(fai_load_format(ref.c_str(), FAI_FASTA));
         if (!fai) throw std::runtime_error("Cannot open FASTA in worker");
