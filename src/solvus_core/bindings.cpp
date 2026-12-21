@@ -178,6 +178,10 @@ py::dict channel_to_dict(const solvus::ChannelModel& ch) {
     d["has_umi"] = ch.has_umi;
     d["duplex_detected"] = ch.duplex_detected;
     d["tumor_no_qual"] = ch.tumor_no_qual;
+    d["tumor_unmarked_dups"] = ch.tumor_unmarked_dups;
+    d["normal_unmarked_dups"] = ch.normal_unmarked_dups;
+    d["tumor_est_dup_rate"] = ch.tumor_est_dup_rate;
+    d["normal_est_dup_rate"] = ch.normal_est_dup_rate;
     d["cal_dup_pairs"] = ch.cal_dup_pairs;
     d["cal_ss_mols"] = ch.cal_ss_mols;
     d["end_err_mult"] = std::vector<double>(ch.end_err_mult.begin(), ch.end_err_mult.end());
@@ -406,7 +410,9 @@ py::dict py_scan_somatic_htslib(
     const std::string& normal_bam,
     const std::string& ref_fasta,
     const std::vector<std::tuple<std::string, int64_t, int64_t, int32_t>>& iv_tuples,
-    int threads
+    int threads,
+    const std::string& germline_vcf = "",
+    const std::string& pon_vcf = ""
 ) {
     std::vector<solvus::Interval> ivs;
     ivs.reserve(iv_tuples.size());
@@ -416,7 +422,7 @@ py::dict py_scan_somatic_htslib(
     solvus::ScanResult sr;
     {
         py::gil_scoped_release rel;
-        sr = solvus::scan_and_call_htslib(tumor_bam, normal_bam, ref_fasta, ivs, threads);
+        sr = solvus::scan_and_call_htslib(tumor_bam, normal_bam, ref_fasta, ivs, threads, germline_vcf, pon_vcf);
     }
 
     py::list calls;
@@ -488,7 +494,7 @@ py::dict py_scan_somatic_htslib(
     out["total_bp"] = sr.total_bp;
     out["converged"] = sr.converged;
     out["n_iter"] = sr.n_iter;
-    out["n_candidates_evaluated"] = static_cast<int64_t>(sr.candidates.size());
+    out["n_candidates_evaluated"] = sr.n_candidates_evaluated;
     return out;
 }
 
@@ -543,7 +549,8 @@ PYBIND11_MODULE(_core, m) {
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"));
     m.def("scan_somatic_htslib", &py_scan_somatic_htslib,
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
-          py::arg("intervals"), py::arg("threads") = 4);
+          py::arg("intervals"), py::arg("threads") = 4,
+          py::arg("germline_vcf") = "", py::arg("pon_vcf") = "");
     m.def("collapse_microhaplotypes_htslib", &py_collapse_microhaplotypes_htslib,
           py::arg("tumor_bam"), py::arg("normal_bam"), py::arg("ref_fasta"),
           py::arg("seg_chroms"), py::arg("het_seg"), py::arg("het_pos"),

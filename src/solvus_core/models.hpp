@@ -322,10 +322,22 @@ inline std::array<double, kVafGrid> make_vaf_logw(double a, double b) {
     return lw;
 }
 
+
+// Exact untruncated Negative Binomial log PMF:
+//   n_alt | t_alt ~ NegBin(r = t_alt + 0.5, p = T / (T + N)) under Poisson-Gamma(0.5, 0) Jeffreys prior.
+inline double log_negbin_pmf(int32_t k, double r, double p) noexcept {
+    if (k < 0 || r <= 0.0) return kNegInf;
+    const double pc = clamp_prob(p, 1e-12);
+    return std::lgamma(static_cast<double>(k) + r) - std::lgamma(r) - lgamma_int(k + 1)
+         + r * std::log(pc) + static_cast<double>(k) * std::log1p(-pc);
+}
+
 struct ChannelModel {
     std::array<double, 12> eps_f1r2{};
     std::array<double, 12> eps_f2r1{};
     std::array<double, 12> kappa_sub{};
+    // Optional normal-masked tumor-channel dispersion per directed substitution (0 = use kappa_sub).
+    std::array<double, 12> kappa_sub_tumor{};
     std::array<double, 12> eps_n{};
     std::array<double, 12> kappa_n{};
     // Log prior odds boost for orientation-biased damage channels per directed substitution (learned via EM)
@@ -357,6 +369,11 @@ struct ChannelModel {
 
     double bg_f1r2 = 0.5;
     double bg_fwd = 0.5;
+    // Library-wide callable-reference locus-geometry priors (Beta/Dirichlet method-of-moments)
+    double str_prior_p = 0.5;
+    double str_prior_t = 4.0;
+    std::array<double, 3> end_prior_p{0.0625, 0.1125, 0.825};
+    double end_prior_t = 4.0;
     double eps_ss = 0.002;
     double eps_dup = 1e-6;
     double kappa_dup = 1e5;
@@ -365,6 +382,10 @@ struct ChannelModel {
     bool has_umi = false;
     bool duplex_detected = false;
     bool tumor_no_qual = false;
+    bool tumor_unmarked_dups = false;
+    bool normal_unmarked_dups = false;
+    double tumor_est_dup_rate = 0.0;
+    double normal_est_dup_rate = 0.0;
     uint64_t cal_dup_pairs = 0;
     uint64_t cal_ss_mols = 0;
     uint64_t cal_disc_pairs = 0;
@@ -387,6 +408,8 @@ struct ChannelModel {
     double pi_art_end = 1e-7;
     double pi_art_shared = 5e-7;
     double pi_art_shared_indel = 5e-7;
+    double pi_art_shared_abs = 1e-8;
+    double pi_art_shared_abs_indel = 1e-8;
 
     ChannelModel() {
         eps_f1r2.fill(5e-4);
@@ -449,6 +472,16 @@ struct LocusCounts {
     int32_t t_alt_rev = 0;
     int32_t t_ref_fwd = 0;
     int32_t t_ref_rev = 0;
+    // Optional read-end-stratified (end_b: 0=0..3, 1=4..11, 2=>=12) single-strand counts (tumor + normal ref)
+    std::array<int32_t, 3> t_alt_fwd_e{};
+    std::array<int32_t, 3> t_alt_rev_e{};
+    std::array<int32_t, 3> t_ref_fwd_e{};
+    std::array<int32_t, 3> t_ref_rev_e{};
+    int32_t n_ref_fwd = 0;
+    int32_t n_ref_rev = 0;
+    std::array<int32_t, 3> n_ref_fwd_e{};
+    std::array<int32_t, 3> n_ref_rev_e{};
+    std::array<int32_t, 3> n_end_ref{};
 
     // 3-bin covariate histograms (SS + duplex combined)
     // bin 0 = severe artifact-prone, bin 1 = moderate, bin 2 = clean
@@ -473,6 +506,7 @@ struct LocusCounts {
     int32_t n_dp = 0;
     int32_t n_alt = 0;
     int32_t n_nearby_indel = 0;
+    double log_tn_loc = 0.0;  // Local callable-site expected log(td/nd) over td>0 && nd>0
 };
 
 struct LocusScore {
@@ -487,6 +521,7 @@ struct LocusScore {
     float post_strand = 0.0f;
     float post_end = 0.0f;
     float post_shared = 0.0f;
+    float post_shared_abs = 0.0f;
     FilterCode filter = FilterCode::LOW_EV;
 };
 
@@ -496,6 +531,7 @@ struct ChannelLogPriors {
     double lp_ghet = 0.0, lp_ghom = 0.0;
     double lp_art = 0.0, lp_or = 0.0, lp_str_snv = 0.0, lp_end_snv = 0.0;
     double lp_sh_snv = 0.0, lp_sh_ind = 0.0;
+    double lp_sh_abs_snv = 0.0, lp_sh_abs_ind = 0.0;
     double lp_ssd_snv = 0.0, lp_ssd_ind = 0.0;
     double lp_non_som_snv = 0.0, lp_non_som_ind = 0.0;
     std::array<double, 12> lp_of1{};
@@ -515,6 +551,8 @@ struct ChannelLogPriors {
         p.lp_end_snv = std::log(std::max(1e-12, ch.pi_art_end));
         p.lp_sh_snv = std::log(std::max(1e-12, ch.pi_art_shared));
         p.lp_sh_ind = std::log(std::max(1e-12, ch.pi_art_shared_indel));
+        p.lp_sh_abs_snv = std::log(std::max(1e-12, ch.pi_art_shared_abs));
+        p.lp_sh_abs_ind = std::log(std::max(1e-12, ch.pi_art_shared_abs_indel));
         p.lp_ssd_snv = std::log(std::max(1e-12, ch.pi_som * 0.5));
         p.lp_ssd_ind = std::log(std::max(1e-12, ch.pi_som_indel * 0.5));
         auto lp_non_som = [](double pi_s) noexcept { return std::log1p(-std::clamp(pi_s, 1e-12, 0.999999)); };
@@ -545,6 +583,24 @@ inline const std::array<double, kVafGrid>& vaf_lw_ghom() {
     return t;
 }
 
+// Symmetric tumor-only germline het VAF prior for allelic-imbalance minor BAF b_minor in (0, 0.5].
+// Uses total concentration 70.0 so b_minor = 0.50 reduces identically to vaf_lw_ghet_to() = Beta(35, 35).
+inline std::array<double, kVafGrid> make_sym_ghet_logw(double b_minor) {
+    constexpr double kGhetConc = 70.0; // Matches existing diploid Beta(35, 35) concentration (35 + 35).
+    const double b = std::min(0.5, clamp_prob(b_minor, 1e-6));
+    const auto lw1 = make_vaf_logw(kGhetConc * b, kGhetConc * (1.0 - b));
+    if (b >= 0.5 - 1e-9) return lw1;
+    const auto lw2 = make_vaf_logw(kGhetConc * (1.0 - b), kGhetConc * b);
+    std::array<double, kVafGrid> out{};
+    const double lhalf = std::log(0.5);
+    for (int i = 0; i < kVafGrid; ++i) {
+        out[i] = logsumexp2(lhalf + lw1[i], lhalf + lw2[i]);
+    }
+    const double z = logsumexp_arr(out.data(), kVafGrid);
+    for (int i = 0; i < kVafGrid; ++i) out[i] -= z;
+    return out;
+}
+
 // Per-locus cached likelihood terms invariant across EB-EM prior (pi_*, lw_som) updates.
 // Stores l_ss, l_dp, l_n_som separately to preserve exact left-to-right FP addition order.
 struct SomaticLocusCache {
@@ -565,7 +621,9 @@ struct SomaticLocusCache {
     double ll_ghom = 0.0;
     double ll_art_of1 = 0.0, ll_art_of2 = 0.0, ll_art_sf = 0.0, ll_art_sr = 0.0;
     double ll_art_end = 0.0, ll_art_clip = 0.0, ll_art_bq = 0.0, ll_art_mq = 0.0;
-    double ll_art_nm = 0.0, ll_art_multi = 0.0, ll_art_shared = kNegInf, ll_art_ss_dmg = kNegInf;
+    double ll_art_nm = 0.0, ll_art_multi = 0.0, ll_art_shared = kNegInf, ll_art_shared_abs = kNegInf, ll_art_ss_dmg = kNegInf;
+    double ll_art_all = kNegInf;
+    double ll_art_shared_abs_base = kNegInf;
     double max_art = kNegInf;
     // Covariate / multi-allelic differences retained for exact zero-lgamma tumor-only scoring in TiN pool.
     double d_of1 = 0.0, d_of2 = 0.0, d_sf = 0.0, d_sr = 0.0;
@@ -626,7 +684,10 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
         double rm = std::max(1.0, ch.rep_snv_mult[rb]);
         e_f1 = std::clamp(ch.eps_f1r2[si] * rm, 2.0e-5, 0.25);
         e_f2 = std::clamp(ch.eps_f2r1[si] * rm, 2.0e-5, 0.25);
-        kap = (rb == 0) ? ch.kappa_sub[si] : std::min(ch.kappa_sub[si], ch.rep_snv_kappa[rb]);
+        double kap_t = (ch.kappa_sub_tumor[si] > 0.0)
+            ? std::min(ch.kappa_sub[si], ch.kappa_sub_tumor[si])
+            : ch.kappa_sub[si];
+        kap = (rb == 0) ? kap_t : std::min(kap_t, ch.rep_snv_kappa[rb]);
         e_n = std::clamp(ch.eps_n[si] * std::sqrt(rm), 1e-4, 0.25);
         kap_n = std::min(ch.kappa_n[si], (rb == 0) ? ch.kappa_n[si] : std::max(40.0, ch.rep_snv_kappa[rb]));
     }
@@ -773,28 +834,95 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
         ? log_betabinom(c.t_alt_f1r2, n_alt_ss, 0.5, 12.0)
         : 0.0;
 
-    int32_t n_alt_str = c.t_alt_fwd + c.t_alt_rev;
-    double cov_strand_shared = (n_alt_str > 0)
-        ? log_betabinom(c.t_alt_fwd, n_alt_str, 2.0 + c.t_ref_fwd, 2.0 + c.t_ref_rev)
-        : 0.0;
-    double cov_strand_fwd = (n_alt_str > 0)
-        ? log_betabinom(c.t_alt_fwd, n_alt_str, 12.0, 0.5)
-        : 0.0;
-    double cov_strand_rev = (n_alt_str > 0)
-        ? log_betabinom(c.t_alt_fwd, n_alt_str, 0.5, 12.0)
-        : 0.0;
+    // Library-learned locus-geometry Beta-Binomial / Dirichlet-Multinomial model pooling tumor + normal reference reads
+    // for strand (read-end stratified) and read-end geometry (F1R2/F2R1 orient stays strictly tumor-ref-only!).
+    constexpr double kCovArtOdds = 24.0;
+    const double sp = clamp_prob(ch.str_prior_p, 1e-3);
+    const double st_c = std::max(0.05, ch.str_prior_t);
+    const double str_a0 = sp * st_c;
+    const int32_t k_fwd_str = std::max<int32_t>(0, c.t_alt_fwd);
+    const int32_t k_rev_str = std::max<int32_t>(0, c.t_alt_rev);
+    const int32_t r_fwd_t = std::max<int32_t>(0, c.t_ref_fwd);
+    const int32_t r_rev_t = std::max<int32_t>(0, c.t_ref_rev);
+    const int32_t r_fwd_n = std::max<int32_t>(0, c.n_ref_fwd);
+    const int32_t r_rev_n = std::max<int32_t>(0, c.n_ref_rev);
+    const int32_t s_af = c.t_alt_fwd_e[0] + c.t_alt_fwd_e[1] + c.t_alt_fwd_e[2];
+    const int32_t s_ar = c.t_alt_rev_e[0] + c.t_alt_rev_e[1] + c.t_alt_rev_e[2];
+    const int32_t s_rf = c.t_ref_fwd_e[0] + c.t_ref_fwd_e[1] + c.t_ref_fwd_e[2];
+    const int32_t s_rr = c.t_ref_rev_e[0] + c.t_ref_rev_e[1] + c.t_ref_rev_e[2];
+    const int32_t s_nrf = c.n_ref_fwd_e[0] + c.n_ref_fwd_e[1] + c.n_ref_fwd_e[2];
+    const int32_t s_nrr = c.n_ref_rev_e[0] + c.n_ref_rev_e[1] + c.n_ref_rev_e[2];
+    const bool use_end_str = (s_af == k_fwd_str && s_ar == k_rev_str && s_rf == r_fwd_t && s_rr == r_rev_t
+                              && s_nrf == r_fwd_n && s_nrr == r_rev_n && (s_af + s_ar) > 0);
+    double cov_strand_shared = 0.0;
+    double cov_strand_fwd = 0.0;
+    double cov_strand_rev = 0.0;
+    if (use_end_str) {
+        for (int eb = 0; eb < 3; ++eb) {
+            const int32_t kf = std::max<int32_t>(0, c.t_alt_fwd_e[eb]);
+            const int32_t kr = std::max<int32_t>(0, c.t_alt_rev_e[eb]);
+            const int32_t kt = kf + kr;
+            if (kt <= 0) continue;
+            // Two-level hierarchical cross-tube Beta prior: normal informs locus theta, bounded by cross-tube conc kTubeConc
+            // so asymmetric normal depth never overrides balanced tumor reference reads while rescuing zero-tumor-ref loci.
+            constexpr double kTubeConc = 8.0;
+            const double rf_t = static_cast<double>(std::max<int32_t>(0, c.t_ref_fwd_e[eb]));
+            const double rr_t = static_cast<double>(std::max<int32_t>(0, c.t_ref_rev_e[eb]));
+            const double rf_n = static_cast<double>(std::max<int32_t>(0, c.n_ref_fwd_e[eb]));
+            const double rr_n = static_cast<double>(std::max<int32_t>(0, c.n_ref_rev_e[eb]));
+            const double n_n = rf_n + rr_n;
+            const double p_n = (str_a0 + rf_n) / (st_c + n_n);
+            const double w_p = (kTubeConc * (st_c + n_n)) / (kTubeConc + st_c + n_n);
+            cov_strand_shared += log_betabinom(kf, kt, w_p * p_n + rf_t, w_p * (1.0 - p_n) + rr_t);
+            cov_strand_fwd += log_betabinom(kf, kt, 12.0, 0.5);
+            cov_strand_rev += log_betabinom(kf, kt, 0.5, 12.0);
+        }
+    } else {
+        const int32_t n_alt_str = k_fwd_str + k_rev_str;
+        if (n_alt_str > 0) {
+            constexpr double kTubeConc = 8.0;
+            const double n_n = static_cast<double>(r_fwd_n + r_rev_n);
+            const double p_n = (str_a0 + static_cast<double>(r_fwd_n)) / (st_c + n_n);
+            const double w_p = (kTubeConc * (st_c + n_n)) / (kTubeConc + st_c + n_n);
+            cov_strand_shared = log_betabinom(k_fwd_str, n_alt_str, w_p * p_n + r_fwd_t, w_p * (1.0 - p_n) + r_rev_t);
+            cov_strand_fwd = log_betabinom(k_fwd_str, n_alt_str, 12.0, 0.5);
+            cov_strand_rev = log_betabinom(k_fwd_str, n_alt_str, 0.5, 12.0);
+        }
+    }
 
+    // Factored read-end & soft-clip artifact models:
+    // H_som pools tumor + normal ref read-end counts with library-learned (p_end, t_end);
+    // H_art_end uses Binomial(bin 0+1 vs clean bin 2) * BetaBinom(bin 0 vs bin 1) so clean interior alt reads
+    // strictly falsify H_art_end while preserving full power on read-end traps.
+    const int32_t ea0 = std::max<int32_t>(0, c.end_alt[0]);
+    const int32_t ea1 = std::max<int32_t>(0, c.end_alt[1]);
+    const int32_t ea2 = std::max<int32_t>(0, c.end_alt[2]);
+    const int32_t er0 = std::max<int32_t>(0, c.end_ref[0]);
+    const int32_t er1 = std::max<int32_t>(0, c.end_ref[1]);
+    const int32_t er2 = std::max<int32_t>(0, c.end_ref[2]);
+    const double et_c = std::max(0.05, ch.end_prior_t);
+    const int32_t k_e01 = ea0 + ea1;
+    const int32_t k_etot = k_e01 + ea2;
     double cov_end_shared = log_dirmult3(
-        c.end_alt[0], c.end_alt[1], c.end_alt[2],
-        0.25 + c.end_ref[0], 0.45 + c.end_ref[1], 3.3 + c.end_ref[2]);
-    double cov_end_art = log_dirmult3(
-        c.end_alt[0], c.end_alt[1], c.end_alt[2], 6.5, 3.5, 0.25);
+        ea0, ea1, ea2,
+        std::max(1e-3, ch.end_prior_p[0]) * et_c + er0,
+        std::max(1e-3, ch.end_prior_p[1]) * et_c + er1,
+        std::max(1e-3, ch.end_prior_p[2]) * et_c + er2);
+    double cov_end_art = (k_etot > 0)
+        ? (log_binom_pmf(k_e01, k_etot, 10.0 / 10.25) + log_betabinom(ea0, k_e01, 6.5, 3.5))
+        : 0.0;
 
+    const int32_t ca0 = std::max<int32_t>(0, c.clip_alt[0]);
+    const int32_t ca1 = std::max<int32_t>(0, c.clip_alt[1]);
+    const int32_t ca2 = std::max<int32_t>(0, c.clip_alt[2]);
+    const int32_t k_c01 = ca0 + ca1;
+    const int32_t k_ctot = k_c01 + ca2;
     double cov_clip_shared = log_dirmult3(
-        c.clip_alt[0], c.clip_alt[1], c.clip_alt[2],
+        ca0, ca1, ca2,
         0.3 + c.clip_ref[0], 0.5 + c.clip_ref[1], 3.0 + c.clip_ref[2]);
-    double cov_clip_art = log_dirmult3(
-        c.clip_alt[0], c.clip_alt[1], c.clip_alt[2], 9.0, 1.5, 0.4);
+    double cov_clip_art = (k_ctot > 0)
+        ? (log_binom_pmf(k_c01, k_ctot, 10.5 / 10.9) + log_betabinom(ca0, k_c01, 9.0, 1.5))
+        : 0.0;
 
     double cov_bq_shared = log_dirmult3(
         c.bq_alt[0], c.bq_alt[1], c.bq_alt[2],
@@ -906,15 +1034,49 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
     out.ll_art_mq = ll_y_art_all + base_tail + out.d_mq;
     out.ll_art_nm = ll_y_art_all + base_tail + out.d_nm;
     out.ll_art_multi = ll_y_art_ss + base_tail + out.d_multi;
-    out.ll_art_shared = c.has_normal ? (ll_y_art_sh + base_tail) : kNegInf;
+    out.ll_art_all = ll_y_art_all + base_tail;
+    const double log_w_sh_norm = std::log(kCovArtOdds + 2.0);
+    const double d_str_sh_arr[3] = {
+        std::log(kCovArtOdds) - log_w_sh_norm,
+        out.d_sf - log_w_sh_norm,
+        out.d_sr - log_w_sh_norm
+    };
+    const double d_str_sh = logsumexp_arr(d_str_sh_arr, 3);
+    out.ll_art_shared = c.has_normal ? (ll_y_art_sh + base_tail + d_str_sh) : out.ll_art_all;
+    if (c.has_normal && c.n_dp > 0) {
+        const double mu_loc = std::isfinite(c.log_tn_loc) ? c.log_tn_loc : 0.0;
+        const double p_tn = (mu_loc >= 0.0)
+            ? (1.0 / (1.0 + std::exp(-mu_loc)))
+            : (std::exp(mu_loc) / (1.0 + std::exp(mu_loc)));
+        const double l_n_abs = log_negbin_pmf(n_alt_shared, static_cast<double>(t_alt_tot) + 0.5, p_tn);
+        out.ll_art_shared_abs_base = (ll_y_art_all - n_ll_null) + base_tail + d_str_sh;
+        out.ll_art_shared_abs = (ll_y_art_all - n_ll_null) + l_n_abs + base_tail + d_str_sh;
+    } else {
+        out.ll_art_shared_abs_base = kNegInf;
+        out.ll_art_shared_abs = kNegInf;
+    }
     out.ll_art_ss_dmg = (c.t_n_dup_tot > 0) ? (ll_y_art_ss + base_tail + out.d_disc) : kNegInf;
 
     double max_art = out.ll_art_of1;
     for (double v : {out.ll_art_of2, out.ll_art_sf, out.ll_art_sr, out.ll_art_end, out.ll_art_clip,
-                     out.ll_art_bq, out.ll_art_mq, out.ll_art_nm, out.ll_art_multi, out.ll_art_shared, out.ll_art_ss_dmg}) {
+                     out.ll_art_bq, out.ll_art_mq, out.ll_art_nm, out.ll_art_multi,
+                     out.ll_art_shared, out.ll_art_shared_abs, out.ll_art_ss_dmg}) {
         if (v > max_art) max_art = v;
     }
     out.max_art = max_art;
+}
+
+// Re-evaluate tumor-only germline het log-likelihood under a segment-specific symmetric BAF prior (zero lgamma calls).
+inline double eval_to_ll_ghet_from_cache(
+    const SomaticLocusCache& ca,
+    const std::array<double, kVafGrid>& lw_ghet
+) noexcept {
+    if (!ca.valid) return kNegInf;
+    std::array<double, kVafGrid> buf{};
+    for (int i = 0; i < kVafGrid; ++i) {
+        buf[i] = lw_ghet[i] + ca.l_ss[i] + ca.l_dp[i];
+    }
+    return logsumexp_arr(buf.data(), kVafGrid) + ca.base_tail;
 }
 
 inline void update_cache_tin(const LocusCounts& c, const ChannelModel& ch, SomaticLocusCache& out) {
@@ -931,23 +1093,35 @@ inline void update_cache_tin(const LocusCounts& c, const ChannelModel& ch, Somat
     }
 }
 
-inline LocusScore score_from_cache(
-    const SomaticLocusCache& ca,
+// Optional per-locus Bayesian prior override for tumor-only population-AF (Hardy-Weinberg) and PON scoring.
+struct LocusPriorOverride {
+    bool active = false;
+    bool in_pon = false;
+    double lp_null = 0.0;
+    double lp_ghet = 0.0;
+    double lp_ghom = 0.0;
+    double lp_sh = 0.0;
+};
+
+template <typename CacheLike>
+inline LocusScore score_from_cache_impl(
+    const CacheLike& ca,
+    const double* l_dp_p,
+    const double* l_ns_p,
+    bool is_indel,
+    int si,
     const std::array<double, kVafGrid>& lw_som,
     const ChannelLogPriors& pr,
-    double* out_vaf_post = nullptr
+    double* out_vaf_post = nullptr,
+    const LocusPriorOverride* loc_pr = nullptr
 ) noexcept {
     LocusScore out;
     out.vaf_hat = ca.vaf_hat;
-    if (!ca.valid) {
-        out.log_bf = -50.0;
-        out.post = 0.0;
-        out.filter = FilterCode::LOW_EV;
-        return out;
-    }
     std::array<double, kVafGrid> buf_som{};
     for (int i = 0; i < kVafGrid; ++i) {
-        buf_som[i] = lw_som[i] + ca.l_ss[i] + ca.l_dp[i] + ca.l_n_som[i];
+        const double ld = l_dp_p ? l_dp_p[i] : 0.0;
+        const double ln = l_ns_p ? l_ns_p[i] : ca.n_ll_null;
+        buf_som[i] = lw_som[i] + ca.l_ss[i] + ld + ln;
     }
     double ll_y_som = logsumexp_arr(buf_som.data(), kVafGrid);
     if (out_vaf_post) {
@@ -957,21 +1131,30 @@ inline LocusScore score_from_cache(
     }
     double ll_som = ll_y_som + ca.base_tail;
 
-    double lp_null = ca.is_indel ? pr.lp_null_ind : pr.lp_null_snv;
-    double lp_som = ca.is_indel ? pr.lp_som_ind : pr.lp_som_snv;
-    double lp_str = ca.is_indel ? pr.lp_art : pr.lp_str_snv;
-    double lp_end = ca.is_indel ? pr.lp_art : pr.lp_end_snv;
-    double lp_of1 = ca.is_indel ? pr.lp_art : pr.lp_of1[ca.si];
-    double lp_of2 = ca.is_indel ? pr.lp_art : pr.lp_of2[ca.si];
-    double lp_sh = ca.is_indel ? pr.lp_sh_ind : pr.lp_sh_snv;
-    double lp_ssd = ca.is_indel ? pr.lp_ssd_ind : pr.lp_ssd_snv;
-    double lp_non_som = ca.is_indel ? pr.lp_non_som_ind : pr.lp_non_som_snv;
+    double lp_null = is_indel ? pr.lp_null_ind : pr.lp_null_snv;
+    double lp_som = is_indel ? pr.lp_som_ind : pr.lp_som_snv;
+    double lp_ghet = pr.lp_ghet;
+    double lp_ghom = pr.lp_ghom;
+    double lp_str = is_indel ? pr.lp_art : pr.lp_str_snv;
+    double lp_end = is_indel ? pr.lp_art : pr.lp_end_snv;
+    double lp_of1 = is_indel ? pr.lp_art : pr.lp_of1[si];
+    double lp_of2 = is_indel ? pr.lp_art : pr.lp_of2[si];
+    double lp_sh = is_indel ? pr.lp_sh_ind : pr.lp_sh_snv;
+    double lp_sh_abs = is_indel ? pr.lp_sh_abs_ind : pr.lp_sh_abs_snv;
+    double lp_ssd = is_indel ? pr.lp_ssd_ind : pr.lp_ssd_snv;
+    double lp_non_som = is_indel ? pr.lp_non_som_ind : pr.lp_non_som_snv;
+    if (loc_pr != nullptr && loc_pr->active) {
+        lp_null = loc_pr->lp_null;
+        lp_ghet = loc_pr->lp_ghet;
+        lp_ghom = loc_pr->lp_ghom;
+        if (loc_pr->in_pon) lp_sh = loc_pr->lp_sh;
+    }
 
-    const double unnorm[16] = {
+    const double unnorm[17] = {
         lp_som + ll_som,
         lp_null + ca.ll_null,
-        pr.lp_ghet + ca.ll_ghet,
-        pr.lp_ghom + ca.ll_ghom,
+        lp_ghet + ca.ll_ghet,
+        lp_ghom + ca.ll_ghom,
         lp_of1 + ca.ll_art_of1,
         lp_of2 + ca.ll_art_of2,
         lp_str + ca.ll_art_sf,
@@ -984,8 +1167,9 @@ inline LocusScore score_from_cache(
         pr.lp_art + ca.ll_art_multi,
         lp_sh + ca.ll_art_shared,
         lp_ssd + ca.ll_art_ss_dmg,
+        lp_sh_abs + ca.ll_art_shared_abs,
     };
-    static constexpr FilterCode codes[16] = {
+    static constexpr FilterCode codes[17] = {
         FilterCode::PASS,
         FilterCode::LOW_EV,
         FilterCode::GERMLINE,
@@ -1002,15 +1186,16 @@ inline LocusScore score_from_cache(
         FilterCode::ARTIFACT_MULTI,
         FilterCode::ARTIFACT_SHARED,
         FilterCode::ARTIFACT_DUP,
+        FilterCode::ARTIFACT_SHARED,
     };
 
-    double logZ = logsumexp_arr(unnorm, 16);
-    double log_non_som = logsumexp_arr(unnorm + 1, 15);
+    double logZ = logsumexp_arr(unnorm, 17);
+    double log_non_som = logsumexp_arr(unnorm + 1, 16);
     double post = std::isfinite(logZ) ? std::exp(std::clamp(unnorm[0] - logZ, -700.0, 0.0)) : 0.0;
 
     int best_i = 0;
     double best_v = unnorm[0];
-    for (int i = 1; i < 16; ++i) {
+    for (int i = 1; i < 17; ++i) {
         if (unnorm[i] > best_v) {
             best_v = unnorm[i];
             best_i = i;
@@ -1018,7 +1203,7 @@ inline LocusScore score_from_cache(
     }
     if (best_i == 0 && post < 0.5) {
         int bi2 = 1;
-        for (int i = 2; i < 16; ++i) {
+        for (int i = 2; i < 17; ++i) {
             if (unnorm[i] > unnorm[bi2]) bi2 = i;
         }
         best_i = bi2;
@@ -1036,9 +1221,28 @@ inline LocusScore score_from_cache(
         out.post_strand = static_cast<float>(std::exp(std::clamp(logsumexp2(unnorm[6], unnorm[7]) - logZ, -700.0, 0.0)));
         out.post_end = static_cast<float>(std::exp(std::clamp(unnorm[8] - logZ, -700.0, 0.0)));
         out.post_shared = static_cast<float>(std::exp(std::clamp(unnorm[14] - logZ, -700.0, 0.0)));
+        out.post_shared_abs = static_cast<float>(std::exp(std::clamp(unnorm[16] - logZ, -700.0, 0.0)));
     }
     out.filter = (post >= 0.5) ? FilterCode::PASS : codes[best_i];
     return out;
+}
+
+inline LocusScore score_from_cache(
+    const SomaticLocusCache& ca,
+    const std::array<double, kVafGrid>& lw_som,
+    const ChannelLogPriors& pr,
+    double* out_vaf_post = nullptr,
+    const LocusPriorOverride* loc_pr = nullptr
+) noexcept {
+    if (!ca.valid) {
+        LocusScore out;
+        out.vaf_hat = ca.vaf_hat;
+        out.log_bf = -50.0;
+        out.post = 0.0;
+        out.filter = FilterCode::LOW_EV;
+        return out;
+    }
+    return score_from_cache_impl(ca, ca.l_dp.data(), ca.l_n_som.data(), ca.is_indel, ca.si, lw_som, pr, out_vaf_post, loc_pr);
 }
 
 // Fast exact tumor-only log-likelihoods (ll_som, ll_null, ll_art) from an existing SomaticLocusCache (zero lgamma calls).
@@ -1089,6 +1293,470 @@ inline LocusScore score_somatic_locus(const LocusCounts& c, const ChannelModel& 
     build_somatic_cache(c, ch, ca);
     ChannelLogPriors pr = ChannelLogPriors::from(ch);
     return score_from_cache(ca, ch.lw_som, pr, out_vaf_post);
+}
+
+// Canonical log-spaced somatic VAF mean nodes shared by BMA VAF priors and calibration templates.
+inline constexpr std::array<double, 9> kVafMuGrid = {
+    0.005, 0.012, 0.025, 0.05, 0.10, 0.18, 0.30, 0.48, 0.70
+};
+
+// Shared 145-model Hierarchical-Bayes (D2c 2-component q-marginalized BMA) somatic VAF prior grid.
+// Every q in {0.25, 0.50, 0.75, 1.00} is a convex mixture (1-q)*w_0 + q*w_m, so the extreme points of
+// the 145-model convex hull are exactly the 37 base models (m = 0 plus q = 1.00).
+struct BmaVafGrid {
+    static constexpr int kNumMu = static_cast<int>(kVafMuGrid.size());  // Number of log-spaced mean nodes in the BMA Beta VAF-prior grid.
+    static constexpr int kNumConc = 4;                                  // Number of log-spaced concentration nodes in the BMA Beta VAF-prior grid.
+    static constexpr int kNumQ = 4;                                     // Canonical Uniform(0,1) mixing fractions q for (1-q)*Beta(0.7,1.4) + q*Beta(a_m,b_m).
+    static constexpr int kNumVafModels = 1 + kNumMu * kNumConc * kNumQ; // Baseline Beta(0.7,1.4) plus 2-component clonal-peak + subclonal-tail grid (145).
+    static constexpr int kNumBaseModels = 1 + kNumMu * kNumConc;        // Extreme-point count of the 145-model convex hull (37).
+    static constexpr std::array<double, kNumConc> kVafConcGrid = {
+        2.5, 6.0, 15.0, 40.0
+    };
+    static constexpr std::array<double, kNumQ> kVafQGrid = {
+        0.25, 0.50, 0.75, 1.00
+    };
+    // Unit-information conjugate prior weight (dim = 2 for Beta alpha, beta).
+    static constexpr double kVafPriorInfo = 2.0;
+
+    std::array<std::array<double, kVafGrid>, kNumVafModels> lw_models{};
+    std::array<std::array<double, kVafGrid>, kNumVafModels> w_models{};
+    std::array<double, kNumVafModels> log_p0{};
+    std::array<int, kNumBaseModels> base_idx{};
+
+    BmaVafGrid() {
+        lw_models[0] = make_vaf_logw(0.7, 1.4);
+        std::array<double, kVafGrid> w0{};
+        for (int g = 0; g < kVafGrid; ++g) w0[g] = std::exp(lw_models[0][g]);
+        w_models[0] = w0;
+        base_idx[0] = 0;
+        int mi = 1;
+        int bi = 1;
+        for (int imu = 0; imu < kNumMu; ++imu) {
+            for (int ic = 0; ic < kNumConc; ++ic) {
+                double a_m = kVafMuGrid[imu] * kVafConcGrid[ic];
+                double b_m = (1.0 - kVafMuGrid[imu]) * kVafConcGrid[ic];
+                auto lwm = make_vaf_logw(a_m, b_m);
+                for (int iq = 0; iq < kNumQ; ++iq) {
+                    const double q = kVafQGrid[iq];
+                    for (int g = 0; g < kVafGrid; ++g) {
+                        const double wg = (1.0 - q) * w0[g] + q * std::exp(lwm[g]);
+                        w_models[mi][g] = wg;
+                        lw_models[mi][g] = std::log((wg > 1e-300) ? wg : 1e-300);
+                    }
+                    if (iq == kNumQ - 1) base_idx[bi++] = mi;
+                    ++mi;
+                }
+            }
+        }
+        for (int m = 0; m < kNumVafModels; ++m) {
+            double kl = 0.0;
+            for (int g = 0; g < kVafGrid; ++g) {
+                kl += w_models[0][g] * (lw_models[0][g] - lw_models[m][g]);
+            }
+            log_p0[m] = -kVafPriorInfo * ((kl > 0.0) ? kl : 0.0) - (m > 0 ? std::log(static_cast<double>(kNumQ)) : 0.0);
+        }
+    }
+};
+
+inline const BmaVafGrid& bma_vaf_grid() {
+    static const BmaVafGrid g;
+    return g;
+}
+
+// Shared symmetric tumor-only germline BAF templates covering diploid (0.50) through deep LOH (0.17).
+struct SymBafTemplates {
+    static constexpr int kNumSymBaf = 6;  // Exact kVafPts minor-BAF nodes covering diploid (0.50) through deep LOH (0.17).
+    static constexpr std::array<double, kNumSymBaf> kSymBafGrid = {0.50, 0.42, 0.35, 0.28, 0.22, 0.17};
+    std::array<std::array<double, kVafGrid>, kNumSymBaf> lw_baf{};
+    SymBafTemplates() {
+        for (int m = 0; m < kNumSymBaf; ++m) lw_baf[m] = make_sym_ghet_logw(kSymBafGrid[m]);
+    }
+};
+
+inline const SymBafTemplates& sym_baf_templates() {
+    static const SymBafTemplates t;
+    return t;
+}
+
+// Exact, unconditionally sound per-VAF-node upper bound on l_n_som[g] across all tin in [0, 0.25].
+// Proof: For fixed (k, n, kn > 0), f(p) = log_betabinom(k, n, kn*p, kn*(1-p)) equals
+// const + sum_{j=0}^{k-1} log(kn*p + j) + sum_{j=0}^{n-k-1} log(kn*(1-p) + j) (and k*log(p) + (n-k)*log(1-p)
+// in the Binomial limit kn > 1e12), so f''(p) < 0 everywhere on (0, 1) (strictly concave).
+// For k == 0, f(p, kn) = sum_{j=0}^{n-1} log(1 - kn*p/(kn+j)) is strictly decreasing in both p and kn >= kap_n,
+// so n_ll_null is the exact global maximum. For k > 0, golden-section search isolates the unique peak p* in [a, b]
+// with interior point m in (a, b), and concavity unconditionally bounds max_{p in [a, b]} f(p) by the extrapolated
+// secant lines through (a, m) and (m, b) with zero arbitrary tolerance constant.
+inline void fill_normal_tin_ll_bounds(
+    int32_t n_alt,
+    int32_t n_dp,
+    double e_n,
+    double kap_n,
+    double n_ll_null,
+    double* out_ub
+) noexcept {
+    if (n_dp <= 0) {
+        for (int g = 0; g < kVafGrid; ++g) out_ub[g] = 0.0;
+        return;
+    }
+    if (n_alt <= 0) {
+        for (int g = 0; g < kVafGrid; ++g) out_ub[g] = n_ll_null;
+        return;
+    }
+    const double kn = (kap_n > 250.0) ? kap_n : 250.0;
+    // Guard against IEEE-754 lgamma(kn + n) - lgamma(kn) cancellation jitter when kn > 1e8
+    // without triggering log_betabinom's exact Binomial-limit branch (ab > 1e12 && ab > 1e8 * n).
+    if (kn > 1.0e8 && !(kn > 1.0e12 && kn > 1.0e8 * static_cast<double>(n_dp))) {
+        for (int g = 0; g < kVafGrid; ++g) out_ub[g] = 0.0;
+        return;
+    }
+    const double lo = clamp_prob(e_n, 1e-6);
+    const double hi_max = clamp_prob(e_n + 0.25 * kVafPts[kVafGrid - 1], 1e-6);
+    auto eval = [&](double p) noexcept {
+        return log_betabinom(n_alt, n_dp, kn * p, kn * (1.0 - p));
+    };
+    const double vlo = eval(lo);
+    double p_left_bracket = lo;
+    double v_star = (vlo > n_ll_null) ? vlo : n_ll_null;
+    if (hi_max > lo) {
+        const double inv_phi = 0.5 * (std::sqrt(5.0) - 1.0);
+        double a = lo, b = hi_max;
+        double fa = vlo;
+        double fb = eval(b);
+        double c = b - inv_phi * (b - a);
+        double d = a + inv_phi * (b - a);
+        double fc = eval(c);
+        double fd = eval(d);
+        for (int it = 0; it < 16; ++it) {
+            if (fc < fd) {
+                a = c; fa = fc;
+                c = d; fc = fd;
+                d = a + inv_phi * (b - a);
+                fd = eval(d);
+            } else {
+                b = d; fb = fd;
+                d = c; fd = fc;
+                c = b - inv_phi * (b - a);
+                fc = eval(c);
+            }
+        }
+        p_left_bracket = a;
+        const double m = (fc >= fd) ? c : d;
+        const double fm = (fc >= fd) ? fc : fd;
+        double ub = (fa > fb) ? fa : fb;
+        if (fm > ub) ub = fm;
+        if (b > m && m > a) {
+            // Concave secant upper bound on [a, m] via line through (m, b) and on [m, b] via line through (a, m).
+            const double s_l = (fm - fb) / (b - m);
+            const double s_r = (fm - fa) / (m - a);
+            const double ub_l = fm + ((s_l > 0.0) ? (s_l * (m - a)) : 0.0);
+            const double ub_r = fm + ((s_r > 0.0) ? (s_r * (b - m)) : 0.0);
+            if (ub_l > ub) ub = ub_l;
+            if (ub_r > ub) ub = ub_r;
+        } else {
+            // Degenerate FP bracket: log probability is strictly <= 0.0.
+            ub = 0.0;
+        }
+        if (!std::isfinite(ub) || ub > 0.0) ub = 0.0;
+        if (ub > v_star) v_star = ub;
+    }
+    // For any g with hi_g <= p_left_bracket <= p*, f is strictly increasing on [lo, hi_g], so max is at hi_g.
+    for (int g = 0; g < kVafGrid; ++g) {
+        const double hi_g = clamp_prob(e_n + 0.25 * kVafPts[g], 1e-6);
+        if (hi_g <= p_left_bracket) {
+            double vg = eval(hi_g);
+            double best_g = (n_ll_null > vlo) ? n_ll_null : vlo;
+            if (vg > best_g) best_g = vg;
+            out_ub[g] = best_g;
+        } else {
+            out_ub[g] = v_star;
+        }
+    }
+}
+
+// Exact mathematical upper bound on somatic posterior across the entire reachable
+// TiN (tin in [0, 0.25]), EB-EM (pi_*, 145-model D2c BMA simplex lw_som, pi_sh_abs >= 1e-8),
+// and tumor-only symmetric germline BAF simplex domain (for loci without LocusPriorOverride).
+inline double somatic_post_upper_bound(
+    const LocusCounts& c,
+    const SomaticLocusCache& ca,
+    const ChannelModel& ch,
+    const BmaVafGrid& bma
+) noexcept {
+    if (!ca.valid) return 0.0;
+    // Exact domain bounds matching scan_and_call_htslib EB-EM updates.
+    constexpr double kPiSomHi = 2.0e-3;      // Upper bound of pi_som / pi_som_indel in EB-EM.
+    constexpr double kPiArtLo = 1.0e-7;      // Lower bound of pi_art_orient/strand/end in EB-EM.
+    constexpr double kPiArtShLo = 5.0e-7;    // Lower bound of pi_art_shared / pi_art_shared_indel in EB-EM.
+
+    double ln_ub[kVafGrid];
+    if (c.has_normal) {
+        fill_normal_tin_ll_bounds(c.n_alt, c.n_dp, ca.e_n, ca.kap_n, ca.n_ll_null, ln_ub);
+    } else {
+        for (int g = 0; g < kVafGrid; ++g) ln_ub[g] = 0.0;
+    }
+    double l_ub[kVafGrid];
+    for (int g = 0; g < kVafGrid; ++g) {
+        l_ub[g] = ca.l_ss[g] + ca.l_dp[g] + ln_ub[g];
+    }
+    // Since exp(ll_y_som) is linear in the BMA model weights w_m, its global maximum over the 145-model
+    // simplex is attained at one of the 37 extreme points (m = 0 or q = 1.00).
+    double ll_y_som_ub = kNegInf;
+    for (int bi = 0; bi < BmaVafGrid::kNumBaseModels; ++bi) {
+        const int m = bma.base_idx[bi];
+        double buf[kVafGrid];
+        for (int g = 0; g < kVafGrid; ++g) buf[g] = bma.lw_models[m][g] + l_ub[g];
+        double v = logsumexp_arr(buf, kVafGrid);
+        if (v > ll_y_som_ub) ll_y_som_ub = v;
+    }
+    const double ll_som_ub = ll_y_som_ub + ca.base_tail;
+
+    const double p_null_lo = 1.0 - kPiSomHi - ch.pi_germ_het - ch.pi_germ_hom;
+    const double lp_null_lo = std::log((p_null_lo > 1e-6) ? p_null_lo : 1e-6);
+    const double lp_som_hi = std::log(kPiSomHi);
+    const double lp_ghet = std::log((ch.pi_germ_het > 1e-12) ? ch.pi_germ_het : 1e-12);
+    const double lp_ghom = std::log((ch.pi_germ_hom > 1e-12) ? ch.pi_germ_hom : 1e-12);
+    const double lp_art = std::log((ch.pi_art_base > 1e-12) ? ch.pi_art_base : 1e-12);
+    const double lp_art_lo = std::log(kPiArtLo);
+    const double lp_sh_lo = std::log(kPiArtShLo);
+    const double lp_of1_lo = ca.is_indel ? lp_art
+        : ((ch.log_prior_orient_f1r2[ca.si] > lp_art_lo) ? ch.log_prior_orient_f1r2[ca.si] : lp_art_lo);
+    const double lp_of2_lo = ca.is_indel ? lp_art
+        : ((ch.log_prior_orient_f2r1[ca.si] > lp_art_lo) ? ch.log_prior_orient_f2r1[ca.si] : lp_art_lo);
+    const double lp_str_lo = ca.is_indel ? lp_art : lp_art_lo;
+    const double lp_end_lo = ca.is_indel ? lp_art : lp_art_lo;
+
+    // In tumor-only mode, ll_ghet is later replaced by a convex combination of SymBafTemplates;
+    // the exact minimum over all 6 templates is a sound lower bound on ll_ghet.
+    double ll_ghet_lo = ca.ll_ghet;
+    if (!c.has_normal) {
+        const auto& sbt = sym_baf_templates();
+        for (int m = 0; m < SymBafTemplates::kNumSymBaf; ++m) {
+            double vm = eval_to_ll_ghet_from_cache(ca, sbt.lw_baf[m]);
+            if (vm < ll_ghet_lo) ll_ghet_lo = vm;
+        }
+    }
+
+    // Note: H_shared_abs (17th hypothesis, pi_art_shared_abs >= 1e-8) depends on global mu_ltn_loc finalized
+    // after all chunks finish; omitting it from l_base strictly lowers l_base and thus keeps p_som_ub sound.
+    double l_base = lp_null_lo + ca.ll_null;
+    const double cands[13] = {
+        lp_ghet + ll_ghet_lo,
+        lp_ghom + ca.ll_ghom,
+        lp_of1_lo + ca.ll_art_of1,
+        lp_of2_lo + ca.ll_art_of2,
+        lp_str_lo + ca.ll_art_sf,
+        lp_str_lo + ca.ll_art_sr,
+        lp_end_lo + ca.ll_art_end,
+        lp_art + ca.ll_art_clip,
+        lp_art + ca.ll_art_bq,
+        lp_art + ca.ll_art_mq,
+        lp_art + ca.ll_art_nm,
+        lp_art + ca.ll_art_multi,
+        lp_sh_lo + ca.ll_art_shared,
+    };
+    for (double v : cands) {
+        if (v > l_base) l_base = v;
+    }
+    if (!std::isfinite(l_base)) return 1.0;
+    const double d = (lp_som_hi + ll_som_ub) - l_base;
+    if (d >= 0.0) return 1.0 / (1.0 + std::exp(-d));
+    const double ed = std::exp(d);
+    return ed / (1.0 + ed);
+}
+
+// Compact EB-EM-only locus representation (176 B vs ~1,600 B for CandidateCall + SomaticLocusCache).
+// Used strictly for EB-eligible loci whose worst-case somatic posterior is provably below the
+// output emission floor (post < 0.05), with all non-somatic terms kept in exact IEEE-754 double.
+struct CompactEbSite {
+    double u_fixed = kNegInf;   // Paired: logsumexp(ghet, ghom, clip, bq, mq, nm, multi) - ll_null; TO: ghet folded post-BAF.
+    double d_som_max = kNegInf; // max_g(l_ss[g] + l_n_som[g]) + base_tail - ll_null
+    double d_of1 = kNegInf;     // ll_art_of1 - ll_null
+    double d_of2 = kNegInf;     // ll_art_of2 - ll_null
+    double d_str = kNegInf;     // logsumexp2(ll_art_sf, ll_art_sr) - ll_null
+    double d_end = kNegInf;     // ll_art_end - ll_null
+    double d_sh = kNegInf;      // ll_art_shared - ll_null
+    double d_sh_abs = kNegInf;  // Initially ll_art_shared_abs_base - ll_null; finalized with log_negbin_pmf(n_alt, t_alt+0.5, p_tn).
+    float d_som[kVafGrid]{};    // (l_ss[g] + l_n_som[g] + base_tail - ll_null) - d_som_max (<= 0)
+    uint16_t n_alt = 0;         // Normal alt count for exact TiN and H_shared_abs finalization
+    uint16_t n_dp = 0;          // Normal depth for exact TiN and H_shared_abs finalization
+    uint16_t t_alt = 0;         // Tumor alt count for exact H_shared_abs finalization
+    uint16_t td = 0;            // Tumor depth for exact indel detection probability if post >= 1e-4
+    uint8_t si = 0;             // Substitution index 0..11
+    uint8_t flags = 0;          // bit0: is_indel, bit1: is_del, bit2: has_normal, bit3: sh_elig
+    uint16_t pad = 0;
+};
+
+inline void make_compact_eb_site(
+    const LocusCounts& c,
+    const SomaticLocusCache& ca,
+    const ChannelLogPriors& pr0,
+    int32_t t_alt,
+    int32_t td,
+    bool sh_elig,
+    bool defer_to_ghet,
+    CompactEbSite& out
+) noexcept {
+    const double ll0 = ca.ll_null;
+    const double fixed_terms[7] = {
+        defer_to_ghet ? kNegInf : (pr0.lp_ghet + (ca.ll_ghet - ll0)),
+        pr0.lp_ghom + (ca.ll_ghom - ll0),
+        pr0.lp_art  + (ca.ll_art_clip - ll0),
+        pr0.lp_art  + (ca.ll_art_bq - ll0),
+        pr0.lp_art  + (ca.ll_art_mq - ll0),
+        pr0.lp_art  + (ca.ll_art_nm - ll0),
+        pr0.lp_art  + (ca.ll_art_multi - ll0),
+    };
+    out.u_fixed = logsumexp_arr(fixed_terms, 7);
+    out.d_of1 = ca.ll_art_of1 - ll0;
+    out.d_of2 = ca.ll_art_of2 - ll0;
+    out.d_str = logsumexp2(ca.ll_art_sf - ll0, ca.ll_art_sr - ll0);
+    out.d_end = ca.ll_art_end - ll0;
+    out.d_sh = std::isfinite(ca.ll_art_shared) ? (ca.ll_art_shared - ll0) : kNegInf;
+    out.d_sh_abs = std::isfinite(ca.ll_art_shared_abs_base) ? (ca.ll_art_shared_abs_base - ll0) : kNegInf;
+
+    double raw[kVafGrid];
+    double mx = kNegInf;
+    for (int g = 0; g < kVafGrid; ++g) {
+        double v = (ca.l_ss[g] + ca.l_dp[g] + ca.l_n_som[g]) + ca.base_tail - ll0;
+        raw[g] = v;
+        if (v > mx) mx = v;
+    }
+    out.d_som_max = mx;
+    for (int g = 0; g < kVafGrid; ++g) {
+        double df = std::isfinite(mx) ? (raw[g] - mx) : -1e30;
+        out.d_som[g] = static_cast<float>(df);
+    }
+    out.n_alt = static_cast<uint16_t>(c.n_alt);
+    out.n_dp = static_cast<uint16_t>(c.n_dp);
+    out.t_alt = static_cast<uint16_t>(t_alt);
+    out.td = static_cast<uint16_t>(td);
+    out.si = static_cast<uint8_t>(ca.si);
+    out.flags = static_cast<uint8_t>(
+        (c.is_indel ? 1u : 0u) |
+        (c.is_del ? 2u : 0u) |
+        (c.has_normal ? 4u : 0u) |
+        (sh_elig ? 8u : 0u)
+    );
+    out.pad = 0;
+}
+
+inline void finalize_compact_eb_sh_abs(CompactEbSite& e, double p_tn) noexcept {
+    if ((e.flags & 4u) == 0u || e.n_dp == 0 || !std::isfinite(e.d_sh_abs)) {
+        e.d_sh_abs = kNegInf;
+        return;
+    }
+    const int32_t n_alt_sh = (e.n_alt <= e.n_dp) ? static_cast<int32_t>(e.n_alt) : static_cast<int32_t>(e.n_dp);
+    e.d_sh_abs += log_negbin_pmf(n_alt_sh, static_cast<double>(e.t_alt) + 0.5, p_tn);
+}
+
+inline void finalize_compact_eb_to_ghet(
+    CompactEbSite& e,
+    const std::array<double, kVafGrid>& lw_ghet,
+    double lp_ghet
+) noexcept {
+    double buf[kVafGrid];
+    for (int g = 0; g < kVafGrid; ++g) {
+        buf[g] = lw_ghet[g] + static_cast<double>(e.d_som[g]);
+    }
+    const double d_ghet = e.d_som_max + logsumexp_arr(buf, kVafGrid);
+    e.u_fixed = logsumexp2(e.u_fixed, lp_ghet + d_ghet);
+}
+
+inline void update_compact_eb_tin(CompactEbSite& e, const ChannelModel& ch) noexcept {
+    if ((e.flags & 4u) == 0u || e.n_dp == 0) return;
+    const double tin = std::clamp(ch.tin_fraction, 0.0, 0.25);
+    if (tin <= 1e-6) return;
+    const bool is_ind = (e.flags & 1u) != 0u;
+    const bool is_del = (e.flags & 2u) != 0u;
+    double e_n = 0.0, kap_n = 0.0;
+    if (is_ind) {
+        e_n = is_del ? ch.eps_del_n[0] : ch.eps_ins_n[0];
+        double kap = is_del ? ch.kappa_del[0] : ch.kappa_ins[0];
+        kap_n = (kap > 15.0) ? kap : 15.0;
+    } else {
+        e_n = std::clamp(ch.eps_n[e.si], 1e-4, 0.25);
+        kap_n = ch.kappa_n[e.si];
+    }
+    const double n_ll_null = log_betabinom(e.n_alt, e.n_dp, kap_n * e_n, kap_n * (1.0 - e_n));
+    const double kn = (kap_n > 250.0) ? kap_n : 250.0;
+    double raw[kVafGrid];
+    double mx = kNegInf;
+    for (int g = 0; g < kVafGrid; ++g) {
+        double pn = clamp_prob(e_n + tin * kVafPts[g], 1e-6);
+        double ln_new = log_betabinom(e.n_alt, e.n_dp, kn * pn, kn * (1.0 - pn));
+        double v = e.d_som_max + static_cast<double>(e.d_som[g]) + (ln_new - n_ll_null);
+        raw[g] = v;
+        if (v > mx) mx = v;
+    }
+    e.d_som_max = mx;
+    for (int g = 0; g < kVafGrid; ++g) {
+        double df = std::isfinite(mx) ? (raw[g] - mx) : -1e30;
+        e.d_som[g] = static_cast<float>(df);
+    }
+}
+
+inline void eval_compact_eb_site(
+    const CompactEbSite& e,
+    const std::array<double, kVafGrid>& lw_som,
+    const ChannelLogPriors& pr,
+    double& out_post,
+    double& out_post_or,
+    double& out_post_str,
+    double& out_post_end,
+    double& out_post_sh,
+    double& out_post_sh_abs,
+    double* out_vaf_post = nullptr
+) noexcept {
+    double buf[kVafGrid];
+    for (int g = 0; g < kVafGrid; ++g) {
+        buf[g] = lw_som[g] + static_cast<double>(e.d_som[g]);
+    }
+    const double lse_som = logsumexp_arr(buf, kVafGrid);
+    const double d_som_val = e.d_som_max + lse_som;
+    const bool is_ind = (e.flags & 1u) != 0u;
+    const double lp_null = is_ind ? pr.lp_null_ind : pr.lp_null_snv;
+    const double lp_som  = is_ind ? pr.lp_som_ind  : pr.lp_som_snv;
+    const double lp_str  = is_ind ? pr.lp_art      : pr.lp_str_snv;
+    const double lp_end  = is_ind ? pr.lp_art      : pr.lp_end_snv;
+    const double lp_of1  = is_ind ? pr.lp_art      : pr.lp_of1[e.si];
+    const double lp_of2  = is_ind ? pr.lp_art      : pr.lp_of2[e.si];
+    const double lp_sh   = is_ind ? pr.lp_sh_ind   : pr.lp_sh_snv;
+    const double lp_sh_abs = is_ind ? pr.lp_sh_abs_ind : pr.lp_sh_abs_snv;
+
+    const double u[9] = {
+        lp_som + d_som_val,
+        lp_null,
+        e.u_fixed,
+        lp_of1 + e.d_of1,
+        lp_of2 + e.d_of2,
+        lp_str + e.d_str,
+        lp_end + e.d_end,
+        lp_sh  + e.d_sh,
+        lp_sh_abs + e.d_sh_abs,
+    };
+    const double logZ = logsumexp_arr(u, 9);
+    if (!std::isfinite(logZ)) {
+        out_post = out_post_or = out_post_str = out_post_end = out_post_sh = out_post_sh_abs = 0.0;
+        return;
+    }
+    auto to_p = [&](double lu) noexcept {
+        double d = lu - logZ;
+        return (d <= -700.0) ? 0.0 : ((d >= 0.0) ? 1.0 : std::exp(d));
+    };
+    out_post = to_p(u[0]);
+    out_post_or = static_cast<double>(static_cast<float>(to_p(logsumexp2(u[3], u[4]))));
+    out_post_str = static_cast<double>(static_cast<float>(to_p(u[5])));
+    out_post_end = static_cast<double>(static_cast<float>(to_p(u[6])));
+    out_post_sh = static_cast<double>(static_cast<float>(to_p(u[7])));
+    out_post_sh_abs = static_cast<double>(static_cast<float>(to_p(u[8])));
+    if (out_vaf_post) {
+        for (int g = 0; g < kVafGrid; ++g) {
+            double d = buf[g] - lse_som;
+            out_vaf_post[g] = std::isfinite(lse_som)
+                ? ((d <= -700.0) ? 0.0 : ((d >= 0.0) ? 1.0 : std::exp(d)))
+                : 0.0;
+        }
+    }
 }
 
 }  // namespace solvus

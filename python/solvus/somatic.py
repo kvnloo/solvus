@@ -171,10 +171,30 @@ def _segment_lrr_se(bin_lrr: np.ndarray, seg_ids: np.ndarray, n_segs: int, mappa
     return np.where(seg_nb > 0, sig_b / np.sqrt(np.maximum(nb_f, 1.0)), med_mad)
 
 
+def _cauchy_segment_location(vals: Any) -> float:
+    """Robust Cauchy M-estimator for segment LRR location (same 2*MAD scale as _compute_bin_lrr)."""
+    arr = np.asarray(vals, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    mu = float(np.median(arr))
+    if arr.size < 3:
+        return mu
+    mad = max(0.01, 1.4826 * float(np.median(np.abs(arr - mu))))
+    inv_scale = 1.0 / (2.0 * mad)
+    for _ in range(5):
+        u = (arr - mu) * inv_scale
+        w = 1.0 / (1.0 + u * u)
+        w_sum = float(np.sum(w))
+        if w_sum <= 0.0:
+            break
+        mu = float(np.sum(w * arr) / w_sum)
+    return mu
+
+
 def _gc_correct_lrr(
     depth_bins: list[tuple], n_segs: int, mappable_bin: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute GC-corrected segment median LRR, weights, and per-bin LRR array."""
+    """Compute GC-corrected segment robust-Cauchy LRR, weights, and per-bin LRR array."""
     seg_lrr = np.zeros(n_segs, dtype=np.float64)
     seg_w = np.zeros(n_segs, dtype=np.float64)
     if not depth_bins or n_segs <= 0:
@@ -191,7 +211,7 @@ def _gc_correct_lrr(
         by_seg[sid].append(val)
     for s in range(n_segs):
         if by_seg.get(s):
-            seg_lrr[s] = float(np.median(by_seg[s]))
+            seg_lrr[s] = _cauchy_segment_location(by_seg[s])
     return seg_lrr, seg_w, bin_lrr
 
 
@@ -246,8 +266,8 @@ def _scan_somatic_pysam(
 
     base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
     channel = {
-        "eps_f1r2": [5e-4] * 12, "eps_f2r1": [5e-4] * 12, "kappa_sub": [2500.0] * 12,
-        "eps_n": [5e-4] * 12, "kappa_n": [1500.0] * 12, "eps_ss": 0.002, "eps_dup": 1e-6,
+        "eps_f1r2": [5e-4] * 12, "eps_f2r1": [5e-4] * 12, "kappa_sub": [800.0] * 12,
+        "eps_n": [5e-4] * 12, "kappa_n": [800.0] * 12, "eps_ss": 0.002, "eps_dup": 1e-6,
         "tin_fraction": 0.0, "pi_som": 1.5e-6, "pi_som_indel": 1.5e-6, "has_umi": False, "duplex_detected": False,
         "bg_f1r2": 0.5, "bg_fwd": 0.5, "em_pi": [0.02, 0.50, 0.08, 0.08, 0.12, 0.12, 0.08],
     }
@@ -476,8 +496,18 @@ def call_somatic(
                 seg_meta.append((ch, s0, e0))
                 tagged_ivs.append((ch, s0, e0, sid))
 
-    germ_set = _load_vcf_variant_set(germline_vcf) if germline_vcf is not None else None
-    pon_set = _load_vcf_variant_set(pon_vcf) if pon_vcf is not None else None
+    use_htslib = bool(getattr(_core, "HAVE_HTSLIB", False))
+    to_cpp_priors = (normal_bam is None) and use_htslib
+    if to_cpp_priors:
+        if germline_vcf is not None and not os.path.isfile(germline_vcf):
+            raise InputMissingError(f"Missing VCF: {germline_vcf}")
+        if pon_vcf is not None and not os.path.isfile(pon_vcf):
+            raise InputMissingError(f"Missing VCF: {pon_vcf}")
+        germ_set = None
+        pon_set = None
+    else:
+        germ_set = _load_vcf_variant_set(germline_vcf) if germline_vcf is not None else None
+        pon_set = _load_vcf_variant_set(pon_vcf) if pon_vcf is not None else None
     phased_map: dict[tuple[str, int], tuple[int, int]] | None = None
     if phased_vcf is not None:
         if not os.path.isfile(phased_vcf):
@@ -486,9 +516,30 @@ def call_somatic(
 
     # 4. Run C++20 htslib scanner (or pysam fallback)
     fallback_warnings: list[str] = []
-    if getattr(_core, "HAVE_HTSLIB", False):
+    if normal_bam is None:
+        import warnings as _warn
+        res_used = []
+        if germline_vcf is not None:
+            res_used.append("--germline-vcf")
+        if pon_vcf is not None:
+            res_used.append("--pon-vcf")
+        res_note = f"with {', '.join(res_used)}" if res_used else "without --germline-vcf or --pon-vcf"
+        to_msg = (
+            f"Running SOLVUS in tumor-only mode without a matched normal BAM ({res_note}); "
+            "a matched normal BAM is strongly recommended for accurate germline and shared-artifact separation."
+        )
+        _warn.warn(to_msg, UserWarning, stacklevel=2)
+        print(f"[solvus] warning: {to_msg}", file=sys.stderr)
+        fallback_warnings.append(to_msg)
+    if use_htslib:
         try:
-            scan = _core.scan_somatic_htslib(tumor_bam, normal_bam or "", ref_fasta, tagged_ivs, max(1, int(threads)))
+            if normal_bam is None:
+                scan = _core.scan_somatic_htslib(
+                    tumor_bam, "", ref_fasta, tagged_ivs, max(1, int(threads)),
+                    germline_vcf or "", pon_vcf or "",
+                )
+            else:
+                scan = _core.scan_somatic_htslib(tumor_bam, normal_bam, ref_fasta, tagged_ivs, max(1, int(threads)))
         except RuntimeError as exc:
             from ._io import CorruptInputError as _CIE
             raise _CIE(str(exc)) from exc
@@ -614,7 +665,7 @@ def call_somatic(
                 lv = bin_lrr[bidx]
                 lv = lv[np.isfinite(lv)]
                 if lv.size > 0:
-                    seg_lrr[new_sid] = float(np.median(lv))
+                    seg_lrr[new_sid] = _cauchy_segment_location(lv)
                 seg_w[new_sid] = float(ent[4] - ent[3])
             depth_bins = [
                 (int(bin_to_seg[i]), b[1], b[2], b[3], b[4], b[5], b[6], b[7])
@@ -717,6 +768,12 @@ def call_somatic(
         )
         warnings.append(no_qual_msg)
         print(f"[solvus] warning: {no_qual_msg}", file=sys.stderr)
+    for _side_lbl, _flag_k, _rate_k in (("tumor", "tumor_unmarked_dups", "tumor_est_dup_rate"), ("normal", "normal_unmarked_dups", "normal_est_dup_rate")):
+        if ch_info.get(_flag_k, False):
+            _dr = float(ch_info.get(_rate_k, 0.0))
+            _dm = f"No 0x400 duplicate-flagged reads were observed in {_side_lbl}, yet {_dr*100:.1f}% of sampled proper-pair R1 reads share identical (pos, mpos, isize, strand). Run samtools markdup on shotgun WGS/WES BAMs (ignore for targeted amplicon panels)."
+            warnings.append(_dm)
+            print(f"[solvus] warning: {_dm}", file=sys.stderr)
     cnv_converged = True
     cnv_cap_hit = False
 
@@ -858,7 +915,7 @@ def call_somatic(
         "pi_art_end": float(f"{float(ch_info.get('pi_art_end', 1e-7)):.3e}"),
         "pi_art_shared": float(f"{float(ch_info.get('pi_art_shared', 5e-7)):.3e}"),
         "pi_art_shared_indel": float(f"{float(ch_info.get('pi_art_shared_indel', 5e-7)):.3e}"),
-        "rep_snv_kappa": [round(float(x), 2) for x in ch_info.get("rep_snv_kappa", [2500.0, 800.0, 60.0, 15.0])],
+        "rep_snv_kappa": [round(float(x), 2) for x in ch_info.get("rep_snv_kappa", [800.0, 800.0, 60.0, 15.0])],
         "kappa_ins": [round(float(x), 2) for x in ch_info.get("kappa_ins", [600.0, 140.0, 18.0, 5.0])],
         "kappa_del": [round(float(x), 2) for x in ch_info.get("kappa_del", [550.0, 120.0, 16.0, 4.5])],
         "eps_ins": [round(float(x), 8) for x in ch_info.get("eps_ins", [1e-4, 6e-4, 6e-3, 3.5e-2])],
@@ -898,14 +955,14 @@ def call_somatic(
             "n_iter": int(scan.get("n_iter", 1)),
             "max_iter": 121,
             "cap_hit": bool((not scan.get("converged", True)) or cnv_cap_hit),
-            "kappa_sub_at_cap": bool(float(max(ch_info.get("kappa_sub") or [0.0])) >= 25000.0 * (1.0 - 1.0e-9)),
-            "kappa_sub_at_floor": bool(float(min(ch_info.get("kappa_sub") or [25000.0])) <= 200.0 * (1.0 + 1.0e-9)),
+            "kappa_sub_at_cap": False,
+            "kappa_sub_at_floor": False,
+            "kappa_sub_at_binomial_limit": bool(float(max(ch_info.get("kappa_sub") or [0.0])) >= 1.0e12),
             "pi_som_at_cap": bool(float(ch_info.get("pi_som", 0.0)) >= 2.0e-3 * (1.0 - 1.0e-9)),
             "pi_som_at_floor": bool(float(ch_info.get("pi_som", 1.0)) <= 1.0e-12 * (1.0 + 1.0e-9)),
             "pi_som_indel_at_cap": bool(float(ch_info.get("pi_som_indel", 0.0)) >= 2.0e-3 * (1.0 - 1.0e-9)),
             "bound_hit": bool(
-                (float(max(ch_info.get("kappa_sub") or [0.0])) >= 25000.0 * (1.0 - 1.0e-9))
-                or (float(min(ch_info.get("kappa_sub") or [25000.0])) <= 200.0 * (1.0 + 1.0e-9))
+                (float(max(ch_info.get("kappa_sub") or [0.0])) >= 1.0e12)
                 or (float(ch_info.get("pi_som", 0.0)) >= 2.0e-3 * (1.0 - 1.0e-9))
                 or (float(ch_info.get("pi_som_indel", 0.0)) >= 2.0e-3 * (1.0 - 1.0e-9))
             ),

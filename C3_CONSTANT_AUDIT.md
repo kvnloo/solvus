@@ -1,7 +1,7 @@
-# SOLVUS v0.4.1 — Constant-Cliff Sensitivity Audit (C3)
+# SOLVUS v0.5.0 — Constant-Cliff Sensitivity Audit (C3)
 
-**Package:** `solvus` `0.4.1` (Apache-2.0) · **Source SHA-256:** `2efb226a867aa5258004b68ed07149cdc10214bad51c99667d2517d0847fdf26`
-**Scope:** Empirical `0.5x / 1x / 2x` perturbation audit of key scalar modeling constants in `src/solvus_core/` and `python/solvus/`, paired with automated `gate_constant_inventory.py` scanning (`0 FAIL`, `27` advisory `WARN` documented in Section 3).
+**Package:** `solvus` `0.5.0` (Apache-2.0) · **Source SHA-256:** `bf827ca3b60037cd02c3f7fc7839e28a2355d2730321cddc6e762cf988c2730b`
+**Scope:** Empirical `0.5x / 1x / 2x` perturbation audit of key scalar modeling constants in `src/solvus_core/` and `python/solvus/`, paired with automated `gate_constant_inventory.py` scanning (`0 FAIL`, `43` advisory `WARN` documented in Section 3).
 
 ---
 
@@ -28,8 +28,8 @@ Swept on development datasets (`spp50_20` SNV F1, `ffpe24_null` SNV FP, `traps` 
 | `src/solvus_core/bam_scanner.hpp` | `kMinNormalSnvBq` | `10` | `DERIVED` | Phred Q10 (`P_err <= 0.1`), matching the existing `q_eff < 10` tier boundary in `accumulate_cov` / `models.hpp`. |
 | `src/solvus_core/bam_scanner.hpp` | `a0_pi` (SNV rate prior) | `0.5` | `DERIVED` | Jeffreys prior shape for Poisson somatic mutation rate `pi_som ~ Gamma(0.5, n0_pi)`. |
 | `src/solvus_core/bam_scanner.hpp` | `n0_pi` | `1e6 / 2e6 / 4e6` | `HARMLESS_FLAT` | Conjugate Gamma/Beta shrinkage pseudo-denominator (2 Mb) for EB mixture priors. |
-| `src/solvus_core/bam_scanner.hpp` | `kRtbbPriorKappa`, `kRtbbPriorSigma` | `2500.0`, `1.5` | `HARMLESS_FLAT` | Weakly informative log-normal hyperprior on `kappa_sub`. |
-| `src/solvus_core/bam_scanner.hpp` | `kMinKappaSub`, `kMaxKappaSub` | `200.0`, `25000.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.4.1; open in `KEPT_CLIFFS.md`, queued `v0.5.0`) | Bounds on fitted `kappa_sub` (reclassified in v0.4.1 binding sweep — see Section 5; 3 of the 6 10 Mb chr20 windows plus 10–25 Mb and full chr20 hit `25000.0`, flagged via `kappa_sub_at_cap`). |
+| `src/solvus_core/bam_scanner.hpp` | `kRtbbPriorKappa`, `kRtbbPriorSigma` | `2500.0`, `1.5` | `RECLASSIFIED` (see Section 6: both move calls in v0.5.0) | Log-normal hyperprior on `kappa_sub` (used at 6 sites after removing clamps in v0.5.0; both are now open cliffs in Section 6). |
+| `src/solvus_core/bam_scanner.hpp` | `kMinKappaSub`, `kMaxKappaSub` | `200.0`, `25000.0` | `RESOLVED` in `v0.5.0` (removed/replaced; see Section 6) | Bounds on fitted `kappa_sub` (reclassified in v0.4.1 binding sweep — see Section 5; 3 of the 6 10 Mb chr20 windows plus 10–25 Mb and full chr20 hit `25000.0`, flagged via `kappa_sub_at_cap`). |
 | `src/solvus_core/bam_scanner.hpp` | `kMaxCalChunks`, `kMinCalChunkSites` | `16`, `1000` | `INFRA/TILE` | Equal-basepair calibration bucket count spanning the full target region, and minimum interior normal sites per chunk. |
 | `src/solvus_core/bam_scanner.hpp` | `kMaxSamMapq`, `kMaxPhredScore` | `254`, `60` | `PHYSICAL` | SAMv1 maximum valid MAPQ (`255` = missing) and Phred quality cap for collapsed reads. |
 | `src/solvus_core/bam_scanner.hpp` | SNV `eps_f1r2/f2r1` floor, `eps_q20` clamp | `2.5e-05`, `0.0002`, `0.05` | `NUMERICAL` | Lower/upper bounds on interior SNV substitution and Q20-29 error rates. |
@@ -101,18 +101,18 @@ Baseline `v0.3.0` live `0.5x / 1x / 2x` sweep across 5 cached real development p
 | `_SIGMA_P_CONC_GRID` | `python/solvus/ploidy.py` | `_SIGMA_P_GRID + (0.09, 0.16, 0.30)` | `HARMLESS_FLAT` (`EMPIRICAL`) | Extended segment-SD grid for hierarchical `(conc, sigma_p)` MLE (prevents sub-threshold imbalance from inflating overdispersion). Tail scale `0.5x / 1x / 2x`: identical `dll = +11.14 / +11.14 / +11.14` on DEV `50x 10%` mix. |
 | `_BAF_P_GRID` | `python/solvus/ploidy.py` | `linspace(0.5, 0.998, 100)` | `INFRA/TILE` (`EXEMPT`, resolution-sensitive at borderline `10%`) | Quadrature grid for BAF log-likelihood table. At half resolution (`50` pts), borderline `spp50_panel_10` drops `10.08 -> 5.71` (`0` real nulls move); queued for adaptive quadrature in `v0.5.0`. |
 | `_BAF_CONC_P_GRID` | `python/solvus/ploidy.py` | `linspace(0.5, 0.998, 40)` | `INFRA/TILE` (`EXEMPT`) | Quadrature grid for hierarchical `(conc, sigma_p)` MLE (`n=40` and `n=80` converge: `dll +11.14` vs `+10.81`). |
-| `_SIGMA_P_GRID` (re-swept on nested null) | `python/solvus/ploidy.py` | `(0.0..0.055)` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.4.0 review; open, queued `v0.5.0`) | Rebuilt `_BAF_KERNELS` across `0.5x / 1x / 2x`: `sp=0.035` null `0/20, 0/20, 0/20`; extreme `sp=0.10` null `15/20, 0/20, 0/20` (top `0.055` bounds absorbable segment-level BAF jitter; honestly reclassified from `INFRA/TILE`). |
+| `_SIGMA_P_GRID` (re-swept on nested null) | `python/solvus/ploidy.py` | `(0.0..0.055)` | `RESOLVED` in `v0.5.0` (replaced by golden-ratio dynamic `_sigma_p_grid_for_sample`; see Section 6) | Rebuilt `_BAF_KERNELS` across `0.5x / 1x / 2x`: `sp=0.035` null `0/20, 0/20, 0/20`; extreme `sp=0.10` null `15/20, 0/20, 0/20` (top `0.055` bounds absorbable segment-level BAF jitter; honestly reclassified from `INFRA/TILE`). |
 | `_NULL_BIC_PARAMS` (re-swept on nested null) | `python/solvus/ploidy.py` | `5.0` | `HARMLESS_FLAT` | Conservative full-model BIC DOF penalty (`rho, psi, sigma_seg, sigma_p, conc`; note the strict nested difference `H1 \ H0` is 2 parameters `(rho, psi)`). Swept `2.5 / 5.0 / 10.0`: `0/20, 0/20, 0/20` on `sp=0.035` null (note prior audit observed `5/80` at `2.5` across wider jitter families). |
 | `kMinMapq`, `kMinBq`, `kMinBlockDp`, `kMinLinks` | `src/solvus_core/bam_scanner.hpp` (`detail_microhap`) | `30`, `20`, `8`, `2` | `DERIVED` / `EXEMPT` | Reuses existing `n_clean_cnt` / het-SNP quality & depth floors; `kMinLinks = 2` requires `>= 2` concordant normal fragments with zero discordance to reject single-read/chimeric links. |
 | `kMaxSpanBp`, `kSplitGapBp`, `kHardSpanBp` | `src/solvus_core/bam_scanner.hpp` (`detail_microhap`) | `2e6`, `1e4`, `8e6` | `INFRA/TILE` (`EXEMPT`) | Bounded-RAM window splitting for `collapse_microhaplotypes_htslib` (100% deterministic `1t == 4t`). |
 | `kTileBp`, `kTileCarryPad`, `kMaxTileCacheBytes`, `kMaxRealignBucketReads`, `kInitRing`, `kInitP1Ring`, `kLgammaIntTableSize` | `src/solvus_core/{bam_scanner,math_utils}.hpp` | `8192`, `256`, `8 MiB`, `2048`, `16384`, `16384`, `16384` | `INFRA/TILE` (`EXEMPT`) | Tiled-streaming / cache / LUT sizing constants. Simultaneously scaled `0.5x / 2x`: **100% byte-identical** VCF, `segments.tsv`, and `summary.json` across `fd_chr20_10m`, `ctdna`, `large_indel`, and `sv_indel_300_1500`. |
 
 **Removed in v0.4.0:** `b0 - 0.5` hard-BIC per-segment concentration gate and `conc_null` asymmetry (replaced by the outlier-robust hierarchical joint `(conc, sigma_p)` `H0` MLE at shared `conc`); `cand_modes[:8]` arbitrary candidate-mode cap before SNV ranking.
-**Shared `KEPT_CLIFFS.md` rows remaining:** `4` (`_SIGMA_P_GRID`, tumor-only default dispersion `2500`, `kMinKappaSub`, `kMaxKappaSub`; both legacy `v0.2.0` rows remain resolved). **New `v0.4.0` sensitivity item queued for `v0.5.0`:** `_SIGMA_P_GRID` (`CLIFF/HEURISTIC` at `0.5x` on extreme `sp=0.10` synthetic null; `0` real nulls move), plus `_BAF_P_GRID` / `_LOG_W0X` borderline `10%` margin sensitivity noted above.
+**Historical v0.4.0 note:** At `v0.4.0`/`v0.4.1`, `4` rows were open (`_SIGMA_P_GRID`, tumor-only `2500`, `kMinKappaSub`, `kMaxKappaSub`). Three (`_SIGMA_P_GRID`, `kMinKappaSub`, `kMaxKappaSub`) are **RESOLVED** in `v0.5.0`; `tumor-only 2500` moved from a hard-coded fallback to the log-normal hyperprior `kRtbbPriorKappa=2500` (`kRtbbPriorSigma=1.5`), which still moves tumor-only calls `131->142` and stays open; see Section 6 for the current `v0.5.0` open-cliff list (**`20`** known open: `17` call-level + `3` cell-level; unnamed-literal inventory incomplete — 147 float + 244 int lines deferred to `v0.5.1`).
 
 ## 3. Advisory `gate_constant_inventory.py` Warnings (`0 FAIL`)
 
-Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base, `HEAD`, `v0.2.0`, and `v0.1.0`, with `27` advisory `WARN` findings (`C3_ACCEPTED_CLIFF: 5`, `C3_EMPIRICAL_CONSTANT: 6`, `C3_MAGIC_CLAMP: 15`, `C3_UNDOCUMENTED_NAMED_CONSTANT: 1`; `0` `FAIL` across all base refs):
+Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base, `--base-ref fa1eca92`, and `--base-ref v0.4.1`, with `43` advisory `WARN` findings (`C3_ACCEPTED_CLIFF: 20, C3_EMPIRICAL_CONSTANT: 6, C3_MAGIC_CLAMP: 15, C3_UNDOCUMENTED_NAMED_CONSTANT: 2`; `0` `FAIL` across all base refs):
 - `src/solvus_core/bindings.cpp` (1): `:134` `max(..., 0.001)` (switch-error/rate floor).
 - `src/solvus_core/haplotype_realign.hpp` (3): `:22` `clamp(q, 2, 50)` (Phred table bounds); `:284` `max(..., -0.693)` (`-ln 2` log-likelihood bound).
 - `src/solvus_core/models.hpp` (3): `:505` `clamp(rep_bin, 0, 3)` (4-bin array index); `:869` `clamp(..., 0.999999)` (posterior ceiling); `:881` `clamp(..., -1000000)` (finite log-BF floor).
@@ -124,7 +124,7 @@ Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base, `HEAD
 | --- | --- | --- | --- | --- |
 | `src/solvus_core/bam_scanner.hpp` | `kMaxSamMapq` (MAPQ domain) | `0`, `254` | `PHYSICAL` | SAMv1 specification valid MAPQ range (`255` = missing) |
 | `src/solvus_core/bam_scanner.hpp` | `kMaxPhredScore` (BQ clamp) | `0`, `60` | `PHYSICAL` | Standard Phred-scaled quality range (Q0..Q60) |
-| `src/solvus_core/bam_scanner.hpp` | `kMinKappaSub`, `kMaxKappaSub` | `200`, `25000` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.4.1; open in `KEPT_CLIFFS.md`, queued `v0.5.0`) | Lower/upper clamps on fitted `kappa_sub` (open in `KEPT_CLIFFS.md`, queued for `v0.5.0`; see Section 5) |
+| `src/solvus_core/bam_scanner.hpp` | `kMinKappaSub`, `kMaxKappaSub` | `200`, `25000` | `RESOLVED` in `v0.5.0` (removed/replaced; see Section 6) | Lower/upper clamps on fitted `kappa_sub` (open in `KEPT_CLIFFS.md`, queued for `v0.5.0`; see Section 5) |
 | `src/solvus_core/bam_scanner.hpp` | `kMinKappaN`, `kMaxKappaN` | `200`, `15000` | `NUMERICAL` | Normal-channel Beta-Binomial bounds (`0.6 * kMaxKappaSub`) |
 | `src/solvus_core/bam_scanner.hpp` | `base_r`, `base_q3` floors | `3e-05`, `0.00003` | `NUMERICAL` | Prevents division by near-zero empirical base rate in read-end/BQ multiplier ratios |
 | `src/solvus_core/bam_scanner.hpp` | `bq_err_mult` ratio bounds | `0.3`, `25` | `NUMERICAL` | Domain bounds for monotone Q-tier error multipliers (30..34, 35..39, >=40) |
@@ -148,7 +148,7 @@ Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base, `HEAD
 | `src/solvus_core/models.hpp` | `bm`, `em`, `log_bf`, `exp` guards | `0.001`, `0.1`, `1000000`, `-700`, `700` | `NUMERICAL` | Pre-existing IEEE-754 exp/log/division overflow-underflow guards |
 
 
-*Summary:* `4` open `CLIFF/HEURISTIC` rows (`_SIGMA_P_GRID`, tumor-only `2500`, `kMinKappaSub`, `kMaxKappaSub`) are tracked in `KEPT_CLIFFS.md` and queued for `v0.5.0`; `gate_constant_inventory.py` reports `0` `FAIL` (see Section 5 for the exact v0.4.1 advisory warning counts).
+*Summary (historical v0.4.1):* Three prior `v0.4.1` cliffs (`_SIGMA_P_GRID`, `kMinKappaSub`, `kMaxKappaSub`) are **RESOLVED** in `v0.5.0`, while `tumor-only 2500` moved from a hard-coded fallback to the open hyperprior `kRtbbPriorKappa=2500` (`kRtbbPriorSigma=1.5`). See Section 6 for the current `v0.5.0` open count (**`20`** known open: `17` call-level + `3` cell-level; unnamed-literal inventory incomplete — see Section 6) and exact gate output.
 
 ---
 
@@ -158,12 +158,95 @@ Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base, `HEAD
 
 | Constant | File | Values Swept | Classification | Observed Effect |
 | --- | --- | --- | --- | --- |
-| `kMinKappaSub` | `src/solvus_core/bam_scanner.hpp` | `100 / 200 / 400` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.4.1; open in `KEPT_CLIFFS.md`, queued `v0.5.0`) | 0 calls move on the 5 non-binding sets. On `COLO829BL chr22` 10x markdup null (binding): fitted `kappa_sub` is `150 / 200 / 400` (`150` is `fit_2d` box floor), false SNVs jump `2 / 5 / 14` (`7x`; indels `1 / 1 / 2`, `pi_som 1.03e-6 / 1.20e-6 / 3.13e-6`). Unfloored MAP queued for `v0.5.0`. |
-| `kMaxKappaSub` | `src/solvus_core/bam_scanner.hpp` | `12500 / 25000 / 50000` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.4.1; open in `KEPT_CLIFFS.md`, queued `v0.5.0`, flagged via `kappa_sub_at_cap`) | On `b4_nc_chr15` (binding): fitted `kappa_sub` is `12500 / 25000 / 28212.2`, SNV F1 `0.93582 (226/4) / 0.93582 (226/4) / 0.94021 (228/4)` (`+2` TP, `0` FP). On `fd_chr20` 40x null: `12500 / 25000 / 27515.6`, `0/0` FPs. On `fd10m`/`spp50_20`, `12500` drops `-1` and `-3` TP. Binomial-limit replacement queued for `v0.5.0`. |
+| `kMinKappaSub` | `src/solvus_core/bam_scanner.hpp` | `100 / 200 / 400` | `RESOLVED` in `v0.5.0` (removed/replaced; see Section 6) | 0 calls move on the 5 non-binding sets. On `COLO829BL chr22` 10x markdup null (binding): fitted `kappa_sub` is `150 / 200 / 400` (`150` is `fit_2d` box floor), false SNVs jump `2 / 5 / 14` (`7x`; indels `1 / 1 / 2`, `pi_som 1.03e-6 / 1.20e-6 / 3.13e-6`). Unfloored MAP queued for `v0.5.0`. |
+| `kMaxKappaSub` | `src/solvus_core/bam_scanner.hpp` | `12500 / 25000 / 50000` | `RESOLVED` in `v0.5.0` (removed; see Section 6) | On `b4_nc_chr15` (binding): fitted `kappa_sub` is `12500 / 25000 / 28212.2`, SNV F1 `0.93582 (226/4) / 0.93582 (226/4) / 0.94021 (228/4)` (`+2` TP, `0` FP). On `fd_chr20` 40x null: `12500 / 25000 / 27515.6`, `0/0` FPs. On `fd10m`/`spp50_20`, `12500` drops `-1` and `-3` TP. Binomial-limit replacement queued for `v0.5.0`. |
 | `pi_som` / `pi_som_indel` lower floor | `src/solvus_core/bam_scanner.hpp` | `0 / 1.5e-7 / 3.0e-7 / 6.0e-7` | **REMOVED** (`1.0e-12` `log(0)` guard only) | 0 change on all 3 dev tumor sets; on `b69_union_ffpe_vs_fresh`, FPs rise `0/0/0 -> 1/1/0 -> 3/3/0 -> 6/4/0`. Replaced by unfloored Jeffreys posterior mean. |
 | `pi_som` / `pi_som_indel` upper cap | `src/solvus_core/bam_scanner.hpp` | `1e-3 / 2e-3 / 4e-3` | `HARMLESS_FLAT` | 0 calls moved across all 5 sets; flagged via `pi_som_at_cap` / `pi_som_indel_at_cap`. |
 | `call_tdp_hist` bin cap (`511`) | `src/solvus_core/bam_scanner.hpp` | `511` vs. `65535` | `INFRA/NUMERICAL` | Histogram size 512 (`min(tdp_c, 511)`). Swept to `65535`: calls identical on 2000x ctDNA, traps, and `fd_chr20_10m` (`pi_som 2.268e-5 -> 2.266e-5`). |
 | Fused-calibration switch (`kMaxCalChunks * 2 = 32`) | `src/solvus_core/bam_scanner.hpp` | `32` vs. forced non-fused | `INFRA/RUNTIME` | Pure runtime switch: byte-identical BAM output when forced onto non-fused `calibrate_chunk` on `fd_chr20_10m`, traps, and ctDNA; CRAM guarded via `itr->is_cram`. |
 
-- **Gate scan:** `0 FAIL`, `27 WARN` (`C3_ACCEPTED_CLIFF: 5`, `C3_EMPIRICAL_CONSTANT: 6`, `C3_MAGIC_CLAMP: 15`, `C3_UNDOCUMENTED_NAMED_CONSTANT: 1`; `0` new code clamps) on `gate_constant_inventory.py` (no-base, `--base-ref v0.4.0`, and `--base-ref origin/main`).
-- **Open `CLIFF/HEURISTIC` rows remaining:** `4` (`python/solvus/ploidy.py` `_SIGMA_P_GRID`, tumor-only default dispersion `2500`, `kMinKappaSub`, `kMaxKappaSub`; all queued for `v0.5.0`).
+- **Gate scan (historical v0.4.1):** see Section 6 for `v0.5.0` (`0 FAIL`, `43 WARN`).
+- **Historical v0.4.1 open rows:** 3 (`_SIGMA_P_GRID`, `kMinKappaSub`, `kMaxKappaSub`) are **RESOLVED** and `tumor-only 2500` moved to open hyperprior `kRtbbPriorKappa=2500`; see Section 6 for the 20 known open `v0.5.0` rows.
+
+
+---
+
+## 6. v0.5.0 Complete Constant Audit & Open Cliffs (`20` known; unnamed-literal inventory incomplete)
+
+**Summary count:** **`20` known open cliffs (`17` call-level, `3` cell-level); unnamed-literal inventory incomplete (`147` added float-literal lines and `244` added integer-literal lines archived in `docs/c3_v050_float_literals.tsv` and `docs/c3_v050_int_literals.tsv`, deferred to `v0.5.1`)**. Programmatic declaration count across `fa1eca92..HEAD`: **`47`** C++ `constexpr` lines in `src/` (`43` unique names) and **`23`** module-level `_UPPER` assignments in `python/` (`23` unique names; all `66` unique names are listed in Sections 6a–6c below).
+
+**Status of the four prior `v0.4.1` cliffs:**
+- `_SIGMA_P_GRID`: **RESOLVED** — replaced by golden-ratio (`phi`) dynamic `_sigma_p_grid_for_sample` from Nyquist `max(diff(p_grid))` to `s_hi` (`0/180` `sigma_p`, `0/240` `_SIGMA_P_HI_MULT`).
+- `kMinKappaSub` (`200`) & `kMaxKappaSub` (`25000`): **RESOLVED** — replaced by unclamped log-normal MAP over `[kKappaSearchLo=10, kKappaSearchHi=1e8]` with exact Binomial-limit sentinel `1e13`.
+- Tumor-only default dispersion (`2500`): **QUALIFIED / STILL OPEN** — moved from a hard-coded `2500` fallback to the log-normal hyperprior `kRtbbPriorKappa = 2500.0` (`kRtbbPriorSigma = 1.5`) inside `fit_3d` (now used at 6 sites after removing clamps); because halving and doubling `kRtbbPriorKappa` both shift tumor-only `chr20` `131 -> 142` (fitted dispersion `2,662 -> 3,734`), both `kRtbbPriorKappa` and `kRtbbPriorSigma` remain open below.
+
+*Provenance note:* Active-regime sweeps below combine owner sweeps (`v050_all_results.json`, `helper_prov/v050_pe0_sweep.json`) and independent tarball-build perturbation runs performed during pre-release Round-2 and Round-3 verification (recorded in `helper_prov/v050_tomode_c3_sweep.json`). `kPiGrid` (`bam_scanner.hpp:3326`) runs strictly in **paired mode** (`fit_rtbb_tumor_2d_bma`), not tumor-only; `_LRR_T_DF = 4.0` is hard-coded algebraically inside `_box_t4_logpdf` (queued for literal/assertion cleanup in `v0.5.1`).
+
+### 6a. Open Cliffs (`20` total: `17` call-level + `3` cell-level)
+
+| # | Constant | File | Swept values | Class | Observed behavior |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | `str_t_max`, `end_t_max` | `src/solvus_core/bam_scanner.hpp` | `2.0 / 4.0 / 8.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: `b4nc` `237/6 -> 237/5 -> 237/4` (uncapped adds `+4` FPs on `giab_20`). |
+| 2 | `kTubeConc` | `src/solvus_core/models.hpp` | `4.0 / 8.0 / 16.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: AmpliSeq `255/13 -> 256/13 -> 256/13` (`+1` borderline SNV). |
+| 3 | `_WGD_HYPERDIPLOID_SPAN` | `python/solvus/ploidy.py` | `0.10 / 0.20 / 0.40` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: `30x/50x f10` stay `5/5`; borderline `mix10_n1` crosses `2.30` (`+2.38/+2.25/+1.61`). |
+| 4 | `_TAU0_PRIOR_SD` | `python/solvus/sccnv.py:17` | `0.0055..0.062` (def `0.022`) | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (two-sided): `0.044` `TNBC1` `14->2`; `0.062` `DCIS1` F1 `0.9982->0.0000`; `0.0055` 30 false chr calls / 805 cells across 12 PBMC splits (1,040 T cells). |
+| 5 | `kCovArtOdds` | `src/solvus_core/models.hpp:839` | `12 / 24 / 48` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: `12` FFPE cross-chem chr20 null `0->1` SNV; `48` `5% 300x` `61->62` TP. |
+| 6 | `_LRR_BOX_ALPHAS` | `python/solvus/ploidy.py:44` | `0.5x / 1x / 2x` `(0,2.5,5,10,25)` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: halved loses `8% 50x s102` (`2.41->2.11`), flips `10% 30x s102` (`1.52->3.02`); doubled gains `8% 30x s102`, `5% 50x s103`, `blind_panel_05` (`1.93->2.61`). |
+| 7 | `k_core` fraction | `python/solvus/sccnv.py:263` | `0.25 / 0.40 / 0.60` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: `0.25` `TNBC1` `14->15` chr calls; `0.60` `DCIS1` `15->16` chr calls. |
+| 8 | `pi_grid` & exponent `4.0` | `python/solvus/sccnv.py:269-270` | lower grid / exp `9` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level: `ATC1` `8->7` chr calls; `DCIS1` cell F1 `0.9982->0.9977`. |
+| 9 | `kPiGrid` (paired mode) | `src/solvus_core/bam_scanner.hpp:3326` | `0.5x / 1x / 2x` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (paired `fit_rtbb_tumor_2d_bma`): `10% 80x chr21` `88/8 (0.480)` -> halved `119/44 (0.548, +67 calls)`, doubled `84/6 (0.465)`; `24h FFPE IL chr22` null `23->21`. |
+| 10 | `kSegJumpProb` | `src/solvus_core/bam_scanner.hpp:8262` | `0.025 / 0.05 / 0.10` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (tumor-only): AmpliSeq `109->176/93`; `24h FFPE` tumor `1->16/2`. |
+| 11 | `l_w_het/hom/out` | `src/solvus_core/bam_scanner.hpp:8236` | `0.65/0.30/0.05` (het halved/raised) | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (tumor-only): `24h FFPE` tumor `1->34` (het halved) / `0`. |
+| 12 | `base_lp` | `src/solvus_core/bam_scanner.hpp:8253` | `-1 / -2 / -4` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (tumor-only): AmpliSeq `109->118` at `-4`. |
+| 13 | `kRtbbPriorSigma` | `src/solvus_core/bam_scanner.hpp` | `0.75 / 1.5 / 3.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (reclassified from L31): `0.75` moves `10% chr21` `88/8->101/16`, tumor-only chr20 `131->170`; `3.0` moves `24h FFPE IL` null `24->22`, tumor-only `131->142`. |
+| 14 | `kRtbbPriorKappa` | `src/solvus_core/bam_scanner.hpp` | `1250 / 2500 / 5000` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (reclassified from L31; replaces fallback `2500`): `1250` and `5000` both move tumor-only chr20 `131->142` (fitted `kappa` `2,662->3,734`, second optimum). |
+| 15 | `kGhetConc` | `src/solvus_core/models.hpp` | `35 / 70 / 140` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (tumor-only): `140` moves `24h FFPE` tumor `1->134`, fresh normal `3->12`; `35` moves AmpliSeq `109->96`, chr20 `131->109`. |
+| 16 | `kSymBafGrid` | `src/solvus_core/models.hpp` | even `0.05` steps | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (tumor-only): even `0.05` grid moves AmpliSeq `109->143`. |
+| 17 | TiN-pool artefact margin | `src/solvus_core/bam_scanner.hpp:8310` | `2.0 / 4.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Call-level (paired): `4.0` moves paired AmpliSeq `269->270`. |
+| 18 | `cap2 = 16 * MAD^2` | `python/solvus/sccnv.py:82` | `4 / 16 / 64` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Cell-level (0 chr changes): `ATC1` `0.9823->0.9818`, `DCIS1` `0.9982->0.9977`, planted FPR `0.040->0.044`. |
+| 19 | `min_v = 0.25 * MAD^2` | `python/solvus/sccnv.py:100` | `0.0625 / 0.25 / 1.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Cell-level (0 chr changes): `1.0` moves planted TPR `0.950->0.942`, FPR `0.040->0.026` (`0.0625` identical). |
+| 20 | stabiliser `(x+0.1)/1.1` | `python/solvus/sccnv.py:134-135` | `0.02 / 0.1 / 0.5` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.0; open in `KEPT_CLIFFS.md`, queued `v0.5.1`) | Cell-level (0 chr changes): `DCIS1` `0.9982->0.9977`, FPR `0.046`, TPR `0.940`. |
+
+### 6b. Swept & Flat (`HARMLESS_FLAT`), Derived, and Numerical Quadrature Grids (`INFRA/TILE`)
+
+| Constant / Grid | File | Swept values | Class | Observed behavior |
+| --- | --- | --- | --- | --- |
+| `kKappaSearchLo`, `kKappaSearchHi` | `bam_scanner.hpp` | `5/10/20`, `1e7/1e8/1e9` | `HARMLESS_FLAT` | Bit-identical on `fd10m`, `b4nc`, `ffpe_null`, `amp`. |
+| `str_t_min`, `end_t_min` | `bam_scanner.hpp` | `0.05..0.50` | `HARMLESS_FLAT` | Never hit on AmpliSeq (`str_t=0.774, end_t=0.647`). |
+| `pe0 = {0.0625, 0.1125, 0.825}` | `bam_scanner.hpp:3602` | `base`, `unif`, `sharp` | `HARMLESS_FLAT` | `fd_10m` VCF SHA changes under `sharp` (`00affa4dbbea->3d3aa69daf43`, proving reached), 0 PASS calls move (`159/159`, `amp 269/269`, `b2_10 98/98`, `tiny_2kb 0/0`). |
+| `UpperObs` 10-nat gate | `bam_scanner.hpp:8217` | `5 / 10 / 20` / deleted | `HARMLESS_FLAT` | 0 calls move across 12 probes incl. 10x/4x; deleting it is VCF byte-identical. |
+| TiN-pool evidence margin `> 18.0` | `bam_scanner.hpp` | `9 / 18 / 36` | `HARMLESS_FLAT` | 0 calls move across 7 paired inputs incl. traps with TiN. |
+| `cn_modes[:3]`, `p_half >= 1.25` | `ploidy.py` | `1/3/6`, `1.0/1.25/1.5` | `HARMLESS_FLAT` | 0 calls move across 15 panels (`|delta_dll| <= 0.01`). |
+| `local t/n` depth shrinkage `20` | `bam_scanner.hpp:8093` | `2 / 20 / 200` | `HARMLESS_FLAT` | 0 calls move across paired tests. |
+| `_SIGMA_P_HI_MULT` | `ploidy.py` | `1.0 / 2.0 / 4.0` | `HARMLESS_FLAT` | `0/240` synthetic nulls (`max_dll = -6.92`). |
+| `_PSI_GRID_MIN/MAX` (`1.40/4.70`), `_LOG_W*` | `ploidy.py` | default | `DERIVED` | Equal 3-class priors `-log(3)`, `log(2/3)`; flat on all nulls and `>=20%` panels (per-ploidy normalization queued `v0.5.1`). |
+| `sccnv` `prior_lo`, `q_frac`, sample prior, upper `pi_grid` | `sccnv.py` | `0.15/0.85`, `0.1/0.9` | `HARMLESS_FLAT` | Flat across cohort & null checks. |
+| `_NULL_LOG_BF_THRESH` (`log(10)`) | `ploidy.py` | `log(3)/log(10)/log(100)` | `DERIVED` | Kass-Raftery strong-evidence Bayes factor; `0/960` synthetic nulls even at `log(3)` (`max=-1.74`). |
+| `kVafQGrid` `{0.25,0.50,0.75,1.00}` | `models.hpp` | canonical | `DERIVED` | 4-point uniform quadrature over `q ~ Uniform(0,1)` (plus `m=0, q=0`). |
+| `kKapSteps = 12` (grid) | `bam_scanner.hpp:3545` | `6 / 12 / 24` | `INFRA/TILE` | Numerical discretization: `6` shifts `10% chr21` `98->96`; `24` byte-identical on all 7 paired inputs (converged upward). |
+| `psi` / `rho` grid `(23, 32)` | `ploidy.py` | `(45, 69)` | `INFRA/TILE` | Numerical quadrature grid: 0 nulls move; 1–3 of 6 borderline 5–10% replicates flip (finer grid queued `v0.5.1`). |
+| `sig_g` grid (`10` pts) | `ploidy.py:922` | `5 / 10 / 20` | `INFRA/TILE` | Numerical quadrature grid: 0 nulls move; 1 `8%` rep flips, `10% 30x s102` ploidy `1.52->2.65`. |
+| `_SIGMA_SEG_GRID` (`36` + `0.0`) | `ploidy.py:42` | `18 / 36 / 72` | `INFRA/TILE` | Numerical quadrature grid: 0 nulls move; `5% 50x` ploidy `3.02->2.30` at `72`, `20%` panel `2.556->2.722`. |
+
+### 6c. Single-Cell Call-Rule Decision Thresholds (Unswept)
+
+In `v0.5.0`, `python/solvus/sccnv.py:586-594` changed the chromosome-level call rule from `pe >= 0.95` / `pa >= 0.95` (v0.4.1) to the plain maximum-posterior rule **`pe >= 0.50`** / **`pa >= 0.50`** under the rebuilt quadrature posteriors (`0/30` null false calls). The three effect-size floors remain unswept decision thresholds queued for `v0.5.1`:
+
+| Threshold | File | v0.4.1 -> v0.5.0 | Class | Notes |
+| --- | --- | --- | --- | --- |
+| `pe`, `pa` posterior cutoff | `python/solvus/sccnv.py:586-588` | `0.95 -> 0.50` | `DERIVED` (unswept) | Plain MAP (`>= 0.50`) rule for rebuilt posteriors; `0` false calls on all 45+ nulls. |
+| `abs(mu)` expression floor | `python/solvus/sccnv.py:586` | `0.08` (unchanged) | `UNSWEPT` (deferred `v0.5.1`) | Minimum `|log2_fc|` for expression-driven gain/loss call. |
+| `bd` allele floor | `python/solvus/sccnv.py:588` | `0.04` (unchanged) | `UNSWEPT` (deferred `v0.5.1`) | Minimum folded-BAF deviation for allele-driven CN-LOH call. |
+| `abs(mu)` secondary floor | `python/solvus/sccnv.py:589-592` | `0.12` (unchanged) | `UNSWEPT` (shadowed; deferred `v0.5.1`) | Nested under `elif pa >= 0.50` checking `pe >= 0.50 and abs(mu) >= 0.12`, which is shadowed by line 586 (`pe >= 0.50 and abs(mu) >= 0.08`); queued for cleanup in `v0.5.1`. |
+
+### 6d. Complete Programmatic Named-Constant List & Incomplete Unnamed-Literal Archive
+
+- **Infrastructure row added (`kEmitPostMin`):** `inline constexpr double kEmitPostMin = 0.05` (`src/solvus_core/bam_scanner.hpp:4536`, `INFRA/TILE`) — matches the existing `py_scan_somatic_htslib` emission cutoff (`post >= 0.05`) for inline Tier-0 pruning.
+- **All `43` unique C++ `constexpr` names added in `src/` (`47` total lines across `fa1eca92..HEAD`):** `B`, `C`, `K3`, `codes`, `kBetaShapeLo`, `kCovArtOdds`, `kDefBatchMax`, `kDiagUnmarkedDupRate`, `kEmitPostMin`, `kGhetConc`, `kIntMax`, `kKapSteps`, `kKappaBinomial`, `kKappaSearchHi`, `kKappaSearchLo`, `kLogTiny`, `kMuStart`, `kNoIdx`, `kNumBaseModels`, `kNumConc`, `kNumF`, `kNumMu`, `kNumQ`, `kNumSymBaf`, `kNumU16`, `kNumVafModels`, `kPiArtLo`, `kPiArtShLo`, `kPiGrid`, `kPiSomHi`, `kPowHalf`, `kRtbbTumorBins`, `kRtbbTumorCells`, `kSegJumpProb`, `kSymBafGrid`, `kTailSwitch`, `kTinyP`, `kTubeConc`, `kVafConcGrid`, `kVafMuGrid`, `kVafPriorInfo`, `kVafQGrid`, `pe0`.
+- **All `23` unique Python module-level `_UPPER` names added in `python/` (`23` total lines across `fa1eca92..HEAD`):** `_BAF_CONC_P_LOG_W`, `_BAF_P_LOG_W`, `_BAF_P_SPAN`, `_BAF_P_STEP`, `_EPS`, `_HALF_LRR_DF1`, `_LOG2_SINGLE_GAIN`, `_LOG_W0X`, `_LOG_W2X`, `_LOG_W2X_POST`, `_LOG_W2X_PURE`, `_LRR_BOX_ALPHAS`, `_LRR_BOX_LOG_W`, `_LRR_SIG_SEG_GRID`, `_NULL_LOG_BF_THRESH`, `_PSI_GRID_MAX`, `_PSI_GRID_MIN`, `_SIGMA_P_CONC_GRID`, `_SIGMA_P_HI_MULT`, `_SIGMA_P_LOG_STEP`, `_SIGMA_SEG_GRID`, `_TAU0_PRIOR_SD`, `_WGD_HYPERDIPLOID_SPAN`.
+- **Incomplete unnamed-literal inventory (deferred to `v0.5.1`):** Full line-by-line classification and active-regime sweeping of unnamed numeric literals added in `fa1eca92..HEAD` is **incomplete** and explicitly deferred to `v0.5.1`. Both complete verbatim diff dumps are archived in the repository and sdist:
+  - [`docs/c3_v050_float_literals.tsv`](docs/c3_v050_float_literals.tsv): **`147`** data rows (+1 header) — added lines in the 5 model files carrying non-trivial floating-point literals not verbatim in `v0.4.1` and not matching an already-listed named constant.
+  - [`docs/c3_v050_int_literals.tsv`](docs/c3_v050_int_literals.tsv): **`244`** data rows (+1 header) — added non-comment lines in the 5 model files carrying integer literals `>= 3` not verbatim in `v0.4.1`.
+  - Notable distinct new model literals inside those dumps (to be swept in `v0.5.1`): strand prior pseudo-count `(dx + 10.0) / (dn + 20.0)` with floor `0.05`, site weight `dm / (dm + 5.0)`, and default correlation `0.2` (`bam_scanner.hpp:3589-3617`); `pe0` shrinkage `20.0` and floor `0.01` (`:3607`); TiN site gate `t_alt >= 0.08 * t_dp` (`:4680`); tumor-only depth ceiling `25` / `2.5x` / `30` (`:4626, :7809`); `log_pg_t = -25` (`:4084`); `H_shared_abs` pseudo-count `0.02` with clamp `[1e-8, 2e-4]` (`:8580`); `p_gh = 0.50` / `p_gm = 0.25` (`:8154`); `sccnv.py` gene filter `0.02` (`:372`), init quantile `0.92` & `thr > 1.5` (`:169`), depth gate `50` (`:434`); `ploidy.py` refinement ceiling `6.0` (`:1773`), folded-BAF warp `0.498` / `1.5` (`:30`), BAF quadrature sizes `200`/`100`, `inv_pdet` clip `12.0` (`:1193`); reused `12.0`/`0.5` directional priors and `t_alt + 0.5` NegBin offset; plus `somatic.py` fallback defaults `800.0`, `5e-4`, and `0.002`.
+
+- **Gate scan (v0.5.0):** `0 FAIL`, `43 WARN` (C3_ACCEPTED_CLIFF: 20, C3_EMPIRICAL_CONSTANT: 6, C3_MAGIC_CLAMP: 15, C3_UNDOCUMENTED_NAMED_CONSTANT: 2) — exact count matching `gate_constant_inventory.py` on no-base, `--base-ref fa1eca92`, `--base-ref v0.4.1`, and `--base-ref 9723bc96`.

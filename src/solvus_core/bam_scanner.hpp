@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,8 +13,13 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "solvus_core/math_utils.hpp"
 #include "solvus_core/models.hpp"
@@ -22,6 +28,7 @@
 #ifdef SOLVUS_HAVE_HTSLIB
 #include <htslib/faidx.h>
 #include <htslib/hts.h>
+#include <htslib/kstring.h>
 #include <htslib/sam.h>
 #endif
 
@@ -37,11 +44,20 @@ inline constexpr int kMaxCalChunks = 16;               // Equal-basepair calibra
 inline constexpr uint64_t kMinCalChunkSites = 1000;    // Minimum interior normal sites in a chunk for per-chunk robust RT-BB pooling.
 inline constexpr double kRtbbPriorKappa = 2500.0;      // Weakly informative log-normal hyperprior median for kappa_sub (HARMLESS_FLAT).
 inline constexpr double kRtbbPriorSigma = 1.5;         // Weakly informative log-normal hyperprior log-SD for kappa_sub (HARMLESS_FLAT).
-inline constexpr double kMinKappaSub = 200.0;          // Lower bound on fitted tumor-channel Beta-Binomial concentration kappa_sub.
-inline constexpr double kMaxKappaSub = 25000.0;        // Upper bound on fitted tumor-channel Beta-Binomial concentration kappa_sub.
-inline constexpr double kMinKappaN = 200.0;            // Lower bound on fitted normal-channel Beta-Binomial concentration kappa_n.
-inline constexpr double kMaxKappaN = 15000.0;          // Upper bound on fitted normal-channel Beta-Binomial concentration kappa_n (0.6 * kMaxKappaSub).
+inline constexpr double kKappaSearchLo = 10.0;         // Numerical lower search bound for log-normal MAP RT-BB optimization (outside +-3.6 sigma of prior).
+inline constexpr double kKappaSearchHi = 1.0e8;        // Numerical upper search bound; MLEs reaching this limit take the exact Binomial PMF (kKappaBinomial).
+inline constexpr double kKappaBinomial = 1.0e13;       // Exact Binomial-limit sentinel passed to log_betabinom (triggers log_binom_pmf when ab > 1e12).
 inline constexpr double kRtbbChunkDf = 4.0;            // Student-t degrees of freedom for normal-chunk deviance IRLS (matches ploidy_hmm df = 4).
+// kVafMuGrid is defined canonically in models.hpp.
+
+// Map directed substitution (ref_idx, alt_idx) into the 6 canonical pyrimidine substitution classes:
+// 0:C>A, 1:C>G, 2:C>T, 3:T>A, 4:T>C, 5:T>G.
+inline int pyr6_idx(int r, int a) noexcept {
+    int rr = r, aa = a;
+    if (r == 0 || r == 2) { rr = 3 - r; aa = 3 - a; }
+    if (rr == 1) return (aa == 0) ? 0 : ((aa == 2) ? 1 : 2);
+    return (aa == 0) ? 3 : ((aa == 1) ? 4 : 5);
+}
 
 struct Interval {
     std::string chrom;
@@ -87,6 +103,7 @@ struct ScanResult {
     std::vector<DepthBin> depth_bins;
     int64_t total_bp = 0;
     int64_t callable_bp = 0;
+    int64_t n_candidates_evaluated = 0;
     bool converged = true;
     int n_iter = 0;
     std::vector<std::string> warnings;
@@ -549,12 +566,14 @@ inline int effective_mapq_split(const bam1_t* b) noexcept {
 }
 
 inline bool parse_sa_cigar_bounds(const char* p, int len, int& ref_len, int& q_start, int& q_end, int& aln_len) noexcept {
-    ref_len = 0; aln_len = 0;
-    int lead = 0, trail = 0, q_tot = 0;
+    ref_len = 0; aln_len = 0; q_start = 0; q_end = 0;
+    if (!p || len <= 0) return false;
+    constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+    int64_t ref_len64 = 0, aln_len64 = 0, lead = 0, trail = 0, q_tot = 0;
     bool seen_aln = false;
     int i = 0;
     while (i < len) {
-        int num = 0;
+        int64_t num = 0;
         if (p[i] < '0' || p[i] > '9') return false;
         while (i < len && p[i] >= '0' && p[i] <= '9') {
             if (num > 1000000) return false;
@@ -564,24 +583,31 @@ inline bool parse_sa_cigar_bounds(const char* p, int len, int& ref_len, int& q_s
         if (i >= len || num <= 0) return false;
         char op = p[i++];
         if (op == 'S' || op == 'H') {
+            if (q_tot > kIntMax - num) return false;
             q_tot += num;
             if (!seen_aln) lead += num;
             else trail += num;
         } else if (op == 'M' || op == '=' || op == 'X') {
+            if (ref_len64 > kIntMax - num || q_tot > kIntMax - num || aln_len64 > kIntMax - num) return false;
             seen_aln = true; trail = 0;
-            ref_len += num; q_tot += num; aln_len += num;
+            ref_len64 += num; q_tot += num; aln_len64 += num;
         } else if (op == 'I') {
+            if (q_tot > kIntMax - num) return false;
             seen_aln = true; trail = 0;
             q_tot += num;
         } else if (op == 'D' || op == 'N') {
+            if (ref_len64 > kIntMax - num) return false;
             seen_aln = true; trail = 0;
-            ref_len += num;
+            ref_len64 += num;
         } else if (op != 'P') {
             return false;
         }
     }
-    q_start = lead;
-    q_end = q_tot - trail;
+    if (lead > kIntMax || q_tot - trail > kIntMax) return false;
+    ref_len = static_cast<int>(ref_len64);
+    aln_len = static_cast<int>(aln_len64);
+    q_start = static_cast<int>(lead);
+    q_end = static_cast<int>(q_tot - trail);
     return seen_aln && ref_len > 0 && q_end > q_start;
 }
 
@@ -1101,6 +1127,8 @@ struct CalStats {
     uint64_t n_reads = 0;
     uint64_t n_reads_seq = 0;
     uint64_t n_reads_no_qual = 0;
+    uint64_t n_t_fdup = 0, n_t_r1_prop = 0, n_t_r1_dup_est = 0;
+    uint64_t n_n_fdup = 0, n_n_r1_prop = 0, n_n_r1_dup_est = 0;
     uint64_t n_reads_mi = 0;
     uint64_t n_dup_pairs = 0;
     uint64_t n_ss_mols = 0;
@@ -1129,10 +1157,20 @@ struct CalStats {
     std::array<std::array<uint64_t, kRtbbBins>, 3> n_rtbb_rsnv_dpsum{};
     std::array<std::array<uint64_t, kRtbbBins>, 3> n_rtbb_rsnv_sites{};
     static constexpr int kRtbbIndK = 6;
+    std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins> t_rtbb_snv_hist{};
+    std::array<std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins>, 3> t_rtbb_rsnv_hist{};
     std::array<std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins>, 4> n_rtbb_ins_hist{};
     std::array<std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins>, 4> n_rtbb_del_hist{};
     std::array<std::array<uint64_t, kRtbbBins>, 4> n_rtbb_ind_dpsum{};
     std::array<std::array<uint64_t, kRtbbBins>, 4> n_rtbb_ind_sites{};
+    // Normal-masked (n_dp >= 15, n_alt == 0, rep_bin == 0) tumor 2D orientation-resolved histograms
+    // per pyrimidine class (0..5) and log-spaced depth bin over [25, 1000]:
+    // cells: 0:k=0, 1:k=1, 2:k=2_same, 3:k=2_mix, 4:k=3_same, 5:k=3_mix, ..., 10:k>=6_same, 11:k>=6_mix.
+    static constexpr int kRtbbTumorBins = 12;
+    static constexpr int kRtbbTumorCells = 12;
+    std::array<std::array<std::array<uint64_t, kRtbbTumorCells>, kRtbbTumorBins>, 6> t_rtbb_hist{};
+    std::array<std::array<uint64_t, kRtbbTumorBins>, 2> t_rtbb_dpsum{};
+    std::array<std::array<uint64_t, kRtbbTumorBins>, 2> t_rtbb_sites{};
     // 4-bp binned proper-pair fragment-length histogram covering [0, 2000) bp (normal preferred, else tumor).
     static constexpr int kIsizeBins = 500; // Covers [0, 2000) bp at 4-bp resolution (matches kMaxSvDelLen).
     static constexpr int kIsizeBinWidth = 4;
@@ -1162,10 +1200,22 @@ struct CalStats {
     uint64_t bg_ref_fwd = 0;
     uint64_t bg_ref_tot = 0;
 
+    // Callable-reference locus-geometry MoM accumulators (interior strand & 3-bin read-end)
+    uint64_t str_m_sites = 0;
+    uint64_t str_sum_n = 0;
+    uint64_t str_sum_f = 0;
+    double str_sum_f2_n = 0.0;
+    uint64_t end_m_sites = 0;
+    uint64_t end_sum_n = 0;
+    std::array<uint64_t, 3> end_sum_c{};
+    std::array<double, 3> end_sum_c2_n{};
+
     void add(const CalStats& o) {
         n_reads += o.n_reads;
         n_reads_seq += o.n_reads_seq;
         n_reads_no_qual += o.n_reads_no_qual;
+        n_t_fdup += o.n_t_fdup; n_t_r1_prop += o.n_t_r1_prop; n_t_r1_dup_est += o.n_t_r1_dup_est;
+        n_n_fdup += o.n_n_fdup; n_n_r1_prop += o.n_n_r1_prop; n_n_r1_dup_est += o.n_n_r1_dup_est;
         n_reads_mi += o.n_reads_mi;
         n_dup_pairs += o.n_dup_pairs;
         n_ss_mols += o.n_ss_mols;
@@ -1186,10 +1236,12 @@ struct CalStats {
             n_rtbb_dpsum[bi] += o.n_rtbb_dpsum[bi];
             n_rtbb_sites[bi] += o.n_rtbb_sites[bi];
             for (int k = 0; k < 4; ++k) n_rtbb_hist[bi][k] += o.n_rtbb_hist[bi][k];
+            for (int k = 0; k < kRtbbIndK; ++k) t_rtbb_snv_hist[bi][k] += o.t_rtbb_snv_hist[bi][k];
             for (int rb = 0; rb < 3; ++rb) {
                 n_rtbb_rsnv_dpsum[rb][bi] += o.n_rtbb_rsnv_dpsum[rb][bi];
                 n_rtbb_rsnv_sites[rb][bi] += o.n_rtbb_rsnv_sites[rb][bi];
                 for (int k = 0; k < 4; ++k) n_rtbb_rsnv_hist[rb][bi][k] += o.n_rtbb_rsnv_hist[rb][bi][k];
+                for (int k = 0; k < kRtbbIndK; ++k) t_rtbb_rsnv_hist[rb][bi][k] += o.t_rtbb_rsnv_hist[rb][bi][k];
             }
             for (int rb = 0; rb < 4; ++rb) {
                 n_rtbb_ind_dpsum[rb][bi] += o.n_rtbb_ind_dpsum[rb][bi];
@@ -1197,6 +1249,17 @@ struct CalStats {
                 for (int k = 0; k < kRtbbIndK; ++k) {
                     n_rtbb_ins_hist[rb][bi][k] += o.n_rtbb_ins_hist[rb][bi][k];
                     n_rtbb_del_hist[rb][bi][k] += o.n_rtbb_del_hist[rb][bi][k];
+                }
+            }
+        }
+        for (int bi = 0; bi < kRtbbTumorBins; ++bi) {
+            for (int ct = 0; ct < 2; ++ct) {
+                t_rtbb_dpsum[ct][bi] += o.t_rtbb_dpsum[ct][bi];
+                t_rtbb_sites[ct][bi] += o.t_rtbb_sites[ct][bi];
+            }
+            for (int pc = 0; pc < 6; ++pc) {
+                for (int c = 0; c < kRtbbTumorCells; ++c) {
+                    t_rtbb_hist[pc][bi][c] += o.t_rtbb_hist[pc][bi][c];
                 }
             }
         }
@@ -1231,6 +1294,16 @@ struct CalStats {
         bg_ref_f1r2 += o.bg_ref_f1r2;
         bg_ref_fwd += o.bg_ref_fwd;
         bg_ref_tot += o.bg_ref_tot;
+        str_m_sites += o.str_m_sites;
+        str_sum_n += o.str_sum_n;
+        str_sum_f += o.str_sum_f;
+        str_sum_f2_n += o.str_sum_f2_n;
+        end_m_sites += o.end_m_sites;
+        end_sum_n += o.end_sum_n;
+        for (int i = 0; i < 3; ++i) {
+            end_sum_c[i] += o.end_sum_c[i];
+            end_sum_c2_n[i] += o.end_sum_c2_n[i];
+        }
     }
 };
 
@@ -1833,20 +1906,234 @@ struct NormIndelKey {
     }
 };
 
+inline void trim_heap_pages() noexcept {
+#if defined(__GLIBC__)
+    (void)::malloc_trim(0);
+#endif
+}
+
+// Fixed-block paged container eliminating std::vector doubling copies, shrink_to_fit reallocations,
+// and per-thread glibc arena fragmentation on large candidate streams.
+template <typename T, std::size_t kBlockElems>
+class PagedVec {
+    static_assert((kBlockElems & (kBlockElems - 1)) == 0 && kBlockElems > 0, "kBlockElems must be a power of 2");
+    std::vector<std::unique_ptr<T[]>> blocks_;
+    std::size_t n_ = 0;
+    std::size_t cap0_ = 0;
+
+public:
+    PagedVec() = default;
+    PagedVec(PagedVec&&) noexcept = default;
+    PagedVec& operator=(PagedVec&&) noexcept = default;
+    PagedVec(const PagedVec&) = delete;
+    PagedVec& operator=(const PagedVec&) = delete;
+
+    inline std::size_t size() const noexcept { return n_; }
+    inline bool empty() const noexcept { return n_ == 0; }
+    inline std::size_t capacity() const noexcept {
+        return blocks_.empty() ? 0 : (cap0_ + (blocks_.size() - 1) * kBlockElems);
+    }
+
+    inline void push_back(const T& v) {
+        if (n_ == 0) {
+            cap0_ = std::min<std::size_t>(4, kBlockElems);
+            blocks_.push_back(std::make_unique<T[]>(cap0_));
+        } else if (n_ == cap0_ && cap0_ < kBlockElems) {
+            const std::size_t nc = std::min<std::size_t>(cap0_ * 8, kBlockElems);
+            auto nb = std::make_unique<T[]>(nc);
+            std::copy_n(blocks_[0].get(), n_, nb.get());
+            blocks_[0] = std::move(nb);
+            cap0_ = nc;
+        } else if ((n_ & (kBlockElems - 1)) == 0) {
+            blocks_.push_back(std::make_unique<T[]>(kBlockElems));
+        }
+        blocks_.back()[n_ & (kBlockElems - 1)] = v;
+        ++n_;
+    }
+
+    inline T& operator[](std::size_t i) noexcept {
+        return blocks_[i / kBlockElems][i & (kBlockElems - 1)];
+    }
+    inline const T& operator[](std::size_t i) const noexcept {
+        return blocks_[i / kBlockElems][i & (kBlockElems - 1)];
+    }
+
+    template <typename Fn>
+    inline void for_each(Fn&& fn) const {
+        const std::size_t nb = blocks_.size();
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::size_t cnt = (b + 1 < nb) ? kBlockElems : (n_ - b * kBlockElems);
+            const T* p = blocks_[b].get();
+            for (std::size_t i = 0; i < cnt; ++i) fn(p[i]);
+        }
+    }
+
+    template <typename Fn>
+    inline void for_each_mut(Fn&& fn) {
+        const std::size_t nb = blocks_.size();
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::size_t cnt = (b + 1 < nb) ? kBlockElems : (n_ - b * kBlockElems);
+            T* p = blocks_[b].get();
+            for (std::size_t i = 0; i < cnt; ++i) fn(p[i]);
+        }
+    }
+
+    // Iterate every element in order and release each block immediately after scanning it.
+    template <typename Fn>
+    inline void consume_and_free(Fn&& fn) {
+        const std::size_t nb = blocks_.size();
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::size_t cnt = (b + 1 < nb) ? kBlockElems : (n_ - b * kBlockElems);
+            T* p = blocks_[b].get();
+            for (std::size_t i = 0; i < cnt; ++i) fn(p[i]);
+            blocks_[b].reset();
+        }
+        std::vector<std::unique_ptr<T[]>>().swap(blocks_);
+        n_ = 0;
+    }
+
+    inline void clear() noexcept {
+        std::vector<std::unique_ptr<T[]>>().swap(blocks_);
+        n_ = 0;
+    }
+};
+
+// Lossless compact SNV LocusCounts for fused calibration chunks (248 B vs 696 B for CandidateCall).
+// Any locus with a count > 65535 or hplen > 255 falls back losslessly to DeferredChunk::deferred_overflow.
+struct CompactDeferredSnv {
+    static constexpr int kNumU16 = 117;  // Exact number of int32_t count fields in LocusCounts.
+    int64_t pos0 = 0;
+    uint16_t cnt[kNumU16]{};
+    uint8_t ref_idx = 0;
+    uint8_t alt_idx = 0;
+    uint8_t hplen = 1;
+    uint8_t flags = 0;  // bits 0..1: rep_bin (0..3), bit 2: has_normal
+
+    static inline bool pack(int64_t p0, const LocusCounts& c, CompactDeferredSnv& out) noexcept {
+        if (c.is_indel || c.hplen < 0 || c.hplen > 255 || c.rep_bin < 0 || c.rep_bin > 3) return false;
+        const int32_t vals[kNumU16] = {
+            c.k_q[0], c.k_q[1], c.k_q[2], c.n_q[0], c.n_q[1], c.n_q[2],
+            c.k_q3_f1r2, c.n_q3_f1r2, c.k_q3_f2r1, c.n_q3_f2r1,
+            c.k_q3_f1_g[0], c.k_q3_f1_g[1], c.k_q3_f1_g[2], c.k_q3_f1_g[3], c.k_q3_f1_g[4], c.k_q3_f1_g[5], c.k_q3_f1_g[6], c.k_q3_f1_g[7], c.k_q3_f1_g[8],
+            c.n_q3_f1_g[0], c.n_q3_f1_g[1], c.n_q3_f1_g[2], c.n_q3_f1_g[3], c.n_q3_f1_g[4], c.n_q3_f1_g[5], c.n_q3_f1_g[6], c.n_q3_f1_g[7], c.n_q3_f1_g[8],
+            c.k_q3_f2_g[0], c.k_q3_f2_g[1], c.k_q3_f2_g[2], c.k_q3_f2_g[3], c.k_q3_f2_g[4], c.k_q3_f2_g[5], c.k_q3_f2_g[6], c.k_q3_f2_g[7], c.k_q3_f2_g[8],
+            c.n_q3_f2_g[0], c.n_q3_f2_g[1], c.n_q3_f2_g[2], c.n_q3_f2_g[3], c.n_q3_f2_g[4], c.n_q3_f2_g[5], c.n_q3_f2_g[6], c.n_q3_f2_g[7], c.n_q3_f2_g[8],
+            c.t_ss_ref, c.t_ss_alt, c.t_other_alt,
+            c.t_alt_f1r2, c.t_alt_f2r1, c.t_ref_f1r2, c.t_ref_f2r1,
+            c.t_alt_fwd, c.t_alt_rev, c.t_ref_fwd, c.t_ref_rev,
+            c.t_alt_fwd_e[0], c.t_alt_fwd_e[1], c.t_alt_fwd_e[2],
+            c.t_alt_rev_e[0], c.t_alt_rev_e[1], c.t_alt_rev_e[2],
+            c.t_ref_fwd_e[0], c.t_ref_fwd_e[1], c.t_ref_fwd_e[2],
+            c.t_ref_rev_e[0], c.t_ref_rev_e[1], c.t_ref_rev_e[2],
+            c.n_ref_fwd, c.n_ref_rev,
+            c.n_ref_fwd_e[0], c.n_ref_fwd_e[1], c.n_ref_fwd_e[2],
+            c.n_ref_rev_e[0], c.n_ref_rev_e[1], c.n_ref_rev_e[2],
+            c.n_end_ref[0], c.n_end_ref[1], c.n_end_ref[2],
+            c.end_ref[0], c.end_ref[1], c.end_ref[2], c.end_alt[0], c.end_alt[1], c.end_alt[2],
+            c.clip_ref[0], c.clip_ref[1], c.clip_ref[2], c.clip_alt[0], c.clip_alt[1], c.clip_alt[2],
+            c.bq_ref[0], c.bq_ref[1], c.bq_ref[2], c.bq_alt[0], c.bq_alt[1], c.bq_alt[2],
+            c.mq_ref[0], c.mq_ref[1], c.mq_ref[2], c.mq_alt[0], c.mq_alt[1], c.mq_alt[2],
+            c.nm_ref[0], c.nm_ref[1], c.nm_ref[2], c.nm_alt[0], c.nm_alt[1], c.nm_alt[2],
+            c.t_n_dup, c.t_k_dup, c.t_k_disc, c.t_n_dup_tot,
+            c.n_dp, c.n_alt, c.n_nearby_indel
+        };
+        for (int i = 0; i < kNumU16; ++i) {
+            if (vals[i] < 0 || vals[i] > 65535) return false;
+            out.cnt[i] = static_cast<uint16_t>(vals[i]);
+        }
+        out.pos0 = p0;
+        out.ref_idx = static_cast<uint8_t>(c.ref_idx);
+        out.alt_idx = static_cast<uint8_t>(c.alt_idx);
+        out.hplen = static_cast<uint8_t>(c.hplen);
+        out.flags = static_cast<uint8_t>((c.rep_bin & 3) | (c.has_normal ? 4 : 0));
+        return true;
+    }
+
+    inline void unpack(LocusCounts& c) const noexcept {
+        c = LocusCounts{};
+        c.is_indel = false;
+        c.is_del = false;
+        c.has_normal = (flags & 4u) != 0u;
+        c.ref_idx = static_cast<int>(ref_idx);
+        c.alt_idx = static_cast<int>(alt_idx);
+        c.hplen = static_cast<int>(hplen);
+        c.rep_bin = static_cast<int>(flags & 3u);
+        c.indel_len = 1;
+        int k = 0;
+        for (int i = 0; i < 3; ++i) c.k_q[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.n_q[i] = cnt[k++];
+        c.k_q3_f1r2 = cnt[k++]; c.n_q3_f1r2 = cnt[k++]; c.k_q3_f2r1 = cnt[k++]; c.n_q3_f2r1 = cnt[k++];
+        for (int i = 0; i < 9; ++i) c.k_q3_f1_g[i] = cnt[k++];
+        for (int i = 0; i < 9; ++i) c.n_q3_f1_g[i] = cnt[k++];
+        for (int i = 0; i < 9; ++i) c.k_q3_f2_g[i] = cnt[k++];
+        for (int i = 0; i < 9; ++i) c.n_q3_f2_g[i] = cnt[k++];
+        c.t_ss_ref = cnt[k++]; c.t_ss_alt = cnt[k++]; c.t_other_alt = cnt[k++];
+        c.t_alt_f1r2 = cnt[k++]; c.t_alt_f2r1 = cnt[k++]; c.t_ref_f1r2 = cnt[k++]; c.t_ref_f2r1 = cnt[k++];
+        c.t_alt_fwd = cnt[k++]; c.t_alt_rev = cnt[k++]; c.t_ref_fwd = cnt[k++]; c.t_ref_rev = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.t_alt_fwd_e[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.t_alt_rev_e[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.t_ref_fwd_e[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.t_ref_rev_e[i] = cnt[k++];
+        c.n_ref_fwd = cnt[k++]; c.n_ref_rev = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.n_ref_fwd_e[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.n_ref_rev_e[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.n_end_ref[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.end_ref[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.end_alt[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.clip_ref[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.clip_alt[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.bq_ref[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.bq_alt[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.mq_ref[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.mq_alt[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.nm_ref[i] = cnt[k++];
+        for (int i = 0; i < 3; ++i) c.nm_alt[i] = cnt[k++];
+        c.t_n_dup = cnt[k++]; c.t_k_dup = cnt[k++]; c.t_k_disc = cnt[k++]; c.t_n_dup_tot = cnt[k++];
+        c.n_dp = cnt[k++]; c.n_alt = cnt[k++]; c.n_nearby_indel = cnt[k++];
+    }
+};
+
 struct DeferredChunk {
+    PagedVec<CompactDeferredSnv, 1024> deferred_snvs;
+    std::vector<CandidateCall> deferred_overflow;
     std::map<std::pair<int64_t, int>, std::vector<RawReadObs>> t_sv_sa;
     std::map<NormIndelKey, LocusCounts> norm_indels;
     RealignPool ra_t_pool;
     RealignPool ra_n_pool;
     int tid = -1;
     int ntid = -1;
+    void push_snv(int64_t pos0, const std::string& chrom, int32_t seg_id, const LocusCounts& lc) {
+        CompactDeferredSnv cs;
+        if (CompactDeferredSnv::pack(pos0, lc, cs)) {
+            deferred_snvs.push_back(cs);
+            return;
+        }
+        CandidateCall cc;
+        cc.chrom = chrom;
+        cc.pos0 = pos0;
+        cc.seg_id = seg_id;
+        cc.ref = std::string(1, idx_to_base(lc.ref_idx));
+        cc.alt = std::string(1, idx_to_base(lc.alt_idx));
+        cc.counts = lc;
+        deferred_overflow.push_back(std::move(cc));
+    }
     void clear() {
+        deferred_snvs.clear();
+        std::vector<CandidateCall>().swap(deferred_overflow);
         t_sv_sa.clear();
         norm_indels.clear();
         ra_t_pool.clear();
         ra_n_pool.clear();
-        ra_t_pool.reads.shrink_to_fit(); ra_t_pool.cigars.shrink_to_fit(); ra_t_pool.seqs.shrink_to_fit(); ra_t_pool.quals.shrink_to_fit(); ra_t_pool.qnames.shrink_to_fit();
-        ra_n_pool.reads.shrink_to_fit(); ra_n_pool.cigars.shrink_to_fit(); ra_n_pool.seqs.shrink_to_fit(); ra_n_pool.quals.shrink_to_fit(); ra_n_pool.qnames.shrink_to_fit();
+        std::vector<CachedRead>().swap(ra_t_pool.reads);
+        std::vector<uint32_t>().swap(ra_t_pool.cigars);
+        std::vector<uint8_t>().swap(ra_t_pool.seqs);
+        std::vector<uint8_t>().swap(ra_t_pool.quals);
+        std::vector<char>().swap(ra_t_pool.qnames);
+        std::vector<CachedRead>().swap(ra_n_pool.reads);
+        std::vector<uint32_t>().swap(ra_n_pool.cigars);
+        std::vector<uint8_t>().swap(ra_n_pool.seqs);
+        std::vector<uint8_t>().swap(ra_n_pool.quals);
+        std::vector<char>().swap(ra_n_pool.qnames);
         tid = ntid = -1;
     }
 };
@@ -1855,6 +2142,8 @@ struct CalTumorSlot {
     uint16_t cnt[4];
     uint16_t f1[4];
     uint16_t f2[4];
+    uint8_t tf1[4];
+    uint8_t tf2[4];
     uint16_t ed_tot[3];
     uint16_t ed_err[3];
     uint16_t bq_tot[4];
@@ -1869,6 +2158,8 @@ struct CalTumorSlot {
     int32_t d_ed_ref[2];
     int32_t d_q20_int;
     int32_t d_ov_cnt;
+    uint16_t fwd_int;
+    int32_t d_fwd_int;
 };
 
 struct CalNormalSlot {
@@ -1890,6 +2181,7 @@ struct ThreadScratch {
     // L2-resident calibration ring buffers (32768 slots = ~2.6 MB tumor, ~1.0 MB normal; dynamically grown only if read > 32 kb)
     std::vector<CalTumorSlot> cal_t_ring;
     std::vector<CalNormalSlot> cal_n_ring;
+    std::vector<uint32_t> cal_t_packed;
     std::vector<uint16_t> feat_ev_buf;
     // Chunk-wide compact indel/clip/germline arrays (~7 MB)
     std::vector<uint16_t> p_t_indel, p_t_rclip, p_t_lclip;
@@ -1965,18 +2257,102 @@ struct ChunkCalState {
     int32_t cur_ed_ref[2] = {0, 0};
     int32_t cur_q20_int = 0;
     int32_t cur_ov_cnt = 0;
+    int32_t cur_fwd_int = 0;
 
     std::size_t n_rsz = 0, n_rmask = 0;
     int64_t n_flush = 0;
     int32_t cur_n_ref = 0, cur_n_end = 0, cur_n_ov = 0;
     bool n_init = false;
+    int64_t dup_last_pos[2] = {-1, -1};
+    std::vector<uint64_t> dup_pos_keys[2];
+    inline void observe_dup_diag(int side, const bam1_t* b, bool has_mi) {
+        if (has_mi) return;
+        const uint16_t fl = b->core.flag;
+        if (fl & BAM_FDUP) {
+            if (side == 0) st->n_t_fdup += 1; else st->n_n_fdup += 1;
+            return;
+        }
+        if ((fl & (BAM_FPAIRED | BAM_FPROPER_PAIR | BAM_FREAD1)) != (BAM_FPAIRED | BAM_FPROPER_PAIR | BAM_FREAD1)) return;
+        if (side == 0) st->n_t_r1_prop += 1; else st->n_n_r1_prop += 1;
+        const int64_t pos = b->core.pos;
+        if (pos != dup_last_pos[side]) { dup_last_pos[side] = pos; dup_pos_keys[side].clear(); }
+        if (dup_pos_keys[side].size() >= 128u) {
+            if (side == 0) st->n_t_r1_dup_est += 1; else st->n_n_r1_dup_est += 1;
+            return;
+        }
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(b->core.mpos)) << 32)
+                           ^ (static_cast<uint64_t>(static_cast<uint32_t>(b->core.isize)) << 1)
+                           ^ static_cast<uint64_t>((fl & BAM_FREVERSE) != 0);
+        for (uint64_t k : dup_pos_keys[side]) {
+            if (k == key) {
+                if (side == 0) st->n_t_r1_dup_est += 1; else st->n_n_r1_dup_est += 1;
+                return;
+            }
+        }
+        dup_pos_keys[side].push_back(key);
+    }
+    bool collect_t_rtbb = false;
 
     std::vector<std::pair<uint64_t, uint8_t>> mi_sample;
     std::map<int64_t, std::vector<RawReadObs>> dup_probes;
+    uint32_t dup_probes_seen = 0;
+    int64_t t_mm_max_span = 0;
+    std::unordered_set<uint64_t> t_ov_mm;
+
+    void flush_dup_probes_before(int64_t limit_g) {
+        if (dup_probes.empty()) return;
+        CalStats& s_out = *st;
+        LocusCollapsed lc;
+        auto it = dup_probes.begin();
+        while (it != dup_probes.end() && it->first < limit_g) {
+            const int rb = static_cast<int>(ref_idx_p[it->first - rs0]);
+            if (rb >= 0) {
+                collapse_observations(it->second, 4, lc);
+                if (lc.n_dup_tot > 0) {
+                    s_out.dup_site_pairs += static_cast<uint64_t>(lc.n_dup_tot);
+                    s_out.dup_site_disc += static_cast<uint64_t>(lc.disc_alleles.size() / 2);
+                    int d_alt[4] = {0, 0, 0, 0};
+                    for (const auto& o : lc.obs) {
+                        if (o.is_duplex && o.allele != rb && o.allele >= 0 && o.allele < 4) d_alt[o.allele]++;
+                    }
+                    for (int a = 0; a < 4; ++a) if (a != rb && d_alt[a] == 1) s_out.dup_site_alt_bg += 1;
+                }
+            }
+            it = dup_probes.erase(it);
+        }
+    }
 
     static inline uint32_t sat16(uint32_t v) noexcept { return (v < 65535u) ? v : 65535u; }
 
-    void init(ThreadScratch& sc_, CalStats& st_, int64_t s0, int64_t e0, int64_t rs0_, bool init_normal) {
+    static inline const std::array<uint8_t, 1001>& rtbb_snv_lut() noexcept {
+        static const auto t = []() {
+            std::array<uint8_t, 1001> out{};
+            const double log25 = std::log(25.0), log_span = std::log(1000.0) - log25;
+            for (int d = 25; d <= 1000; ++d) {
+                out[static_cast<std::size_t>(d)] = static_cast<uint8_t>(
+                    std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log25) / log_span) * CalStats::kRtbbBins),
+                               0, CalStats::kRtbbBins - 1));
+            }
+            return out;
+        }();
+        return t;
+    }
+
+    static inline const std::array<uint8_t, 1001>& rtbb_ind_lut() noexcept {
+        static const auto t = []() {
+            std::array<uint8_t, 1001> out{};
+            const double log15 = std::log(15.0), log_span_ind = std::log(1000.0) - log15;
+            for (int d = 15; d <= 1000; ++d) {
+                out[static_cast<std::size_t>(d)] = static_cast<uint8_t>(
+                    std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log15) / log_span_ind) * CalStats::kRtbbBins),
+                               0, CalStats::kRtbbBins - 1));
+            }
+            return out;
+        }();
+        return t;
+    }
+
+    void init(ThreadScratch& sc_, CalStats& st_, int64_t s0, int64_t e0, int64_t rs0_, bool init_normal, bool collect_t_rtbb_ = false) {
         sc = &sc_;
         st = &st_;
         start0 = s0; end0 = e0; L = e0 - s0;
@@ -1997,11 +2373,18 @@ struct ChunkCalState {
         cur_f1_bt[0] = cur_f1_bt[1] = cur_f1_bt[2] = 0;
         cur_f2_bt[0] = cur_f2_bt[1] = cur_f2_bt[2] = 0;
         cur_ed_ref[0] = cur_ed_ref[1] = 0;
-        cur_q20_int = 0; cur_ov_cnt = 0;
+        cur_q20_int = 0; cur_ov_cnt = 0; cur_fwd_int = 0;
+        dup_probes_seen = 0;
+        dup_last_pos[0] = dup_last_pos[1] = -1;
+        dup_pos_keys[0].clear(); dup_pos_keys[1].clear();
+        t_mm_max_span = 0;
+        t_ov_mm.clear();
         n_init = init_normal;
+        collect_t_rtbb = collect_t_rtbb_;
         if (init_normal) {
             n_rsz = kInitRing; n_rmask = n_rsz - 1;
             sc->cal_n_ring.assign(n_rsz, CalNormalSlot{});
+            sc->cal_t_packed.assign(static_cast<std::size_t>(L), 0u);
             n_flush = 0;
             cur_n_ref = cur_n_end = cur_n_ov = 0;
         }
@@ -2031,6 +2414,7 @@ struct ChunkCalState {
             cur_ed_ref[0] += s.d_ed_ref[0]; cur_ed_ref[1] += s.d_ed_ref[1];
             cur_q20_int += s.d_q20_int;
             cur_ov_cnt += s.d_ov_cnt;
+            cur_fwd_int += s.d_fwd_int;
             const int rb = static_cast<int>(ref_idx_p[ref_off0 + t_flush]);
             if (rb >= 0) {
                 const uint32_t af1 = static_cast<uint32_t>(cur_f1_bt[0] + cur_f1_bt[1] + cur_f1_bt[2]);
@@ -2047,6 +2431,64 @@ struct ChunkCalState {
                 const uint32_t alt_tot = (static_cast<uint32_t>(s.f1[0]) + s.f1[1] + s.f1[2] + s.f1[3] - s.f1[rb])
                                        + (static_cast<uint32_t>(s.f2[0]) + s.f2[1] + s.f2[2] + s.f2[3] - s.f2[rb]);
                 const uint32_t dp = r1 + r2 + alt_tot;
+                if (n_init && rb1_p[static_cast<std::size_t>(t_flush)] == 0u) {
+                    uint32_t t_alt_d = 0;
+                    for (int a = 0; a < 4; ++a) if (a != rb) t_alt_d += static_cast<uint32_t>(s.tf1[a]) + static_cast<uint32_t>(s.tf2[a]);
+                    const uint32_t t_ref_all = sat16(s.ed_tot[0] + aed0) + sat16(s.ed_tot[1] + aed1) + sat16(s.ed_tot[2] + aall)
+                                             - std::min<uint32_t>(sat16(s.ed_tot[0] + aed0) + sat16(s.ed_tot[1] + aed1) + sat16(s.ed_tot[2] + aall),
+                                                                  static_cast<uint32_t>(s.ed_err[0]) + s.ed_err[1] + s.ed_err[2]);
+                    const uint32_t tidp = t_ref_all + t_alt_d;
+                    if (tidp >= 25u && tidp <= 1000u) {
+                        uint32_t pk = tidp;
+                        int sh = 10;
+                        for (int a = 0; a < 4; ++a) {
+                            if (a == rb) continue;
+                            const uint32_t k1 = static_cast<uint32_t>(s.tf1[a]);
+                            const uint32_t k2 = static_cast<uint32_t>(s.tf2[a]);
+                            const uint32_t ka = std::min<uint32_t>(6u, k1 + k2);
+                            const uint32_t is_mix = (ka >= 2u && k1 > 0u && k2 > 0u) ? 1u : 0u;
+                            pk |= ((ka | (is_mix << 3)) << sh);
+                            sh += 4;
+                        }
+                        sc->cal_t_packed[static_cast<std::size_t>(t_flush)] = pk;
+                    }
+                }
+                if (collect_t_rtbb) {
+                    const std::size_t u = static_cast<std::size_t>(t_flush);
+                    if (dp >= 25u && dp <= 1000u) {
+                        const int rbin_cached = static_cast<int>(rb1_p[u]);
+                        const int bi = static_cast<int>(rtbb_snv_lut()[dp]);
+                        if (rbin_cached == 0) {
+                            s_out.n_rtbb_dpsum[bi] += dp;
+                            s_out.n_rtbb_sites[bi] += 1;
+                            for (int a = 0; a < 4; ++a) {
+                                if (a == rb) continue;
+                                const uint32_t ka = static_cast<uint32_t>(s.f1[a]) + static_cast<uint32_t>(s.f2[a]);
+                                if (ka < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.t_rtbb_snv_hist[bi][ka] += 1;
+                            }
+                        } else {
+                            const int ridx = rbin_cached - 1;
+                            s_out.n_rtbb_rsnv_dpsum[ridx][bi] += dp;
+                            s_out.n_rtbb_rsnv_sites[ridx][bi] += 1;
+                            for (int a = 0; a < 4; ++a) {
+                                if (a == rb) continue;
+                                const uint32_t ka = static_cast<uint32_t>(s.f1[a]) + static_cast<uint32_t>(s.f2[a]);
+                                if (ka < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.t_rtbb_rsnv_hist[ridx][bi][ka] += 1;
+                            }
+                        }
+                    }
+                    const uint32_t idp_t_all = sat16(s.ind_dp + aall + aed0 + aed1);
+                    if (idp_t_all >= 15u && idp_t_all <= 1000u) {
+                        const int rbin_i = static_cast<int>(rb4_p[u]);
+                        const int bi_i = static_cast<int>(rtbb_ind_lut()[idp_t_all]);
+                        const uint32_t tins = static_cast<uint32_t>(s.ins) + static_cast<uint32_t>(s.ins_long);
+                        const uint32_t tdel = static_cast<uint32_t>(s.del) + static_cast<uint32_t>(s.del_long);
+                        s_out.n_rtbb_ind_dpsum[rbin_i][bi_i] += idp_t_all;
+                        s_out.n_rtbb_ind_sites[rbin_i][bi_i] += 1;
+                        if (tins < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.n_rtbb_ins_hist[rbin_i][bi_i][tins] += 1;
+                        if (tdel < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.n_rtbb_del_hist[rbin_i][bi_i][tdel] += 1;
+                    }
+                }
                 if (dp >= 10u && alt_tot * 20u < dp * 3u) {
                     const int rbin = static_cast<int>(rb1_p[static_cast<std::size_t>(t_flush)]);
                     s_out.rep_snv_tot[rbin] += dp;
@@ -2060,9 +2502,31 @@ struct ChunkCalState {
                             s_out.err_f1r2[si] += s.f1[a];
                             s_out.err_f2r1[si] += s.f2[a];
                         }
-                        s_out.ed_tot[0] += sat16(s.ed_tot[0] + aed0);
-                        s_out.ed_tot[1] += sat16(s.ed_tot[1] + aed1);
-                        s_out.ed_tot[2] += sat16(s.ed_tot[2] + aall);
+                        const uint32_t e0 = sat16(s.ed_tot[0] + aed0);
+                        const uint32_t e1 = sat16(s.ed_tot[1] + aed1);
+                        const uint32_t e2 = sat16(s.ed_tot[2] + aall);
+                        s_out.ed_tot[0] += e0;
+                        s_out.ed_tot[1] += e1;
+                        s_out.ed_tot[2] += e2;
+                        const uint32_t ref_int_tot = r1 + r2;
+                        if (ref_int_tot >= 10u) {
+                            const uint32_t ref_int_fwd = std::min(ref_int_tot, sat16(s.fwd_int + static_cast<uint32_t>(cur_fwd_int)));
+                            s_out.str_m_sites += 1;
+                            s_out.str_sum_n += ref_int_tot;
+                            s_out.str_sum_f += ref_int_fwd;
+                            s_out.str_sum_f2_n += (static_cast<double>(ref_int_fwd) * static_cast<double>(ref_int_fwd)) / static_cast<double>(ref_int_tot);
+                        }
+                        const uint32_t en = e0 + e1 + e2;
+                        if (en >= 10u) {
+                            s_out.end_m_sites += 1;
+                            s_out.end_sum_n += en;
+                            const uint32_t ec[3] = {e0, e1, e2};
+                            const double den = static_cast<double>(en);
+                            for (int b = 0; b < 3; ++b) {
+                                s_out.end_sum_c[b] += ec[b];
+                                s_out.end_sum_c2_n[b] += (static_cast<double>(ec[b]) * static_cast<double>(ec[b])) / den;
+                            }
+                        }
                         s_out.ed_err[0] += s.ed_err[0];
                         s_out.ed_err[1] += s.ed_err[1];
                         s_out.ed_err[2] += s.ed_err[2];
@@ -2090,6 +2554,7 @@ struct ChunkCalState {
             }
             s = CalTumorSlot{};
         }
+        if (!dup_probes.empty()) flush_dup_probes_before(start0 + target);
     }
 
     void add_tumor_read(const bam1_t* b, bool has_mi, const Hash128& mih, uint8_t mis, int mq) {
@@ -2133,7 +2598,15 @@ struct ChunkCalState {
             grow_t_ring(off_e);
         }
         Hash128 qh{};
-        if (has_mi) { const char* qn = bam_get_qname(b); qh = hash_bytes_128(qn, std::strlen(qn)); }
+        uint64_t qh64 = 0;
+        bool has_qh64 = false;
+        const bool is_pp_same = ((fl & BAM_FPROPER_PAIR) != 0) && (b->core.mtid == b->core.tid);
+        if (has_mi) {
+            const char* qn = bam_get_qname(b);
+            qh = hash_bytes_128(qn, fast_qname_len(b, qn));
+            qh64 = qh.h1 ^ qh.h2;
+            has_qh64 = true;
+        }
         int64_t ov_s = -1, ov_e = -1;
         if ((fl & BAM_FREAD2) && (fl & BAM_FPROPER_PAIR) && b->core.mtid == b->core.tid) { ov_s = b->core.mpos; ov_e = ov_s + qlen; }
         const bool has_ov = (ov_s >= 0 && rtmp > ov_s && rstart < ov_e);
@@ -2171,6 +2644,7 @@ struct ChunkCalState {
                     if (eb == 2) {
                         uint16_t* ori = f1r2 ? s.f1 : s.f2;
                         if (ori[qb] < 65535) ++ori[qb];
+                        if (!is_mm && !is_rev && s.fwd_int < 65535) ++s.fwd_int;
                         const int bt = (qeff < 35) ? 1 : ((qeff < 40) ? 2 : 3);
                         if (s.bq_tot[bt] < 65535) ++s.bq_tot[bt];
                         if (is_mm && s.bq_err[bt] < 65535) ++s.bq_err[bt];
@@ -2178,6 +2652,33 @@ struct ChunkCalState {
                 } else if (qeff >= 20 && ed > 11) {
                     if (s.bq_tot[0] < 65535) ++s.bq_tot[0];
                     if (is_mm && s.bq_err[0] < 65535) ++s.bq_err[0];
+                }
+            }
+            if (n_init && !has_mi && is_mm && bq >= 30 && mq >= 30) {
+                bool count_mm = true;
+                if (is_pp_same) {
+                    const int64_t mpos = b->core.mpos;
+                    const bool may_ov_left = (rstart <= mpos && rtmp > mpos && g >= mpos);
+                    const bool may_ov_right = (rstart > mpos && !t_ov_mm.empty() && (rstart - mpos) < t_mm_max_span);
+                    if (may_ov_left || may_ov_right) {
+                        if (!has_qh64) {
+                            const char* qn = bam_get_qname(b);
+                            const Hash128 htmp = hash_bytes_128(qn, fast_qname_len(b, qn));
+                            qh64 = htmp.h1 ^ htmp.h2;
+                            has_qh64 = true;
+                        }
+                        const uint64_t mm_key = splitmix64(qh64 ^ (static_cast<uint64_t>(g) * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(qb) << 61));
+                        if (t_ov_mm.erase(mm_key) > 0) {
+                            count_mm = false;
+                        } else if (may_ov_left) {
+                            t_ov_mm.insert(mm_key);
+                            if (rtmp - rstart > t_mm_max_span) t_mm_max_span = rtmp - rstart;
+                        }
+                    }
+                }
+                if (count_mm) {
+                    uint8_t* tori = f1r2 ? s.tf1 : s.tf2;
+                    if (tori[qb] < 255) ++tori[qb];
                 }
             }
             if (!is_mm && bq >= 20 && mq20) {
@@ -2193,10 +2694,17 @@ struct ChunkCalState {
                 }
                 ev_ptr[n_ev++] = static_cast<uint16_t>(base_mask | (ed <= 5 ? 2u : 0u) | (cd <= 8 ? 4u : 0u) | (bq < 15 ? 16u : 0u) | (is_mm ? 64u : 0u));
             }
-            if (has_mi && (g % 31 == 0) && (dup_probes.size() < 4000 || dup_probes.find(g) != dup_probes.end())) {
-                dup_probes[g].push_back({mih, qh, qb, mis, 1, static_cast<uint8_t>(bq), static_cast<uint8_t>(mq),
-                    static_cast<uint8_t>(f1r2), static_cast<uint8_t>(is_rev), 2, 2, 2,
-                    static_cast<uint8_t>((fl & BAM_FREAD2) != 0), static_cast<uint8_t>(!has_qual)});
+            if (has_mi && (g % 31 == 0)) {
+                auto dit = dup_probes.find(g);
+                if (dit != dup_probes.end() || dup_probes_seen < 4000u) {
+                    if (dit == dup_probes.end()) {
+                        dit = dup_probes.emplace(g, std::vector<RawReadObs>{}).first;
+                        ++dup_probes_seen;
+                    }
+                    dit->second.push_back({mih, qh, qb, mis, 1, static_cast<uint8_t>(bq), static_cast<uint8_t>(mq),
+                        static_cast<uint8_t>(f1r2), static_cast<uint8_t>(is_rev), 2, 2, 2,
+                        static_cast<uint8_t>((fl & BAM_FREAD2) != 0), static_cast<uint8_t>(!has_qual)});
+                }
             }
         };
         auto emit_g64 = [&](int64_t g_lo, int64_t g_hi, uint8_t end_bit) {
@@ -2287,6 +2795,7 @@ struct ChunkCalState {
                             if (run_bt >= 0) {
                                 if (f1r2) { ++ring[static_cast<std::size_t>(run_off_s) & t_rmask].d_f1_bt[run_bt]; --ring[static_cast<std::size_t>(oe) & t_rmask].d_f1_bt[run_bt]; }
                                 else { ++ring[static_cast<std::size_t>(run_off_s) & t_rmask].d_f2_bt[run_bt]; --ring[static_cast<std::size_t>(oe) & t_rmask].d_f2_bt[run_bt]; }
+                                if (!is_rev) { ++ring[static_cast<std::size_t>(run_off_s) & t_rmask].d_fwd_int; --ring[static_cast<std::size_t>(oe) & t_rmask].d_fwd_int; }
                                 run_bt = -1;
                             }
                         };
@@ -2464,6 +2973,12 @@ struct ChunkCalState {
             for (int d = 15; d <= 1000; ++d) t[static_cast<std::size_t>(d)] = static_cast<uint8_t>(std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log15) / log_span_ind) * CalStats::kRtbbBins), 0, CalStats::kRtbbBins - 1));
             return t;
         }();
+        static const auto kBiTum = []() {
+            std::array<uint8_t, 1001> t{};
+            const double log25 = std::log(25.0), log_span = std::log(1000.0) - log25;
+            for (int d = 25; d <= 1000; ++d) t[static_cast<std::size_t>(d)] = static_cast<uint8_t>(std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log25) / log_span) * CalStats::kRtbbTumorBins), 0, CalStats::kRtbbTumorBins - 1));
+            return t;
+        }();
         CalNormalSlot* __restrict__ ring = sc->cal_n_ring.data();
         CalStats& s_out = *st;
         for (; n_flush < target; ++n_flush) {
@@ -2499,6 +3014,26 @@ struct ChunkCalState {
                 const uint32_t nref = sat16(s.cnt[rb] + add_r + add_end + static_cast<uint32_t>(cur_n_ov));
                 const uint32_t alt = static_cast<uint32_t>(s.cnt[0]) + s.cnt[1] + s.cnt[2] + s.cnt[3] - s.cnt[rb];
                 const uint32_t dp = nref + alt;
+                if (dp >= 15u && alt == 0u) {
+                    const uint32_t pk = sc->cal_t_packed[u];
+                    if (pk != 0u) {
+                        const uint32_t tidp = pk & 1023u;
+                        const int bi_t = static_cast<int>(kBiTum[tidp]);
+                        const int ct = (rb == 1 || rb == 2) ? 0 : 1;
+                        s_out.t_rtbb_dpsum[ct][bi_t] += tidp;
+                        s_out.t_rtbb_sites[ct][bi_t] += 1;
+                        int sh = 10;
+                        for (int a = 0; a < 4; ++a) {
+                            if (a == rb) continue;
+                            const uint32_t v4 = (pk >> sh) & 15u;
+                            sh += 4;
+                            const uint32_t ka = v4 & 7u;
+                            const uint32_t mix = (v4 >> 3) & 1u;
+                            const uint32_t cell = (ka <= 1u) ? ka : (2u + 2u * (ka - 2u) + mix);
+                            s_out.t_rtbb_hist[pyr6_idx(rb, a)][bi_t][cell] += 1;
+                        }
+                    }
+                }
                 if (dp >= 10u && alt * 20u < dp * 3u) {
                     s_out.n_ref_tot[rb] += nref;
                     for (int a = 0; a < 4; ++a) if (a != rb) s_out.n_err_tot[sub_idx(rb, a)] += s.cnt[a];
@@ -2525,10 +3060,11 @@ struct ChunkCalState {
             ++st->n_isize_hist[static_cast<std::size_t>(b->core.isize / CalStats::kIsizeBinWidth)];
         }
         const int64_t off_s = rstart - start0;
-        if (off_s - n_flush >= 1024) flush_n_to(off_s);
+        const int64_t flush_lim = std::min(off_s, t_flush);
+        if (flush_lim - n_flush >= 1024) flush_n_to(flush_lim);
         const int64_t off_e = std::min(L, rend - start0);
         if (off_e >= n_flush + static_cast<int64_t>(n_rsz) - 2) {
-            if (off_s > n_flush) flush_n_to(off_s);
+            if (flush_lim > n_flush) flush_n_to(flush_lim);
             grow_n_ring(off_e);
         }
         int64_t ov_s = -1, ov_e = -1;
@@ -2671,20 +3207,11 @@ struct ChunkCalState {
                 i = j;
             }
         }
-        if (!dup_probes.empty()) {
-            LocusCollapsed lc;
-            for (auto& kv : dup_probes) {
-                int rb = static_cast<int>(ref_idx_p[kv.first - rs0]);
-                if (rb < 0) continue;
-                collapse_observations(kv.second, 4, lc);
-                if (lc.n_dup_tot <= 0) continue;
-                s_out.dup_site_pairs += static_cast<uint64_t>(lc.n_dup_tot);
-                s_out.dup_site_disc += static_cast<uint64_t>(lc.disc_alleles.size() / 2);
-                int d_alt[4] = {0, 0, 0, 0};
-                for (const auto& o : lc.obs) if (o.is_duplex && o.allele != rb && o.allele >= 0 && o.allele < 4) d_alt[o.allele]++;
-                for (int a = 0; a < 4; ++a) if (a != rb && d_alt[a] == 1) s_out.dup_site_alt_bg += 1;
-            }
-        }
+        flush_dup_probes_before(std::numeric_limits<int64_t>::max());
+        dup_probes.clear();
+        mi_sample.clear();
+        mi_sample.shrink_to_fit();
+        t_ov_mm.clear();
     }
 };
 
@@ -2708,7 +3235,7 @@ inline void calibrate_chunk(
     fetch_ref_and_idx(h.fai.get(), iv.chrom, rs0, iv.end0 + kPad, h.sc.ref, h.sc.ref_idx);
     build_ref_packed(h.sc.ref, h.sc.ref_p0, h.sc.ref_p1);
     ChunkCalState cal;
-    cal.init(h.sc, st, iv.start0, iv.end0, rs0, ntid >= 0);
+    cal.init(h.sc, st, iv.start0, iv.end0, rs0, ntid >= 0, !(h.nf && h.ni));
     bam1_t* b = h.b.get();
     {
         while (safe_sam_itr_next(h.tf.get(), itr.get(), b) >= 0) {
@@ -2718,6 +3245,7 @@ inline void calibrate_chunk(
             const bool want_mq = (b->core.qual != 0);
             FastAuxTags tags = want_mq ? scan_bam_aux_fast<true, true>(b) : scan_bam_aux_fast<true, false>(b);
             decode_umi_from_aux(tags, has_mi, mih, mis);
+            if (b->core.pos >= iv.start0 && b->core.pos < iv.end0) cal.observe_dup_diag(0, b, has_mi);
             if (!has_mi && (fl & BAM_FDUP)) continue;
             const int mq = want_mq ? effective_mapq_from_aux(b, tags.as, tags.xs) : 0;
             cal.add_tumor_read(b, has_mi, mih, mis, mq);
@@ -2733,7 +3261,7 @@ inline void calibrate_chunk(
                 FastAuxTags tags = scan_bam_aux_fast<true, true>(b);
                 bool has_mi = false; Hash128 mih{}; uint8_t mis = 0;
                 decode_umi_from_aux(tags, has_mi, mih, mis);
-                if (!has_mi) continue;
+                if (!has_mi) { if (b->core.pos >= iv.start0 && b->core.pos < iv.end0) cal.observe_dup_diag(1, b, false); continue; }
                 nmq = effective_mapq_from_aux(b, tags.as, tags.xs);
             } else {
                 nmq = effective_mapq(b);
@@ -2749,10 +3277,314 @@ inline void calibrate_chunk(
     cal.finish();
 }
 
-inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalStats>* cal_parts = nullptr) {
+
+// Exact 2D orientation-resolved (same vs mixed F1R2/F2R1) tumor-channel dispersion BMA.
+// Compares H_same (kappa_t = kap_anchor) vs H_cross (kappa_t < kap_anchor) across pyrimidine classes
+// [c_begin, c_end). Background noise is modeled as independent per-orientation Beta-Binomials
+// k_1 ~ BB(n/2, mu_c, kappa_t) perp k_2 ~ BB(n/2, mu_c, kappa_t), which places excess overdispersion
+// preferentially into single-orientation (same) pairs, whereas double-stranded somatic mutations
+// (marginalized identically over kVafMuGrid[1..7] in both H_same and H_cross) split (k_1, k_2)
+// binomially into same/mixed. Each unbounded scalar parameter (pi_s, kappa_t) pays symmetric
+// 1-parameter Schwarz BIC (0.5 * log N).
+inline double fit_rtbb_tumor_2d_bma(
+    const double hist[6][CalStats::kRtbbTumorBins][CalStats::kRtbbTumorCells],
+    const int bin_n[2][CalStats::kRtbbTumorBins],
+    const bool bin_ok[2][CalStats::kRtbbTumorBins],
+    int c_begin,
+    int c_end,
+    double kap_anchor
+) noexcept {
+    constexpr int B = CalStats::kRtbbTumorBins;
+    constexpr int C = CalStats::kRtbbTumorCells;
+    const double kap_hi = std::clamp(kap_anchor, kKappaSearchLo, kKappaSearchHi);
+    const double lkn = std::log(kap_hi);
+    const double lk_lo = std::log(kKappaSearchLo);
+    if (lkn <= lk_lo + 1e-6) return kap_hi;
+
+    int act_bi[6][B]{};
+    int act_n[6][B]{};
+    double act_tot[6][B]{};
+    int n_act[6]{};
+    double c1_class[6]{};
+    double tot_class[6]{};
+    double tot_all = 0.0;
+    for (int c = c_begin; c < c_end; ++c) {
+        const int ct = (c < 3) ? 0 : 1;
+        for (int bi = 0; bi < B; ++bi) {
+            if (!bin_ok[ct][bi]) continue;
+            double s = 0.0;
+            for (int j = 0; j < C; ++j) s += hist[c][bi][j];
+            if (s <= 0.0) continue;
+            const int ai = n_act[c]++;
+            act_bi[c][ai] = bi;
+            act_n[c][ai] = bin_n[ct][bi];
+            act_tot[c][ai] = s;
+            c1_class[c] += hist[c][bi][1];
+            tot_class[c] += s;
+        }
+        tot_all += tot_class[c];
+    }
+    if (tot_all < static_cast<double>(kMinCalChunkSites)) return kap_hi;
+
+    constexpr int kMuStart = 1;
+    constexpr int kNumMu = 7;
+    // Canonical somatic VAF templates: broad Beta(0.7, 1.4) + 7 kVafMuGrid[1..7] x {Beta(conc=6), point-mass} = 15.
+    constexpr int kNumF = 1 + 2 * kNumMu;
+    constexpr double kTinyP = 1e-300;
+    constexpr double kLogTiny = -690.7755278982137;
+    constexpr double kTailSwitch = 1e-6;
+    static constexpr double kPowHalf[7] = {1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625};
+    static constexpr double kPiGrid[8] = {0.0, 3e-7, 1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4};
+
+    auto log_tail_bb = [&](int n, double a, double b, double psum) noexcept -> double {
+        if (1.0 - psum > kTailSwitch) return std::log(1.0 - psum);
+        const double ab = a + b;
+        const double lg_a = std::lgamma(a), lg_b = std::lgamma(b), lg_ab = std::lgamma(ab);
+        const double t3 = (n > 0) ? (std::lgamma(static_cast<double>(n) + ab) - lg_ab) : 0.0;
+        const int k_hi = std::min(n, 24);
+        double buf[20];
+        int nb = 0;
+        for (int k = 6; k <= k_hi; ++k) buf[nb++] = log_betabinom_pre(k, n, a, b, ab, lg_a, lg_b, lg_ab, t3);
+        return (nb > 0) ? std::max(kLogTiny, logsumexp_arr(buf, nb)) : kLogTiny;
+    };
+
+    double som_lp[kNumF][2][B][C]{};
+    double som_e1[kNumF][6]{};
+    auto fill_som_from_p = [&](int fi, int ct, int bi, const double p[6], double p_tail) noexcept {
+        som_lp[fi][ct][bi][0] = std::log(std::max(kTinyP, p[0]));
+        som_lp[fi][ct][bi][1] = std::log(std::max(kTinyP, p[1]));
+        for (int k = 2; k < 6; ++k) {
+            const double ps = 2.0 * kPowHalf[k];
+            som_lp[fi][ct][bi][2 + 2 * (k - 2)] = std::log(std::max(kTinyP, p[k] * ps));
+            som_lp[fi][ct][bi][2 + 2 * (k - 2) + 1] = std::log(std::max(kTinyP, p[k] * (1.0 - ps)));
+        }
+        const double ps6 = 2.0 * kPowHalf[6];
+        som_lp[fi][ct][bi][10] = std::log(std::max(kTinyP, p_tail * ps6));
+        som_lp[fi][ct][bi][11] = std::log(std::max(kTinyP, p_tail * (1.0 - ps6)));
+    };
+    auto fill_som_beta = [&](int fi, const std::array<double, kVafGrid>& lw) noexcept {
+        for (int ct = 0; ct < 2; ++ct) {
+            for (int bi = 0; bi < B; ++bi) {
+                if (!bin_ok[ct][bi]) continue;
+                const int n = bin_n[ct][bi];
+                double p[6]{};
+                double psum = 0.0;
+                for (int k = 0; k < 6; ++k) {
+                    double buf[kVafGrid];
+                    for (int g = 0; g < kVafGrid; ++g) buf[g] = lw[g] + log_binom_pmf(k, n, kVafPts[g]);
+                    p[k] = std::exp(std::max(kLogTiny, logsumexp_arr(buf, kVafGrid)));
+                    psum += p[k];
+                }
+                double p_tail = (1.0 - psum > kTailSwitch) ? (1.0 - psum) : 0.0;
+                if (1.0 - psum <= kTailSwitch) {
+                    const int k_hi = std::min(n, 24);
+                    double gbuf[kVafGrid];
+                    for (int g = 0; g < kVafGrid; ++g) {
+                        double kbuf[20];
+                        int nb = 0;
+                        for (int k = 6; k <= k_hi; ++k) kbuf[nb++] = log_binom_pmf(k, n, kVafPts[g]);
+                        gbuf[g] = lw[g] + ((nb > 0) ? std::max(kLogTiny, logsumexp_arr(kbuf, nb)) : kLogTiny);
+                    }
+                    p_tail = std::exp(std::max(kLogTiny, logsumexp_arr(gbuf, kVafGrid)));
+                }
+                fill_som_from_p(fi, ct, bi, p, p_tail);
+            }
+        }
+    };
+    auto fill_som_pm = [&](int fi, double f) noexcept {
+        for (int ct = 0; ct < 2; ++ct) {
+            for (int bi = 0; bi < B; ++bi) {
+                if (!bin_ok[ct][bi]) continue;
+                const int n = bin_n[ct][bi];
+                double p[6]{};
+                double psum = 0.0;
+                for (int k = 0; k < 6; ++k) {
+                    p[k] = std::exp(log_binom_pmf(k, n, f));
+                    psum += p[k];
+                }
+                double p_tail = (1.0 - psum > kTailSwitch) ? (1.0 - psum) : 0.0;
+                if (1.0 - psum <= kTailSwitch) {
+                    const int k_hi = std::min(n, 24);
+                    double buf[20];
+                    int nb = 0;
+                    for (int k = 6; k <= k_hi; ++k) buf[nb++] = log_binom_pmf(k, n, f);
+                    p_tail = (nb > 0) ? std::exp(std::max(kLogTiny, logsumexp_arr(buf, nb))) : 0.0;
+                }
+                fill_som_from_p(fi, ct, bi, p, p_tail);
+            }
+        }
+    };
+    fill_som_beta(0, make_vaf_logw(0.7, 1.4));
+    for (int im = 0; im < kNumMu; ++im) {
+        const double f = kVafMuGrid[static_cast<std::size_t>(kMuStart + im)];
+        fill_som_beta(1 + 2 * im, make_vaf_logw(f * 6.0, (1.0 - f) * 6.0));
+        fill_som_pm(2 + 2 * im, f);
+    }
+    for (int fi = 0; fi < kNumF; ++fi) {
+        for (int c = c_begin; c < c_end; ++c) {
+            const int ct = (c < 3) ? 0 : 1;
+            double e1 = 0.0;
+            for (int ai = 0; ai < n_act[c]; ++ai) {
+                e1 += act_tot[c][ai] * std::exp(som_lp[fi][ct][act_bi[c][ai]][1]);
+            }
+            som_e1[fi][c] = e1;
+        }
+    }
+
+    const double log_n = std::log(std::max(2.0, tot_all));
+    const double log_n_f = std::log(static_cast<double>(kNumF));
+    const double mu_lo = 2e-6, mu_hi = 1e-2;
+
+    auto fill_bg_ind = [&](int n, double mu, double kap, double lbg_out[C]) noexcept {
+        const double a = std::max(kTinyP, kap * mu);
+        const double b = std::max(kTinyP, kap * (1.0 - mu));
+        const double ab = a + b;
+        const double lg_a = std::lgamma(a), lg_b = std::lgamma(b), lg_ab = std::lgamma(ab);
+        // Exact 50/50 equal-weight symmetry mixture of shared-locus BB(n) and independent-strand BB(n1) x BB(n2).
+        const double t3 = std::lgamma(static_cast<double>(n) + ab) - lg_ab;
+        double ps[6];
+        double s_sh = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            ps[k] = std::exp(log_betabinom_pre(k, n, a, b, ab, lg_a, lg_b, lg_ab, t3));
+            s_sh += ps[k];
+        }
+        const double ps_t = std::exp(log_tail_bb(n, a, b, s_sh));
+        const int n1 = n / 2;
+        const int n2 = n - n1;
+        const double t3_1 = std::lgamma(static_cast<double>(n1) + ab) - lg_ab;
+        const double t3_2 = (n2 == n1) ? t3_1 : (std::lgamma(static_cast<double>(n2) + ab) - lg_ab);
+        double p1[6], p2[6];
+        double s1 = 0.0, s2 = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            p1[k] = std::exp(log_betabinom_pre(k, n1, a, b, ab, lg_a, lg_b, lg_ab, t3_1));
+            s1 += p1[k];
+            p2[k] = (n2 == n1) ? p1[k] : std::exp(log_betabinom_pre(k, n2, a, b, ab, lg_a, lg_b, lg_ab, t3_2));
+            s2 += p2[k];
+        }
+        const double p1_t = std::exp(log_tail_bb(n1, a, b, s1));
+        const double p2_t = (n2 == n1) ? p1_t : std::exp(log_tail_bb(n2, a, b, s2));
+        const double p00 = p1[0] * p2[0];
+        const double p01 = p1[1] * p2[0] + p1[0] * p2[1];
+        lbg_out[0] = std::log(std::max(kTinyP, 0.5 * ps[0] + 0.5 * p00));
+        lbg_out[1] = std::log(std::max(kTinyP, 0.5 * ps[1] + 0.5 * p01));
+        double lt6 = p00 + p01;
+        for (int k = 2; k < 6; ++k) {
+            const double fs = 2.0 * kPowHalf[k];
+            const double same = p1[k] * p2[0] + p1[0] * p2[k];
+            double mix = 0.0;
+            for (int j = 1; j < k; ++j) mix += p1[j] * p2[k - j];
+            lbg_out[2 + 2 * (k - 2)] = std::log(std::max(kTinyP, 0.5 * (ps[k] * fs) + 0.5 * same));
+            lbg_out[2 + 2 * (k - 2) + 1] = std::log(std::max(kTinyP, 0.5 * (ps[k] * (1.0 - fs)) + 0.5 * mix));
+            lt6 += same + mix;
+        }
+        const double fs6 = 2.0 * kPowHalf[6];
+        const double ind6_same = p1_t * p2[0] + p1[0] * p2_t;
+        const double ind6_tot = std::max(ind6_same, 1.0 - lt6);
+        const double ind6_mix = std::max(0.0, ind6_tot - ind6_same);
+        lbg_out[10] = std::log(std::max(kTinyP, 0.5 * (ps_t * fs6) + 0.5 * ind6_same));
+        lbg_out[11] = std::log(std::max(kTinyP, 0.5 * (ps_t * (1.0 - fs6)) + 0.5 * ind6_mix));
+    };
+
+    auto score_kap = [&](double kap, bool is_cross) noexcept -> double {
+        double den_c[6]{};
+        // Precompute background log-probs at base mu_c (pi_s = 0) once per (kap, class, active bin)!
+        double lbg_base[6][B][C]{};
+        double ll_pi0 = 0.0;
+        for (int c = c_begin; c < c_end; ++c) {
+            double d = 0.0;
+            for (int ai = 0; ai < n_act[c]; ++ai) {
+                const double dn = static_cast<double>(act_n[c][ai]);
+                d += act_tot[c][ai] * dn * (kap / (kap + dn - 1.0));
+            }
+            den_c[c] = d;
+            const double mu0 = std::clamp(std::max(0.5, c1_class[c]) / std::max(1.0, d), mu_lo, mu_hi);
+            for (int ai = 0; ai < n_act[c]; ++ai) {
+                const int bi = act_bi[c][ai];
+                fill_bg_ind(act_n[c][ai], mu0, kap, lbg_base[c][ai]);
+                for (int j = 0; j < C; ++j) {
+                    const double cnt = hist[c][bi][j];
+                    if (cnt > 0.0) ll_pi0 += cnt * lbg_base[c][ai][j];
+                }
+            }
+        }
+        double best_pi = ll_pi0;
+        for (int pi_i = 1; pi_i < 8; ++pi_i) {
+            const double pi_s = kPiGrid[pi_i];
+            const double p0_w = std::max(1e-9, 1.0 - pi_s);
+            const double lp0 = std::log(p0_w);
+            const double lps = std::log(pi_s);
+            double f_lls[kNumF]{};
+            for (int fi = 0; fi < kNumF; ++fi) {
+                double ll_f = 0.0;
+                for (int c = c_begin; c < c_end; ++c) {
+                    const int ct = (c < 3) ? 0 : 1;
+                    // Only recompute lbg when somatic c1 subtraction shifts mu_c by > 2%
+                    const double c1_sub = pi_s * som_e1[fi][c];
+                    const bool recompute = (c1_sub > 0.02 * std::max(1.0, c1_class[c]));
+                    const double mu_f = recompute
+                        ? std::clamp(std::max(0.5, c1_class[c] - c1_sub) / std::max(1.0, p0_w * den_c[c]), mu_lo, mu_hi)
+                        : 0.0;
+                    for (int ai = 0; ai < n_act[c]; ++ai) {
+                        const int bi = act_bi[c][ai];
+                        double lbg_tmp[C];
+                        const double* lbg_p = lbg_base[c][ai];
+                        if (recompute) {
+                            fill_bg_ind(act_n[c][ai], mu_f, kap, lbg_tmp);
+                            lbg_p = lbg_tmp;
+                        }
+                        for (int j = 0; j < C; ++j) {
+                            const double cnt = hist[c][bi][j];
+                            if (cnt > 0.0) ll_f += cnt * logsumexp2(lp0 + lbg_p[j], lps + som_lp[fi][ct][bi][j]);
+                        }
+                    }
+                }
+                f_lls[fi] = ll_f;
+            }
+            const double v_pi = (logsumexp_arr(f_lls, kNumF) - log_n_f) - 0.5 * log_n;
+            if (v_pi > best_pi) best_pi = v_pi;
+        }
+        if (is_cross) {
+            const double zk = (std::log(kap) - lkn) / kRtbbPriorSigma;
+            best_pi -= 0.5 * log_n + 0.5 * zk * zk;
+        }
+        return best_pi;
+    };
+
+    const double s_same = score_kap(kap_hi, false);
+    double best_cross = kNegInf;
+    double best_lk = lkn;
+    constexpr int kKapSteps = 12;
+    for (int ik = 0; ik < kKapSteps; ++ik) {
+        const double lk = lk_lo + (lkn - lk_lo) * (static_cast<double>(ik) / static_cast<double>(kKapSteps));
+        const double v = score_kap(std::exp(lk), true);
+        if (v > best_cross) { best_cross = v; best_lk = lk; }
+    }
+    double sk = (lkn - lk_lo) / static_cast<double>(kKapSteps);
+    for (int r = 0; r < 4; ++r) {
+        for (int dk : {-1, 1}) {
+            const double ck = std::clamp(best_lk + dk * sk, lk_lo, lkn - 1e-4);
+            const double v = score_kap(std::exp(ck), true);
+            if (v > best_cross) { best_cross = v; best_lk = ck; }
+        }
+        sk *= 0.5;
+    }
+    const double diff = best_cross - s_same;
+    const double w_cross = (diff >= 0.0)
+        ? (1.0 / (1.0 + std::exp(-diff)))
+        : (std::exp(diff) / (1.0 + std::exp(diff)));
+    const double lk_bma = (1.0 - w_cross) * lkn + w_cross * best_lk;
+    return (kap_anchor >= kKappaBinomial * 0.5 && std::exp(lk_bma) >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::clamp(std::exp(lk_bma), kKappaSearchLo, kap_hi);
+}
+
+inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalStats>* cal_parts = nullptr, bool has_normal = true) {
     ChannelModel ch;
     ch.has_umi = (st.n_reads > 0 && st.n_reads_mi * 20 >= st.n_reads);
     ch.tumor_no_qual = (st.n_reads_seq > 0 && st.n_reads_no_qual == st.n_reads_seq);
+    ch.tumor_est_dup_rate = (st.n_t_r1_prop > 0) ? (static_cast<double>(st.n_t_r1_dup_est) / static_cast<double>(st.n_t_r1_prop)) : 0.0;
+    ch.normal_est_dup_rate = (st.n_n_r1_prop > 0) ? (static_cast<double>(st.n_n_r1_dup_est) / static_cast<double>(st.n_n_r1_prop)) : 0.0;
+    constexpr double kDiagUnmarkedDupRate = 0.03;
+    ch.tumor_unmarked_dups = (!ch.has_umi && st.n_t_fdup == 0 && st.n_t_r1_prop >= 1000 && ch.tumor_est_dup_rate >= kDiagUnmarkedDupRate);
+    ch.normal_unmarked_dups = (!ch.has_umi && st.n_n_fdup == 0 && st.n_n_r1_prop >= 1000 && ch.normal_est_dup_rate >= kDiagUnmarkedDupRate);
     ch.cal_dup_pairs = st.n_dup_pairs;
     ch.cal_ss_mols = st.n_ss_mols;
     ch.cal_disc_pairs = st.dup_site_disc;
@@ -2760,6 +3592,40 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
     if (st.bg_ref_tot > 0) {
         ch.bg_f1r2 = static_cast<double>(st.bg_ref_f1r2 + 5) / static_cast<double>(st.bg_ref_tot + 10);
         ch.bg_fwd = static_cast<double>(st.bg_ref_fwd + 5) / static_cast<double>(st.bg_ref_tot + 10);
+    }
+    if (st.str_m_sites > 0 && st.str_sum_n > st.str_m_sites) {
+        const double dm = static_cast<double>(st.str_m_sites);
+        const double dn = static_cast<double>(st.str_sum_n);
+        const double dx = static_cast<double>(st.str_sum_f);
+        const double p_s = clamp_prob((dx + 10.0) / (dn + 20.0), 0.05);
+        const double pq = p_s * (1.0 - p_s);
+        const double s_obs = st.str_sum_f2_n - (dx / dn) * dx;
+        const double denom = pq * (dn - dm);
+        const double rho_raw = (s_obs - dm * pq) / std::max(1.0, denom);
+        const double w_site = dm / (dm + 5.0);
+        const double rho = w_site * std::max(0.0, rho_raw) + (1.0 - w_site) * 0.2;
+        ch.str_prior_p = p_s;
+        ch.str_prior_t = (rho > 0.2) ? std::max(0.05, (1.0 - rho) / rho) : 4.0;
+    }
+    if (st.end_m_sites > 0 && st.end_sum_n > st.end_m_sites) {
+        const double dm = static_cast<double>(st.end_m_sites);
+        const double dn = static_cast<double>(st.end_sum_n);
+        constexpr double pe0[3] = {0.0625, 0.1125, 0.825};
+        double pe[3] = {0.0625, 0.1125, 0.825};
+        double sum_p2 = 0.0, s_obs = 0.0;
+        for (int b = 0; b < 3; ++b) {
+            const double pb_raw = static_cast<double>(st.end_sum_c[b]) / dn;
+            pe[b] = clamp_prob((static_cast<double>(st.end_sum_c[b]) + 20.0 * pe0[b]) / (dn + 20.0), 0.01);
+            sum_p2 += pb_raw * pb_raw;
+            s_obs += st.end_sum_c2_n[b] - pb_raw * static_cast<double>(st.end_sum_c[b]);
+        }
+        const double psum = pe[0] + pe[1] + pe[2];
+        for (int b = 0; b < 3; ++b) ch.end_prior_p[b] = pe[b] / psum;
+        const double one_m_p2 = std::max(1e-6, 1.0 - sum_p2);
+        const double rho_raw = (s_obs - dm * one_m_p2) / std::max(1.0, one_m_p2 * (dn - dm));
+        const double w_site = dm / (dm + 5.0);
+        const double rho_e = w_site * std::max(0.0, rho_raw) + (1.0 - w_site) * 0.2;
+        ch.end_prior_t = (rho_e > 0.2) ? std::max(0.05, (1.0 - rho_e) / rho_e) : 4.0;
     }
 
     // Exact 2-component (Right-Truncated Beta-Binomial + pi_germ * Bin(n, 0.5)) MAP on k=0..3
@@ -2770,15 +3636,252 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
     // subtelomeric outlier chunks cannot drag kappa_sub down across an entire interval.
     double kap_sub_hat = kRtbbPriorKappa;
     double kap_n_hat = 0.6 * kRtbbPriorKappa;
-    {
+    if (!has_normal) {
+        // Tumor-only 3-component (Right-Truncated Beta-Binomial + pi_g * Bin(n, 0.5) + pi_sh * BB(n, 0.8, 3.0))
+        // MAP over k=0..5 with Student-t4 profile-deviance chunk IRLS so somatic variants, paralog hotspots,
+        // and germline hets are jointly absorbed without dragging background sequencing/FFPE dispersion down.
+        const double pi_g = ch.pi_germ_het / 3.0;
+        const double lpg = std::log(pi_g);
+        const double lkap0 = std::log(kRtbbPriorKappa);
+        const double lmu0 = std::log(6e-5);
+        const double lps0 = std::log(1e-5);
+        const double lmu_lo = std::log(1e-9), lmu_hi = std::log(1e-2);
+        const double lkap_lo = std::log(kKappaSearchLo), lkap_hi = std::log(kKappaSearchHi);
+        const double lps_lo = std::log(1e-7), lps_hi = std::log(0.05);
+        constexpr int K3 = CalStats::kRtbbIndK;
+
+        struct WtRtbb3 {
+            double hist[CalStats::kRtbbBins][K3]{};
+            double dpsum[CalStats::kRtbbBins]{};
+            double sites[CalStats::kRtbbBins]{};
+            int bin_n[CalStats::kRtbbBins]{};
+            double bin_lg[CalStats::kRtbbBins][K3]{};
+            double bin_lsh[CalStats::kRtbbBins][K3]{};
+            double tot_sites = 0.0;
+            void finalize(double lpg_v) {
+                tot_sites = 0.0;
+                for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                    tot_sites += sites[bi];
+                    if (sites[bi] <= 0.0) { bin_n[bi] = 0; continue; }
+                    int n = std::max(1, static_cast<int>(std::llround(dpsum[bi] / sites[bi])));
+                    bin_n[bi] = n;
+                    for (int k = 0; k < K3; ++k) {
+                        bin_lg[bi][k] = lpg_v + log_binom_pmf(k, n, 0.5);
+                        bin_lsh[bi][k] = log_betabinom(k, n, 0.8, 3.0);
+                    }
+                }
+            }
+        };
+
+        auto from_cal3 = [&](const CalStats& cs) -> WtRtbb3 {
+            WtRtbb3 w;
+            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                w.sites[bi] = static_cast<double>(cs.n_rtbb_sites[bi]);
+                w.dpsum[bi] = static_cast<double>(cs.n_rtbb_dpsum[bi]);
+                for (int k = 0; k < K3; ++k) w.hist[bi][k] = static_cast<double>(cs.t_rtbb_snv_hist[bi][k]);
+            }
+            w.finalize(lpg);
+            return w;
+        };
+
+        auto eval_ll3 = [&](const WtRtbb3& w, double lmu, double lkap, double lps) -> double {
+            const double mu = std::exp(lmu);
+            const double kap = std::exp(lkap);
+            const double ps = std::exp(lps);
+            const double lp0 = std::log(std::max(1e-9, 1.0 - pi_g - ps));
+            const double tiny = 1e-300;
+            const double a_r = kap * mu, b_r = kap * (1.0 - mu);
+            const double a = (std::isfinite(a_r) && a_r > tiny) ? a_r : tiny;
+            const double b = (std::isfinite(b_r) && b_r > tiny) ? b_r : tiny;
+            const double ab = a + b;
+            const double lg_a = std::lgamma(a), lg_b = std::lgamma(b), lg_ab = std::lgamma(ab);
+            const double z_k = (lkap - lkap0) / kRtbbPriorSigma;
+            const double z_m = (lmu - lmu0) / 2.0;
+            const double z_p = (lps - lps0) / 3.0;
+            double ll = -0.5 * z_k * z_k - 0.5 * z_m * z_m - 0.5 * z_p * z_p;
+            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                if (w.sites[bi] <= 0.0) continue;
+                const int n = w.bin_n[bi];
+                const double t3 = std::lgamma(static_cast<double>(n) + ab) - lg_ab;
+                double lp[K3];
+                for (int k = 0; k < K3; ++k) {
+                    lp[k] = logsumexp2(logsumexp2(lp0 + log_betabinom_pre(k, n, a, b, ab, lg_a, lg_b, lg_ab, t3), w.bin_lg[bi][k]), lps + w.bin_lsh[bi][k]);
+                }
+                const double lz = logsumexp_arr(lp, K3);
+                for (int k = 0; k < K3; ++k) {
+                    if (w.hist[bi][k] > 0.0) ll += w.hist[bi][k] * (lp[k] - lz);
+                }
+            }
+            return ll;
+        };
+
+        auto fit_3d = [&](const WtRtbb3& w, double& best_lmu, double& best_lkap, double& best_lps) {
+            double best_ll = kNegInf;
+            best_lmu = lmu0; best_lkap = lkap0; best_lps = lps0;
+            double lbb_c[CalStats::kRtbbBins][K3]{};
+            const int n_im3 = std::max(24, static_cast<int>(std::ceil((lmu_hi - lmu_lo) / 0.45)));
+            const int n_ik3 = std::max(24, static_cast<int>(std::ceil((lkap_hi - lkap_lo) / 0.45)));
+            for (int im = 0; im <= n_im3; ++im) {
+                const double lmu = lmu_lo + static_cast<double>(im) * ((lmu_hi - lmu_lo) / static_cast<double>(n_im3));
+                for (int ik = 0; ik <= n_ik3; ++ik) {
+                    const double lkap = lkap_lo + static_cast<double>(ik) * ((lkap_hi - lkap_lo) / static_cast<double>(n_ik3));
+                    const double mu = std::exp(lmu), kap = std::exp(lkap);
+                    const double tiny = 1e-300;
+                    const double a = std::max(tiny, kap * mu), b = std::max(tiny, kap * (1.0 - mu));
+                    const double ab = a + b, lg_a = std::lgamma(a), lg_b = std::lgamma(b), lg_ab = std::lgamma(ab);
+                    for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                        if (w.sites[bi] <= 0.0) continue;
+                        const int n = w.bin_n[bi];
+                        const double t3 = std::lgamma(static_cast<double>(n) + ab) - lg_ab;
+                        for (int k = 0; k < K3; ++k) lbb_c[bi][k] = log_betabinom_pre(k, n, a, b, ab, lg_a, lg_b, lg_ab, t3);
+                    }
+                    const double zk = (lkap - lkap0) / kRtbbPriorSigma, zm = (lmu - lmu0) / 2.0;
+                    const double p_km = -0.5 * zk * zk - 0.5 * zm * zm;
+                    for (int ip = 0; ip <= 10; ++ip) {
+                        const double lps = lps_lo + static_cast<double>(ip) * ((lps_hi - lps_lo) / 10.0);
+                        const double ps = std::exp(lps), lp0 = std::log(std::max(1e-9, 1.0 - pi_g - ps));
+                        const double zp = (lps - lps0) / 3.0;
+                        double ll = p_km - 0.5 * zp * zp;
+                        for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                            if (w.sites[bi] <= 0.0) continue;
+                            double lp[K3];
+                            for (int k = 0; k < K3; ++k) lp[k] = logsumexp2(logsumexp2(lp0 + lbb_c[bi][k], w.bin_lg[bi][k]), lps + w.bin_lsh[bi][k]);
+                            const double lz = logsumexp_arr(lp, K3);
+                            for (int k = 0; k < K3; ++k) if (w.hist[bi][k] > 0.0) ll += w.hist[bi][k] * (lp[k] - lz);
+                        }
+                        if (ll > best_ll) { best_ll = ll; best_lmu = lmu; best_lkap = lkap; best_lps = lps; }
+                    }
+                }
+            }
+            double sm = (lmu_hi - lmu_lo) / static_cast<double>(n_im3);
+            double sk = (lkap_hi - lkap_lo) / static_cast<double>(n_ik3);
+            double sp = (lps_hi - lps_lo) / 10.0;
+            for (int r = 0; r < 10; ++r) {
+                for (int dm = -1; dm <= 1; ++dm) {
+                    for (int dk = -1; dk <= 1; ++dk) {
+                        for (int dp = -1; dp <= 1; ++dp) {
+                            if (dm == 0 && dk == 0 && dp == 0) continue;
+                            double cm = std::clamp(best_lmu + dm * sm, lmu_lo, lmu_hi);
+                            double ck = std::clamp(best_lkap + dk * sk, lkap_lo, lkap_hi);
+                            double cp = std::clamp(best_lps + dp * sp, lps_lo, lps_hi);
+                            double v = eval_ll3(w, cm, ck, cp);
+                            if (v > best_ll) { best_ll = v; best_lmu = cm; best_lkap = ck; best_lps = cp; }
+                        }
+                    }
+                }
+                sm *= 0.5; sk *= 0.5; sp *= 0.5;
+            }
+        };
+
+        auto fit_mu_ps_2d = [&](const WtRtbb3& w, double lmu_i, double lkap, double lps_i, double& out_lmu, double& out_lps) {
+            out_lmu = std::clamp(lmu_i, lmu_lo, lmu_hi);
+            out_lps = std::clamp(lps_i, lps_lo, lps_hi);
+            double bv = eval_ll3(w, out_lmu, lkap, out_lps);
+            double sm = 0.25, sp = 0.35;
+            for (int r = 0; r < 6; ++r) {
+                for (int dm = -1; dm <= 1; ++dm) {
+                    for (int dp = -1; dp <= 1; ++dp) {
+                        if (dm == 0 && dp == 0) continue;
+                        double cm = std::clamp(out_lmu + dm * sm, lmu_lo, lmu_hi);
+                        double cp = std::clamp(out_lps + dp * sp, lps_lo, lps_hi);
+                        double cv = eval_ll3(w, cm, lkap, cp);
+                        if (cv > bv) { bv = cv; out_lmu = cm; out_lps = cp; }
+                    }
+                }
+                sm *= 0.5; sp *= 0.5;
+            }
+        };
+
+        auto profile_dev3 = [&](const WtRtbb3& w, double lmu_c, double lkap, double lps_c) -> double {
+            const double mu = std::exp(lmu_c), kap = std::exp(lkap), ps = std::exp(lps_c);
+            const double lp0 = std::log(std::max(1e-9, 1.0 - pi_g - ps));
+            const double a = std::max(1e-300, kap * mu), b = std::max(1e-300, kap * (1.0 - mu));
+            double obs[K3]{}, exp_c[K3]{};
+            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                if (w.sites[bi] <= 0.0) continue;
+                double m_bi = 0.0;
+                for (int k = 0; k < K3; ++k) m_bi += w.hist[bi][k];
+                if (m_bi <= 0.0) continue;
+                const int n = w.bin_n[bi];
+                double lp[K3];
+                for (int k = 0; k < K3; ++k) lp[k] = logsumexp2(logsumexp2(lp0 + log_betabinom(k, n, a, b), w.bin_lg[bi][k]), lps_c + w.bin_lsh[bi][k]);
+                const double lz = logsumexp_arr(lp, K3);
+                for (int k = 0; k < K3; ++k) { obs[k] += w.hist[bi][k]; exp_c[k] += m_bi * std::exp(lp[k] - lz); }
+            }
+            double dev = 0.0;
+            for (int k = 0; k < K3; ++k) if (obs[k] > 0.0) dev += 2.0 * obs[k] * std::log(obs[k] / std::max(exp_c[k], 1e-12));
+            return std::max(0.0, dev);
+        };
+
+        std::vector<WtRtbb3> valid_chunks;
+        if (cal_parts) {
+            for (const auto& cp : *cal_parts) {
+                uint64_t cs = 0;
+                for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) cs += cp.n_rtbb_sites[bi];
+                if (cs >= kMinCalChunkSites) valid_chunks.push_back(from_cal3(cp));
+            }
+        }
+        if (valid_chunks.size() >= 3) {
+            const size_t nc = valid_chunks.size();
+            std::vector<double> c_lmu(nc), c_lkap(nc), c_lps(nc);
+            std::vector<std::pair<double, double>> kap_wt(nc);
+            double tot_wt = 0.0;
+            for (size_t i = 0; i < nc; ++i) {
+                fit_3d(valid_chunks[i], c_lmu[i], c_lkap[i], c_lps[i]);
+                kap_wt[i] = {c_lkap[i], valid_chunks[i].tot_sites};
+                tot_wt += valid_chunks[i].tot_sites;
+            }
+            std::sort(kap_wt.begin(), kap_wt.end());
+            double acc_w = 0.0;
+            double cur_lkap = kap_wt[nc / 2].first;
+            for (const auto& kv : kap_wt) {
+                acc_w += kv.second;
+                if (acc_w >= 0.5 * tot_wt) { cur_lkap = kv.first; break; }
+            }
+            double cur_lmu = lmu0, cur_lps = lps0;
+            for (int it = 0; it < 10; ++it) {
+                WtRtbb3 pooled;
+                for (size_t i = 0; i < nc; ++i) {
+                    double lm_i = c_lmu[i], lp_i = c_lps[i];
+                    fit_mu_ps_2d(valid_chunks[i], c_lmu[i], cur_lkap, c_lps[i], lm_i, lp_i);
+                    double dev = profile_dev3(valid_chunks[i], lm_i, cur_lkap, lp_i);
+                    double wc = std::min(1.0, (kRtbbChunkDf + 3.0) / (kRtbbChunkDf + dev));
+                    for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                        pooled.sites[bi] += wc * valid_chunks[i].sites[bi];
+                        pooled.dpsum[bi] += wc * valid_chunks[i].dpsum[bi];
+                        for (int k = 0; k < K3; ++k) pooled.hist[bi][k] += wc * valid_chunks[i].hist[bi][k];
+                    }
+                }
+                pooled.finalize(lpg);
+                if (pooled.tot_sites <= 0.0) break;
+                double next_lmu = cur_lmu, next_lkap = cur_lkap, next_lps = cur_lps;
+                fit_3d(pooled, next_lmu, next_lkap, next_lps);
+                double diff = std::abs(next_lkap - cur_lkap);
+                cur_lmu = next_lmu; cur_lkap = next_lkap; cur_lps = next_lps;
+                if (diff < 1e-3) break;
+            }
+            const double k_mle = std::exp(cur_lkap);
+            kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
+            kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
+        } else {
+            WtRtbb3 pooled = from_cal3(st);
+            if (pooled.tot_sites > 0.0) {
+                double best_lmu = lmu0, best_lkap = lkap0, best_lps = lps0;
+                fit_3d(pooled, best_lmu, best_lkap, best_lps);
+                const double k_mle = std::exp(best_lkap);
+                kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
+                kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
+            }
+        }
+    } else {
         const double pi_g = ch.pi_germ_het / 3.0;
         const double log_1mp = std::log1p(-pi_g);
         const double log_pg = std::log(pi_g);
         const double lkap0 = std::log(kRtbbPriorKappa);
         const double lmu0 = std::log(6e-5);
-        const double lmu_lo = std::log(2e-6), lmu_hi = std::log(1e-2);
-        const double lmu_glo = std::log(5e-6), lmu_ghi = std::log(5e-3);
-        const double lkap_lo = std::log(150.0), lkap_hi = std::log(40000.0);
+        const double lmu_lo = std::log(1e-9), lmu_hi = std::log(1e-2);
+        const double lmu_glo = std::log(1e-8), lmu_ghi = std::log(5e-3);
+        const double lkap_lo = std::log(kKappaSearchLo), lkap_hi = std::log(kKappaSearchHi);
 
         struct WtRtbb {
             double hist[CalStats::kRtbbBins][4]{};
@@ -2845,16 +3948,19 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             double best_ll = kNegInf;
             best_lmu = std::log(5e-5);
             best_lkap = lkap0;
-            for (int im = 0; im <= 36; ++im) {
-                double lmu = lmu_glo + static_cast<double>(im) * ((lmu_ghi - lmu_glo) / 36.0);
-                for (int ik = 0; ik <= 32; ++ik) {
-                    double lkap = lkap_lo + static_cast<double>(ik) * ((lkap_hi - lkap_lo) / 32.0);
+            const int n_im2 = std::max(48, static_cast<int>(std::ceil((lmu_ghi - lmu_glo) / 0.15)));
+            const int n_ik2 = std::max(48, static_cast<int>(std::ceil((lkap_hi - lkap_lo) / 0.25)));
+            for (int im = 0; im <= n_im2; ++im) {
+                double lmu = lmu_glo + static_cast<double>(im) * ((lmu_ghi - lmu_glo) / static_cast<double>(n_im2));
+                for (int ik = 0; ik <= n_ik2; ++ik) {
+                    double lkap = lkap_lo + static_cast<double>(ik) * ((lkap_hi - lkap_lo) / static_cast<double>(n_ik2));
                     double v = eval_ll(w, lmu, lkap, 1.0);
                     if (v > best_ll) { best_ll = v; best_lmu = lmu; best_lkap = lkap; }
                 }
             }
-            double sm = 0.20, sk = 0.20;
-            for (int r = 0; r < 6; ++r) {
+            double sm = (lmu_ghi - lmu_glo) / static_cast<double>(n_im2);
+            double sk = (lkap_hi - lkap_lo) / static_cast<double>(n_ik2);
+            for (int r = 0; r < 12; ++r) {
                 for (int dm = -1; dm <= 1; ++dm) {
                     for (int dk = -1; dk <= 1; ++dk) {
                         if (dm == 0 && dk == 0) continue;
@@ -2964,17 +4070,219 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
                 if (diff < 1e-3) break;
             }
             double k_mle = std::exp(cur_lkap);
-            kap_sub_hat = std::clamp(k_mle, kMinKappaSub, kMaxKappaSub);
-            kap_n_hat = std::clamp(0.6 * k_mle, kMinKappaN, kMaxKappaN);
+            kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
+            kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
         } else {
             WtRtbb pooled = from_cal(st);
             if (pooled.tot_sites > 0.0) {
                 double best_lmu = lmu0, best_lkap = lkap0;
                 fit_2d(pooled, best_lmu, best_lkap);
                 double k_mle = std::exp(best_lkap);
-                kap_sub_hat = std::clamp(k_mle, kMinKappaSub, kMaxKappaSub);
-                kap_n_hat = std::clamp(0.6 * k_mle, kMinKappaN, kMaxKappaN);
+                kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
+                kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
             }
+        }
+    }
+
+    // Normal-masked 2D orientation-resolved tumor-channel dispersion per pyrimidine class.
+    // Skipped for UMI BAMs (which collapse PCR families by MI in Pass 1) and tumor-only runs.
+    if (!ch.has_umi && has_normal) {
+        double w_hist[6][CalStats::kRtbbTumorBins][CalStats::kRtbbTumorCells]{};
+        double w_dp[2][CalStats::kRtbbTumorBins]{};
+        double w_st[2][CalStats::kRtbbTumorBins]{};
+        bool have_tum = false;
+        if (cal_parts) {
+            const double log_pg_t = -25.0;
+            struct TumChunkSlice {
+                std::size_t idx = 0;
+                double hist4[CalStats::kRtbbTumorBins][4]{};
+                double dpsum[CalStats::kRtbbTumorBins]{};
+                double sites[CalStats::kRtbbTumorBins]{};
+                int bin_n[CalStats::kRtbbTumorBins]{};
+                double tot_sites = 0.0;
+            };
+            std::vector<TumChunkSlice> tc;
+            for (std::size_t ci = 0; ci < cal_parts->size(); ++ci) {
+                const auto& cp = (*cal_parts)[ci];
+                uint64_t cs = 0;
+                for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) cs += cp.t_rtbb_sites[0][bi] + cp.t_rtbb_sites[1][bi];
+                if (cs < kMinCalChunkSites) continue;
+                TumChunkSlice sl;
+                sl.idx = ci;
+                for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                    const uint64_t st_bi = cp.t_rtbb_sites[0][bi] + cp.t_rtbb_sites[1][bi];
+                    const uint64_t dp_bi = cp.t_rtbb_dpsum[0][bi] + cp.t_rtbb_dpsum[1][bi];
+                    sl.sites[bi] = static_cast<double>(st_bi);
+                    sl.dpsum[bi] = static_cast<double>(dp_bi);
+                    sl.tot_sites += sl.sites[bi];
+                    sl.bin_n[bi] = (st_bi > 0) ? std::max(1, static_cast<int>(std::llround(sl.dpsum[bi] / sl.sites[bi]))) : 0;
+                    for (int pc = 0; pc < 6; ++pc) {
+                        sl.hist4[bi][0] += static_cast<double>(cp.t_rtbb_hist[pc][bi][0]);
+                        sl.hist4[bi][1] += static_cast<double>(cp.t_rtbb_hist[pc][bi][1]);
+                        sl.hist4[bi][2] += static_cast<double>(cp.t_rtbb_hist[pc][bi][2] + cp.t_rtbb_hist[pc][bi][3]);
+                        sl.hist4[bi][3] += static_cast<double>(cp.t_rtbb_hist[pc][bi][4] + cp.t_rtbb_hist[pc][bi][5]);
+                    }
+                }
+                tc.push_back(sl);
+            }
+            if (tc.size() >= 3) {
+                const double lkap0 = std::log(std::clamp(kap_sub_hat, kKappaSearchLo, kKappaSearchHi));
+                const double lmu0 = std::log(6e-5);
+                const double lmu_lo = std::log(1e-9), lmu_hi = std::log(1e-2);
+                const double lkap_lo = std::log(kKappaSearchLo), lkap_hi = std::log(kKappaSearchHi);
+                auto eval_t = [&](const TumChunkSlice& s, double lmu, double lkap) -> double {
+                    const double mu = std::exp(lmu), kap = std::exp(lkap);
+                    const double a = std::max(1e-300, kap * mu), b = std::max(1e-300, kap * (1.0 - mu));
+                    const double ab = a + b, lga = std::lgamma(a), lgb = std::lgamma(b), lgab = std::lgamma(ab);
+                    const double zk = (lkap - lkap0) / kRtbbPriorSigma, zm = (lmu - lmu0) / 2.0;
+                    double ll = -0.5 * zk * zk - 0.5 * zm * zm;
+                    for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                        if (s.sites[bi] <= 0.0) continue;
+                        const int n = s.bin_n[bi];
+                        const double t3 = std::lgamma(static_cast<double>(n) + ab) - lgab;
+                        double lp[4];
+                        for (int k = 0; k < 4; ++k) lp[k] = logsumexp2(log_betabinom_pre(k, n, a, b, ab, lga, lgb, lgab, t3), log_pg_t);
+                        const double lz = logsumexp_arr(lp, 4);
+                        for (int k = 0; k < 4; ++k) if (s.hist4[bi][k] > 0.0) ll += s.hist4[bi][k] * (lp[k] - lz);
+                    }
+                    return ll;
+                };
+                auto fit_t2d = [&](const TumChunkSlice& s, double& bm, double& bk) {
+                    double bv = kNegInf; bm = lmu0; bk = lkap0;
+                    const int n_imt = std::max(24, static_cast<int>(std::ceil((lmu_hi - lmu_lo) / 0.40)));
+                    const int n_ikt = std::max(24, static_cast<int>(std::ceil((lkap_hi - lkap_lo) / 0.50)));
+                    for (int im = 0; im <= n_imt; ++im) {
+                        const double lm = lmu_lo + static_cast<double>(im) * ((lmu_hi - lmu_lo) / static_cast<double>(n_imt));
+                        for (int ik = 0; ik <= n_ikt; ++ik) {
+                            const double lk = lkap_lo + static_cast<double>(ik) * ((lkap_hi - lkap_lo) / static_cast<double>(n_ikt));
+                            const double v = eval_t(s, lm, lk);
+                            if (v > bv) { bv = v; bm = lm; bk = lk; }
+                        }
+                    }
+                    double sm = (lmu_hi - lmu_lo) / static_cast<double>(n_imt);
+                    double sk = (lkap_hi - lkap_lo) / static_cast<double>(n_ikt);
+                    for (int r = 0; r < 10; ++r) {
+                        for (int dm = -1; dm <= 1; ++dm) for (int dk = -1; dk <= 1; ++dk) {
+                            if (dm == 0 && dk == 0) continue;
+                            const double cm = std::clamp(bm + dm * sm, lmu_lo, lmu_hi);
+                            const double ck = std::clamp(bk + dk * sk, lkap_lo, lkap_hi);
+                            const double v = eval_t(s, cm, ck);
+                            if (v > bv) { bv = v; bm = cm; bk = ck; }
+                        }
+                        sm *= 0.5; sk *= 0.5;
+                    }
+                };
+                auto fit_tmu = [&](const TumChunkSlice& s, double lm_i, double lk) -> double {
+                    double bm = std::clamp(lm_i, lmu_lo, lmu_hi), bv = eval_t(s, bm, lk), step = 0.25;
+                    for (int r = 0; r < 7; ++r) {
+                        for (int d : {-1, 1}) {
+                            const double cm = std::clamp(bm + d * step, lmu_lo, lmu_hi);
+                            const double cv = eval_t(s, cm, lk);
+                            if (cv > bv) { bv = cv; bm = cm; }
+                        }
+                        step *= 0.5;
+                    }
+                    return bm;
+                };
+                auto t_dev = [&](const TumChunkSlice& s, double lm, double lk) -> double {
+                    const double mu = std::exp(lm), kap = std::exp(lk), a = kap * mu, b = kap * (1.0 - mu);
+                    double obs[4]{}, exp_c[4]{};
+                    for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                        if (s.sites[bi] <= 0.0) continue;
+                        const double m_bi = s.hist4[bi][0] + s.hist4[bi][1] + s.hist4[bi][2] + s.hist4[bi][3];
+                        if (m_bi <= 0.0) continue;
+                        double lp[4];
+                        for (int k = 0; k < 4; ++k) lp[k] = logsumexp2(log_betabinom(k, s.bin_n[bi], a, b), log_pg_t);
+                        const double lz = logsumexp_arr(lp, 4);
+                        for (int k = 0; k < 4; ++k) { obs[k] += s.hist4[bi][k]; exp_c[k] += m_bi * std::exp(lp[k] - lz); }
+                    }
+                    double dev = 0.0;
+                    for (int k = 0; k < 4; ++k) if (obs[k] > 0.0) dev += 2.0 * obs[k] * std::log(obs[k] / std::max(exp_c[k], 1e-12));
+                    return std::max(0.0, dev);
+                };
+                const std::size_t nt = tc.size();
+                std::vector<double> c_lm(nt), c_lk(nt), wts(nt, 1.0);
+                std::vector<std::pair<double, double>> kw(nt);
+                double tw = 0.0;
+                for (std::size_t i = 0; i < nt; ++i) {
+                    fit_t2d(tc[i], c_lm[i], c_lk[i]);
+                    kw[i] = {c_lk[i], tc[i].tot_sites};
+                    tw += tc[i].tot_sites;
+                }
+                std::sort(kw.begin(), kw.end());
+                double acc = 0.0, cur_lk = kw[nt / 2].first;
+                for (const auto& kv : kw) { acc += kv.second; if (acc >= 0.5 * tw) { cur_lk = kv.first; break; } }
+                for (int it = 0; it < 8; ++it) {
+                    TumChunkSlice pool;
+                    for (std::size_t i = 0; i < nt; ++i) {
+                        const double lmi = fit_tmu(tc[i], c_lm[i], cur_lk);
+                        const double dev = t_dev(tc[i], lmi, cur_lk);
+                        wts[i] = std::min(1.0, (kRtbbChunkDf + 2.0) / (kRtbbChunkDf + dev));
+                        for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                            pool.sites[bi] += wts[i] * tc[i].sites[bi];
+                            pool.dpsum[bi] += wts[i] * tc[i].dpsum[bi];
+                            for (int k = 0; k < 4; ++k) pool.hist4[bi][k] += wts[i] * tc[i].hist4[bi][k];
+                        }
+                    }
+                    for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                        pool.tot_sites += pool.sites[bi];
+                        pool.bin_n[bi] = (pool.sites[bi] > 0.0) ? std::max(1, static_cast<int>(std::llround(pool.dpsum[bi] / pool.sites[bi]))) : 0;
+                    }
+                    if (pool.tot_sites <= 0.0) break;
+                    double nlm = lmu0, nlk = cur_lk;
+                    fit_t2d(pool, nlm, nlk);
+                    const double diff = std::abs(nlk - cur_lk);
+                    cur_lk = nlk;
+                    if (diff < 1e-3) break;
+                }
+                for (std::size_t i = 0; i < nt; ++i) {
+                    const double wc = wts[i];
+                    const auto& cp = (*cal_parts)[tc[i].idx];
+                    for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                        for (int ct = 0; ct < 2; ++ct) {
+                            w_dp[ct][bi] += wc * static_cast<double>(cp.t_rtbb_dpsum[ct][bi]);
+                            w_st[ct][bi] += wc * static_cast<double>(cp.t_rtbb_sites[ct][bi]);
+                        }
+                        for (int pc = 0; pc < 6; ++pc) {
+                            for (int j = 0; j < CalStats::kRtbbTumorCells; ++j) {
+                                w_hist[pc][bi][j] += wc * static_cast<double>(cp.t_rtbb_hist[pc][bi][j]);
+                            }
+                        }
+                    }
+                }
+                have_tum = true;
+            }
+        }
+        if (!have_tum) {
+            uint64_t ts = 0;
+            for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) ts += st.t_rtbb_sites[0][bi] + st.t_rtbb_sites[1][bi];
+            if (ts >= kMinCalChunkSites) {
+                for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                    for (int ct = 0; ct < 2; ++ct) {
+                        w_dp[ct][bi] = static_cast<double>(st.t_rtbb_dpsum[ct][bi]);
+                        w_st[ct][bi] = static_cast<double>(st.t_rtbb_sites[ct][bi]);
+                    }
+                    for (int pc = 0; pc < 6; ++pc) {
+                        for (int j = 0; j < CalStats::kRtbbTumorCells; ++j) {
+                            w_hist[pc][bi][j] = static_cast<double>(st.t_rtbb_hist[pc][bi][j]);
+                        }
+                    }
+                }
+                have_tum = true;
+            }
+        }
+        if (have_tum) {
+            int bin_n[2][CalStats::kRtbbTumorBins]{};
+            bool bin_ok[2][CalStats::kRtbbTumorBins]{};
+            for (int ct = 0; ct < 2; ++ct) {
+                for (int bi = 0; bi < CalStats::kRtbbTumorBins; ++bi) {
+                    if (w_st[ct][bi] <= 0.0) continue;
+                    bin_n[ct][bi] = std::max(1, static_cast<int>(std::llround(w_dp[ct][bi] / w_st[ct][bi])));
+                    bin_ok[ct][bi] = true;
+                }
+            }
+            const double kap_pool = fit_rtbb_tumor_2d_bma(w_hist, bin_n, bin_ok, 0, 6, kap_sub_hat);
+            ch.kappa_sub_tumor.fill(kap_pool);
         }
     }
 
@@ -3079,7 +4387,12 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         ch.rep_snv_mult[h] = (h == 0) ? 1.0 : std::clamp(std::max(snv_m0[h] * 0.6, er / base_snv_e), 1.0, 80.0);
         if (h == 0 || h == 3) {
             // Bin 0 is covered by kappa_sub; bin 3 retains its conservative STR dispersion (15.0).
-            ch.rep_snv_kappa[h] = snv_k0[h];
+            ch.rep_snv_kappa[h] = (h == 0 && !has_normal) ? kap_sub_hat : snv_k0[h];
+        } else if (!has_normal) {
+            auto fr = fit_rtbb3_map<CalStats::kRtbbBins>(
+                st.t_rtbb_rsnv_hist[h - 1], st.n_rtbb_rsnv_dpsum[h - 1], st.n_rtbb_rsnv_sites[h - 1],
+                pi_g_snv, base_snv_e * snv_m0[h] / 3.0, snv_k0[h], 1.0e-6, 0.25, 2.0, 40000.0, 1.0, 2.0);
+            ch.rep_snv_kappa[h] = fr.kappa;
         } else {
             auto [mu_s, k_s] = fit_rtbb_map<CalStats::kRtbbBins>(
                 st.n_rtbb_rsnv_hist[h - 1], st.n_rtbb_rsnv_dpsum[h - 1], st.n_rtbb_rsnv_sites[h - 1],
@@ -3220,12 +4533,421 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
     return ch;
 }
 
+inline double fast_log_pos(uint32_t v) noexcept {
+    static const std::array<double, 2048> tbl = []() {
+        std::array<double, 2048> a{};
+        a[0] = 0.0;
+        for (std::size_t i = 1; i < a.size(); ++i) a[i] = std::log(static_cast<double>(i));
+        return a;
+    }();
+    return (v < tbl.size()) ? tbl[v] : std::log(static_cast<double>(v));
+}
+
+// Output posterior emission floor matching bindings.cpp (PASS or post >= 0.05).
+inline constexpr double kEmitPostMin = 0.05;  // Matches py_scan_somatic_htslib output filter (post >= 0.05).
+
+// Auxiliary tumor-only covariate deltas stored strictly for TiN-eligible loci (< 0.3% of candidates).
+struct TinAux {
+    double ss_ll_null = 0.0;
+    double dup_ll_null = 0.0;
+    double d_of1 = 0.0, d_of2 = 0.0, d_sf = 0.0, d_sr = 0.0;
+    double d_end = 0.0, d_clip = 0.0, d_bq = 0.0, d_mq = 0.0, d_nm = 0.0;
+    double d_multi = 0.0, d_disc = 0.0;
+};
+
+// Tumor-only population-AF / PON metadata stored strictly for matched loci when germline_vcf or pon_vcf is given.
+struct ToPrMeta {
+    float germ_af = -1.0f;
+    uint8_t in_germ = 0;
+    uint8_t in_pon = 0;
+    uint16_t pad = 0;
+    LocusPriorOverride lpr{};
+};
+
+// Exact full-precision Tier-1 site representation (~456 B vs ~1,600 B for CandidateCall + SomaticLocusCache).
+// Preserves exact IEEE-754 double values and exact left-to-right FP addition order ((lw_som + l_ss) + l_dp) + l_n_som.
+struct CompactFullSite {
+    static constexpr uint32_t kNoIdx = 0xffffffffu;  // Sentinel for absent optional auxiliary entry.
+    int64_t pos0 = 0;
+    uint32_t indel_idx = kNoIdx;     // Index into ChunkOut::indel_alleles for indels; kNoIdx for SNVs.
+    uint32_t tin_idx = kNoIdx;       // Index into ChunkOut::tin_aux for TiN-eligible sites.
+    uint32_t dup_idx = kNoIdx;       // Index into ChunkOut::dup_l_dp when t_n_dup > 0.
+    uint32_t tin_nsom_idx = kNoIdx;  // Index into ChunkOut::tin_l_n_som when alpha_TiN > 1e-4.
+    uint32_t to_pr_idx = kNoIdx;     // Index into ChunkOut::to_pr_meta for matched germline_vcf / pon_vcf loci.
+    int32_t t_ss_ref = 0;
+    int32_t t_ss_alt = 0;
+    int32_t t_n_dup = 0;
+    int32_t t_k_dup = 0;
+    int32_t n_dp = 0;
+    int32_t n_alt = 0;
+    int32_t t_alt_f1r2 = 0;
+    int32_t t_alt_f2r1 = 0;
+    int32_t t_alt_fwd = 0;
+    int32_t t_alt_rev = 0;
+    uint8_t ref_idx = 0;
+    uint8_t alt_idx = 0;
+    uint8_t si = 0;
+    uint8_t flags = 0;  // bit0:is_indel bit1:is_del bit2:has_normal bit3:has_dup_tot bit4:is_eb bit5:sh_elig bit6:to_upper_elig
+    double vaf_hat = 0.0;
+    double e_n = 0.0;
+    double kap_n = 0.0;
+    double n_ll_null = 0.0;
+    double base_tail = 0.0;
+    double ll_null = 0.0;
+    double ll_ghet = 0.0;
+    double ll_ghom = 0.0;
+    double ll_art_of1 = 0.0, ll_art_of2 = 0.0, ll_art_sf = 0.0, ll_art_sr = 0.0;
+    double ll_art_end = 0.0, ll_art_clip = 0.0, ll_art_bq = 0.0, ll_art_mq = 0.0;
+    double ll_art_nm = 0.0, ll_art_multi = 0.0, ll_art_shared = kNegInf, ll_art_shared_abs = kNegInf, ll_art_ss_dmg = kNegInf;
+    double max_art = kNegInf;
+    std::array<double, kVafGrid> l_ss{};
+};
+
 struct ChunkOut {
     int64_t callable_bp = 0;
-    std::vector<CandidateCall> candidates;
+    int64_t n_cands_seen = 0;
+    double log_tn_sum = 0.0;
+    uint64_t log_tn_cnt = 0;
+    uint64_t dup_p = 0;
+    uint64_t dup_disc = 0;
+    uint64_t dup_alt1 = 0;
+    PagedVec<CompactEbSite, 1024> eb_sites;
+    PagedVec<CompactFullSite, 512> full_sites;
+    std::vector<std::pair<std::string, std::string>> indel_alleles;
+    std::vector<TinAux> tin_aux;
+    std::vector<ToPrMeta> to_pr_meta;
+    std::vector<std::array<double, kVafGrid>> dup_l_dp;
+    std::vector<std::array<double, kVafGrid>> tin_l_n_som;
+    std::vector<CandidateCall> deferred_dup_cands;
     std::vector<HetSnpObs> het_snps;
     std::vector<DepthBin> depth_bins;
+
+    void shrink_compact() {
+        indel_alleles.shrink_to_fit();
+        tin_aux.shrink_to_fit();
+        to_pr_meta.shrink_to_fit();
+        dup_l_dp.shrink_to_fit();
+        deferred_dup_cands.shrink_to_fit();
+    }
 };
+
+struct IngestCtx {
+    const ChannelLogPriors* pr0 = nullptr;
+    const BmaVafGrid* bma = nullptr;
+    double to_max_nom_dp = 25.0;
+    bool has_normal = false;
+    bool need_dup_refine = false;
+    const std::unordered_map<std::string, float>* gmap = nullptr;
+    const std::unordered_map<std::string, float>* pmap = nullptr;
+};
+
+inline void ingest_candidate_compact(
+    ChunkOut& out,
+    const std::string& chrom,
+    int32_t seg_id,
+    int64_t pos0,
+    const std::string* ref_str,
+    const std::string* alt_str,
+    const LocusCounts& c,
+    const ChannelModel& ch,
+    const IngestCtx& ictx,
+    bool finalize_sh_abs_now = false
+) {
+    out.n_cands_seen += 1;
+    if (c.t_n_dup_tot > 0) {
+        out.dup_p += static_cast<uint64_t>(c.t_n_dup_tot);
+        out.dup_disc += static_cast<uint64_t>(c.t_k_disc);
+        if (c.t_k_dup == 1) out.dup_alt1 += 1;
+    }
+    if (ictx.need_dup_refine && (c.t_n_dup > 0 || c.t_n_dup_tot > 0)) {
+        CandidateCall cc;
+        cc.chrom = chrom;
+        cc.pos0 = pos0;
+        cc.seg_id = seg_id;
+        cc.ref = ref_str ? *ref_str : std::string(1, idx_to_base(c.ref_idx));
+        cc.alt = alt_str ? *alt_str : std::string(1, idx_to_base(c.alt_idx));
+        cc.counts = c;
+        out.deferred_dup_cands.push_back(std::move(cc));
+        return;
+    }
+
+    SomaticLocusCache ca;
+    build_somatic_cache(c, ch, ca);
+    if (!ca.valid) return;
+
+    const bool has_normal = ictx.has_normal;
+    const int32_t t_alt = c.t_ss_alt + c.t_k_dup;
+    const int32_t t_dp = t_alt + c.t_ss_ref + (c.t_n_dup - c.t_k_dup);
+    // Exact v0.4.1 + tomode EB-EM eligibility filter.
+    bool is_eb = (c.rep_bin == 0)
+        && (c.mq_alt[2] > c.mq_alt[0] + c.mq_alt[1])
+        && (t_dp >= 5)
+        && (!has_normal || c.n_dp >= 5);
+    if (!has_normal) {
+        is_eb = is_eb
+            && (static_cast<double>(t_dp) <= ictx.to_max_nom_dp)
+            && (c.nm_alt[2] >= c.nm_alt[0] + c.nm_alt[1]);
+    }
+    const bool is_tin_elig = has_normal && !c.is_indel && t_alt >= 6 && t_dp >= 20 && c.n_dp >= 15
+        && (static_cast<double>(t_alt) >= 0.08 * static_cast<double>(t_dp))
+        && (static_cast<double>(c.n_alt) <= 0.15 * static_cast<double>(c.n_dp));
+    const bool is_to_upper_elig = !has_normal && !c.is_indel && c.rep_bin == 0
+        && (c.mq_alt[2] > c.mq_alt[0] + c.mq_alt[1])
+        && (t_dp >= 15) && (2 * t_alt >= t_dp);
+    const bool sh_elig = (c.n_alt > 0 && (c.n_dp == 0 || c.n_alt * 20 < c.n_dp * 3));
+
+    // Tumor-only population-AF / PON lookup (read-only on immutable maps).
+    bool in_germ = false, in_pon = false;
+    float germ_af = -1.0f;
+    if (!has_normal && (ictx.gmap != nullptr || ictx.pmap != nullptr)) {
+        std::string key;
+        key.reserve(chrom.size() + 24);
+        key.append(chrom).push_back('	');
+        key.append(std::to_string(pos0 + 1)).push_back('	');
+        if (ref_str) key.append(*ref_str); else key.push_back(idx_to_base(c.ref_idx));
+        key.push_back('	');
+        if (alt_str) key.append(*alt_str); else key.push_back(idx_to_base(c.alt_idx));
+        if (ictx.gmap != nullptr) {
+            auto it = ictx.gmap->find(key);
+            if (it != ictx.gmap->end()) { in_germ = true; germ_af = it->second; }
+        }
+        if (ictx.pmap != nullptr && ictx.pmap->find(key) != ictx.pmap->end()) {
+            in_pon = true;
+        }
+    }
+    const bool has_to_pr = (in_germ || in_pon);
+    const double p_ub = has_to_pr ? 1.0 : somatic_post_upper_bound(c, ca, ch, *ictx.bma);
+
+    // Tier 0: provably dead (never enters EB-EM, TiN, UpperObs, or loc_pr, and provably post < 0.05 -> 0 B).
+    if (!is_eb && !is_tin_elig && !is_to_upper_elig && !has_to_pr && p_ub < kEmitPostMin) return;
+
+    // Tier 2: EB-EM-only locus (provably post < 0.05, non-TiN, non-UpperObs, non-loc_pr, non-duplex -> 176 B).
+    if (is_eb && !is_tin_elig && !is_to_upper_elig && !has_to_pr && p_ub < kEmitPostMin
+        && c.t_n_dup == 0 && c.t_n_dup_tot == 0
+        && c.n_dp >= 0 && c.n_dp <= 65535
+        && c.n_alt >= 0 && c.n_alt <= 65535
+        && t_alt >= 0 && t_alt <= 65535
+        && t_dp >= 0 && t_dp <= 65535) {
+        CompactEbSite eb;
+        make_compact_eb_site(c, ca, *ictx.pr0, t_alt, t_dp, sh_elig, !has_normal, eb);
+        if (finalize_sh_abs_now && has_normal && c.n_dp > 0) {
+            eb.d_sh_abs = std::isfinite(ca.ll_art_shared_abs) ? (ca.ll_art_shared_abs - ca.ll_null) : kNegInf;
+        }
+        out.eb_sites.push_back(eb);
+        return;
+    }
+
+    // Tier 1: output-eligible, TiN-eligible, UpperObs, loc_pr, duplex, or ultra-deep locus (exact double cache).
+    CompactFullSite fs;
+    fs.pos0 = pos0;
+    if (c.is_indel || (ref_str != nullptr && (ref_str->size() != 1 || alt_str == nullptr || alt_str->size() != 1))) {
+        fs.indel_idx = static_cast<uint32_t>(out.indel_alleles.size());
+        out.indel_alleles.emplace_back(
+            ref_str ? *ref_str : std::string(1, idx_to_base(c.ref_idx)),
+            alt_str ? *alt_str : std::string(1, idx_to_base(c.alt_idx))
+        );
+    }
+    if (is_tin_elig) {
+        fs.tin_idx = static_cast<uint32_t>(out.tin_aux.size());
+        TinAux ta;
+        ta.ss_ll_null = ca.ss_ll_null;
+        ta.dup_ll_null = ca.dup_ll_null;
+        ta.d_of1 = ca.d_of1; ta.d_of2 = ca.d_of2; ta.d_sf = ca.d_sf; ta.d_sr = ca.d_sr;
+        ta.d_end = ca.d_end; ta.d_clip = ca.d_clip; ta.d_bq = ca.d_bq; ta.d_mq = ca.d_mq; ta.d_nm = ca.d_nm;
+        ta.d_multi = ca.d_multi; ta.d_disc = ca.d_disc;
+        out.tin_aux.push_back(ta);
+    }
+    if (has_to_pr) {
+        fs.to_pr_idx = static_cast<uint32_t>(out.to_pr_meta.size());
+        ToPrMeta pm;
+        pm.germ_af = germ_af;
+        pm.in_germ = in_germ ? 1 : 0;
+        pm.in_pon = in_pon ? 1 : 0;
+        out.to_pr_meta.push_back(pm);
+    }
+    if (c.t_n_dup > 0) {
+        fs.dup_idx = static_cast<uint32_t>(out.dup_l_dp.size());
+        out.dup_l_dp.push_back(ca.l_dp);
+    }
+    fs.t_ss_ref = c.t_ss_ref;
+    fs.t_ss_alt = c.t_ss_alt;
+    fs.t_n_dup = c.t_n_dup;
+    fs.t_k_dup = c.t_k_dup;
+    fs.n_dp = c.n_dp;
+    fs.n_alt = c.n_alt;
+    fs.t_alt_f1r2 = c.t_alt_f1r2;
+    fs.t_alt_f2r1 = c.t_alt_f2r1;
+    fs.t_alt_fwd = c.t_alt_fwd;
+    fs.t_alt_rev = c.t_alt_rev;
+    fs.ref_idx = static_cast<uint8_t>(c.ref_idx);
+    fs.alt_idx = static_cast<uint8_t>(c.alt_idx);
+    fs.si = static_cast<uint8_t>(ca.si);
+    fs.flags = static_cast<uint8_t>(
+        (c.is_indel ? 1u : 0u) |
+        (c.is_del ? 2u : 0u) |
+        (c.has_normal ? 4u : 0u) |
+        (ca.has_dup_tot ? 8u : 0u) |
+        (is_eb ? 16u : 0u) |
+        (sh_elig ? 32u : 0u) |
+        (is_to_upper_elig ? 64u : 0u)
+    );
+    fs.vaf_hat = ca.vaf_hat;
+    fs.e_n = ca.e_n;
+    fs.kap_n = ca.kap_n;
+    fs.n_ll_null = ca.n_ll_null;
+    fs.base_tail = ca.base_tail;
+    fs.ll_null = ca.ll_null;
+    fs.ll_ghet = ca.ll_ghet;
+    fs.ll_ghom = ca.ll_ghom;
+    fs.ll_art_of1 = ca.ll_art_of1; fs.ll_art_of2 = ca.ll_art_of2;
+    fs.ll_art_sf = ca.ll_art_sf;   fs.ll_art_sr = ca.ll_art_sr;
+    fs.ll_art_end = ca.ll_art_end; fs.ll_art_clip = ca.ll_art_clip;
+    fs.ll_art_bq = ca.ll_art_bq;   fs.ll_art_mq = ca.ll_art_mq;
+    fs.ll_art_nm = ca.ll_art_nm;   fs.ll_art_multi = ca.ll_art_multi;
+    fs.ll_art_shared = ca.ll_art_shared;
+    fs.ll_art_shared_abs = finalize_sh_abs_now ? ca.ll_art_shared_abs : ca.ll_art_shared_abs_base;
+    fs.ll_art_ss_dmg = ca.ll_art_ss_dmg;
+    double ma = fs.ll_art_of1;
+    for (double v : {fs.ll_art_of2, fs.ll_art_sf, fs.ll_art_sr, fs.ll_art_end, fs.ll_art_clip,
+                     fs.ll_art_bq, fs.ll_art_mq, fs.ll_art_nm, fs.ll_art_multi,
+                     fs.ll_art_shared, fs.ll_art_ss_dmg}) {
+        if (v > ma) ma = v;
+    }
+    if (finalize_sh_abs_now && fs.ll_art_shared_abs > ma) ma = fs.ll_art_shared_abs;
+    fs.max_art = ma;
+    fs.l_ss = ca.l_ss;
+    out.full_sites.push_back(fs);
+}
+
+inline void finalize_compact_full_sh_abs(CompactFullSite& fs, double p_tn) noexcept {
+    if ((fs.flags & 4u) == 0u || fs.n_dp <= 0 || !std::isfinite(fs.ll_art_shared_abs)) {
+        fs.ll_art_shared_abs = kNegInf;
+        return;
+    }
+    const int32_t t_alt = fs.t_ss_alt + fs.t_k_dup;
+    const int32_t n_alt_sh = std::clamp(fs.n_alt, int32_t(0), std::max(int32_t(0), fs.n_dp));
+    fs.ll_art_shared_abs += log_negbin_pmf(n_alt_sh, static_cast<double>(t_alt) + 0.5, p_tn);
+    if (fs.ll_art_shared_abs > fs.max_art) fs.max_art = fs.ll_art_shared_abs;
+}
+
+inline double eval_to_ll_ghet_compact(
+    const CompactFullSite& fs,
+    const ChunkOut& co,
+    const std::array<double, kVafGrid>& lw_ghet
+) noexcept {
+    const double* l_dp_p = (fs.dup_idx != CompactFullSite::kNoIdx) ? co.dup_l_dp[fs.dup_idx].data() : nullptr;
+    std::array<double, kVafGrid> buf{};
+    for (int i = 0; i < kVafGrid; ++i) {
+        buf[i] = lw_ghet[i] + fs.l_ss[i] + (l_dp_p ? l_dp_p[i] : 0.0);
+    }
+    return logsumexp_arr(buf.data(), kVafGrid) + fs.base_tail;
+}
+
+inline LocusScore score_compact_full(
+    const CompactFullSite& fs,
+    const ChunkOut& co,
+    const std::array<double, kVafGrid>& lw_som,
+    const ChannelLogPriors& pr,
+    double* out_vaf_post = nullptr
+) noexcept {
+    const double* l_dp_p = (fs.dup_idx != CompactFullSite::kNoIdx) ? co.dup_l_dp[fs.dup_idx].data() : nullptr;
+    const double* l_ns_p = (fs.tin_nsom_idx != CompactFullSite::kNoIdx) ? co.tin_l_n_som[fs.tin_nsom_idx].data() : nullptr;
+    const LocusPriorOverride* lpr = (fs.to_pr_idx != CompactFullSite::kNoIdx) ? &co.to_pr_meta[fs.to_pr_idx].lpr : nullptr;
+    return score_from_cache_impl(fs, l_dp_p, l_ns_p, (fs.flags & 1u) != 0u, static_cast<int>(fs.si), lw_som, pr, out_vaf_post, lpr);
+}
+
+inline void tumor_only_lls_compact(
+    const CompactFullSite& fs,
+    const ChunkOut& co,
+    const std::array<double, kVafGrid>& lw_som,
+    double& ll_som_out,
+    double& ll_null_out,
+    double& ll_art_out
+) noexcept {
+    const auto& ta = co.tin_aux[fs.tin_idx];
+    const auto& lw_art = vaf_lw_art();
+    const double* l_dp_p = (fs.dup_idx != CompactFullSite::kNoIdx) ? co.dup_l_dp[fs.dup_idx].data() : nullptr;
+    std::array<double, kVafGrid> buf_som{}, buf_art_all{}, buf_art_ss{};
+    for (int i = 0; i < kVafGrid; ++i) {
+        const double ld = l_dp_p ? l_dp_p[i] : 0.0;
+        buf_som[i] = lw_som[i] + fs.l_ss[i] + ld;
+        buf_art_all[i] = lw_art[i] + fs.l_ss[i] + ld;
+        buf_art_ss[i] = lw_art[i] + fs.l_ss[i] + ta.dup_ll_null;
+    }
+    const double ll_y_null = ta.ss_ll_null + ta.dup_ll_null;
+    const double ll_y_som = logsumexp_arr(buf_som.data(), kVafGrid);
+    const double ll_y_art_all = logsumexp_arr(buf_art_all.data(), kVafGrid);
+    const double ll_y_art_ss = logsumexp_arr(buf_art_ss.data(), kVafGrid);
+    ll_null_out = ll_y_null + fs.base_tail;
+    ll_som_out = ll_y_som + fs.base_tail;
+    const bool has_dup_tot = (fs.flags & 8u) != 0u;
+    const double a_of1 = ll_y_art_ss + fs.base_tail + ta.d_of1;
+    const double a_of2 = ll_y_art_ss + fs.base_tail + ta.d_of2;
+    const double a_sf = ll_y_art_ss + fs.base_tail + ta.d_sf;
+    const double a_sr = ll_y_art_ss + fs.base_tail + ta.d_sr;
+    const double a_end = ll_y_art_all + fs.base_tail + ta.d_end;
+    const double a_clip = ll_y_art_all + fs.base_tail + ta.d_clip;
+    const double a_bq = ll_y_art_all + fs.base_tail + ta.d_bq;
+    const double a_mq = ll_y_art_all + fs.base_tail + ta.d_mq;
+    const double a_nm = ll_y_art_all + fs.base_tail + ta.d_nm;
+    const double a_multi = ll_y_art_ss + fs.base_tail + ta.d_multi;
+    const double a_ssd = has_dup_tot ? (ll_y_art_ss + fs.base_tail + ta.d_disc) : kNegInf;
+    double ma = a_of1;
+    for (double v : {a_of2, a_sf, a_sr, a_end, a_clip, a_bq, a_mq, a_nm, a_multi, kNegInf, a_ssd}) {
+        if (v > ma) ma = v;
+    }
+    ll_art_out = ma;
+}
+
+inline void update_compact_full_tin(CompactFullSite& fs, ChunkOut& co, const ChannelModel& ch) {
+    if ((fs.flags & 4u) == 0u || fs.n_dp <= 0) return;
+    const double tin = std::clamp(ch.tin_fraction, 0.0, 0.25);
+    if (tin <= 1e-6) return;
+    std::array<double, kVafGrid> lns{};
+    const double kn = (fs.kap_n > 250.0) ? fs.kap_n : 250.0;
+    for (int i = 0; i < kVafGrid; ++i) {
+        const double pn = clamp_prob(fs.e_n + tin * kVafPts[i], 1e-6);
+        lns[i] = log_betabinom(fs.n_alt, fs.n_dp, kn * pn, kn * (1.0 - pn));
+    }
+    fs.tin_nsom_idx = static_cast<uint32_t>(co.tin_l_n_som.size());
+    co.tin_l_n_som.push_back(lns);
+}
+
+inline CandidateCall materialize_candidate(
+    const CompactFullSite& fs,
+    const ChunkOut& co,
+    const Interval& iv,
+    const LocusScore& sc
+) {
+    CandidateCall cc;
+    cc.chrom = iv.chrom;
+    cc.pos0 = fs.pos0;
+    cc.seg_id = iv.seg_id;
+    if (fs.indel_idx != CompactFullSite::kNoIdx) {
+        cc.ref = co.indel_alleles[fs.indel_idx].first;
+        cc.alt = co.indel_alleles[fs.indel_idx].second;
+    } else {
+        cc.ref = std::string(1, idx_to_base(fs.ref_idx));
+        cc.alt = std::string(1, idx_to_base(fs.alt_idx));
+    }
+    cc.counts.is_indel = (fs.flags & 1u) != 0u;
+    cc.counts.is_del = (fs.flags & 2u) != 0u;
+    cc.counts.has_normal = (fs.flags & 4u) != 0u;
+    cc.counts.ref_idx = fs.ref_idx;
+    cc.counts.alt_idx = fs.alt_idx;
+    cc.counts.t_ss_ref = fs.t_ss_ref;
+    cc.counts.t_ss_alt = fs.t_ss_alt;
+    cc.counts.t_n_dup = fs.t_n_dup;
+    cc.counts.t_k_dup = fs.t_k_dup;
+    cc.counts.n_dp = fs.n_dp;
+    cc.counts.n_alt = fs.n_alt;
+    cc.counts.t_alt_f1r2 = fs.t_alt_f1r2;
+    cc.counts.t_alt_f2r1 = fs.t_alt_f2r1;
+    cc.counts.t_alt_fwd = fs.t_alt_fwd;
+    cc.counts.t_alt_rev = fs.t_alt_rev;
+    cc.score = sc;
+    return cc;
+}
 
 struct IndelTable {
     // allele 0 is reserved for "ref (no indel)"
@@ -3241,9 +4963,41 @@ struct IndelTable {
     }
 };
 
+inline void accumulate_norm_ref_geom(LocusCounts& lc, const CollapsedObs& o) noexcept {
+    const int eb = std::min<int>(o.end_b, 2);
+    lc.n_end_ref[eb]++;
+    if (!o.is_duplex) {
+        if (!o.is_rev) { lc.n_ref_fwd++; lc.n_ref_fwd_e[eb]++; }
+        else { lc.n_ref_rev++; lc.n_ref_rev_e[eb]++; }
+    }
+}
+
+inline void reset_tumor_cov_counts(LocusCounts& lc) noexcept {
+    lc.k_q.fill(0);
+    lc.n_q.fill(0);
+    lc.k_q3_f1r2 = 0; lc.n_q3_f1r2 = 0;
+    lc.k_q3_f2r1 = 0; lc.n_q3_f2r1 = 0;
+    lc.k_q3_f1_g.fill(0); lc.n_q3_f1_g.fill(0);
+    lc.k_q3_f2_g.fill(0); lc.n_q3_f2_g.fill(0);
+    lc.t_ss_ref = 0; lc.t_ss_alt = 0;
+    lc.t_alt_f1r2 = 0; lc.t_alt_f2r1 = 0;
+    lc.t_ref_f1r2 = 0; lc.t_ref_f2r1 = 0;
+    lc.t_alt_fwd = 0; lc.t_alt_rev = 0;
+    lc.t_ref_fwd = 0; lc.t_ref_rev = 0;
+    lc.t_alt_fwd_e.fill(0); lc.t_alt_rev_e.fill(0);
+    lc.t_ref_fwd_e.fill(0); lc.t_ref_rev_e.fill(0);
+    lc.end_ref.fill(0); lc.end_alt.fill(0);
+    lc.clip_ref.fill(0); lc.clip_alt.fill(0);
+    lc.bq_ref.fill(0); lc.bq_alt.fill(0);
+    lc.mq_ref.fill(0); lc.mq_alt.fill(0);
+    lc.nm_ref.fill(0); lc.nm_alt.fill(0);
+    lc.t_n_dup = 0; lc.t_k_dup = 0;
+}
+
 inline void accumulate_cov_obs(LocusCounts& lc, const CollapsedObs& o, bool is_alt) noexcept {
     uint8_t qb = bin_bq(o.bq);
     uint8_t mb = bin_mq(o.mq);
+    const int eb_str = std::min<int>(o.end_b, 2);
     if (is_alt) {
         lc.end_alt[o.end_b]++;
         lc.clip_alt[o.clip_b]++;
@@ -3253,7 +5007,8 @@ inline void accumulate_cov_obs(LocusCounts& lc, const CollapsedObs& o, bool is_a
         if (!o.is_duplex) {
             lc.t_ss_alt++;
             if (o.f1r2) lc.t_alt_f1r2++; else lc.t_alt_f2r1++;
-            if (!o.is_rev) lc.t_alt_fwd++; else lc.t_alt_rev++;
+            if (!o.is_rev) { lc.t_alt_fwd++; lc.t_alt_fwd_e[eb_str]++; }
+            else { lc.t_alt_rev++; lc.t_alt_rev_e[eb_str]++; }
             int qeff = std::min<int>(o.bq, o.mq);
             if (qeff < 10) { lc.k_q[0]++; lc.n_q[0]++; }
             else if (qeff < 20) { lc.k_q[1]++; lc.n_q[1]++; }
@@ -3277,7 +5032,8 @@ inline void accumulate_cov_obs(LocusCounts& lc, const CollapsedObs& o, bool is_a
         if (!o.is_duplex) {
             lc.t_ss_ref++;
             if (o.f1r2) lc.t_ref_f1r2++; else lc.t_ref_f2r1++;
-            if (!o.is_rev) lc.t_ref_fwd++; else lc.t_ref_rev++;
+            if (!o.is_rev) { lc.t_ref_fwd++; lc.t_ref_fwd_e[eb_str]++; }
+            else { lc.t_ref_rev++; lc.t_ref_rev_e[eb_str]++; }
             int qeff = std::min<int>(o.bq, o.mq);
             if (qeff < 10) lc.n_q[0]++;
             else if (qeff < 20) lc.n_q[1]++;
@@ -3298,6 +5054,7 @@ inline void finish_chunk_post_ch(
     ThreadHandles& h,
     const Interval& iv,
     const ChannelModel& ch,
+    const IngestCtx& ictx,
     bool has_normal,
     int tid,
     int ntid_chunk,
@@ -3550,6 +5307,7 @@ inline void finish_chunk_post_ch(
                     for (const auto& o : n_lc.obs) {
                         if (o.allele == 0 || o.allele == 1) {
                             ++ndp;
+                            if (o.allele == 0) accumulate_norm_ref_geom(lc, o);
                             if (o.allele == 1) ++nalt;
                         }
                     }
@@ -3626,21 +5384,18 @@ inline void finish_chunk_post_ch(
             auto ah_hp = homopolymer_runs(ah_s);
             int band = realign_band_half(idiff);
             auto realign_bam = [&](samFile* sf, hts_idx_t* si_idx, int tid_use, bool is_tum,
-                                   int32_t& out_ref, int32_t& out_alt, int32_t& a_f1, int32_t& a_f2,
-                                   int32_t& a_fw, int32_t& a_rv, int32_t& r_f1, int32_t& r_f2,
-                                   int32_t& r_fw, int32_t& r_rv) {
-                out_ref = out_alt = a_f1 = a_f2 = a_fw = a_rv = r_f1 = r_f2 = r_fw = r_rv = 0;
+                                   LocusCollapsed& out_lc, int32_t& out_ref, int32_t& out_alt) {
+                out_ref = out_alt = 0;
+                out_lc.obs.clear();
+                out_lc.disc_alleles.clear();
+                out_lc.n_dup_tot = 0;
                 if (!sf || !si_idx || tid_use < 0) return;
-                std::vector<uint64_t>& seen_mol = sc.seen_mol;
-                seen_mol.clear();
+                std::vector<RawReadObs> ra_raw;
                 std::vector<uint8_t>& rseq = sc.rseq;
                 std::vector<uint8_t>& rqual = sc.rqual;
                 const RealignPool& pool = is_tum ? ra_t_pool : ra_n_pool;
-                int seen_cnt = 0;
                 auto eval_region = [&](int64_t qbeg, int64_t qend, bool rbp_lclip_only) {
-                    if (seen_cnt >= 400) return;
                     auto handle_ra = [&](const ReadView& rv) -> bool {
-                        if (seen_cnt >= 400) return false;
                         const int32_t ql = rv.qlen;
                         if (ql < 25) return true;
                         const int mq = static_cast<int>(rv.resolve_mq(is_tum));
@@ -3676,10 +5431,6 @@ inline void finish_chunk_post_ch(
                         }
                         const int sl = q_hi - q_lo;
                         if (sl < 20) return true;
-                        const uint64_t mh = (rv.has_mi != 0)
-                            ? (rv.mih.h1 ^ (rv.mih.h2 * 0x9e3779b97f4a7c15ULL))
-                            : hash_bytes_128(rv.qname, rv.qn_len).h1;
-                        if (std::find(seen_mol.begin(), seen_mol.end(), mh) != seen_mol.end()) return true;
                         rseq.resize(static_cast<std::size_t>(sl));
                         rqual.resize(static_cast<std::size_t>(sl));
                         const uint8_t* sq = rv.seq;
@@ -3694,25 +5445,69 @@ inline void finish_chunk_post_ch(
                         float sa = align_read_to_hap(rseq.data(), rqual.data(), sl, ah.data(), ah_hp.data(), static_cast<int>(ah.size()), center_ah + q_lo, band, -6.9f, -1.386f, rsc);
                         if (std::abs(sa - sr) < 1.5f) return true;
                         if (rbp_lclip_only && sa <= sr) return true;
-                        seen_mol.push_back(mh);
-                        ++seen_cnt;
+                        const int32_t al = (sa > sr) ? 1 : 0;
                         const uint16_t fl = rv.flag;
-                        bool f1 = is_f1r2_read(fl);
-                        bool fw = ((fl & BAM_FREVERSE) == 0);
-                        if (sa > sr) {
-                            ++out_alt;
-                            if (is_tum) { if (f1) ++a_f1; else ++a_f2; if (fw) ++a_fw; else ++a_rv; }
-                        } else {
-                            ++out_ref;
-                            if (is_tum) { if (f1) ++r_f1; else ++r_f2; if (fw) ++r_fw; else ++r_rv; }
+                        const Hash128 qh = hash_bytes_128(rv.qname, rv.qn_len);
+                        const Hash128 mol_h = (rv.has_mi != 0) ? rv.mih : qh;
+                        const uint8_t f1r2 = static_cast<uint8_t>(is_f1r2_read(fl));
+                        const uint8_t is_rev = static_cast<uint8_t>((fl & BAM_FREVERSE) != 0);
+                        const uint8_t is_r2 = static_cast<uint8_t>((fl & BAM_FREAD2) != 0);
+                        // Compute exact base quality, read-end, soft-clip, and mismatch covariates at pos0
+                        int q_anc = std::clamp(static_cast<int>(pos0 - (rv.pos - lead_sc)), 0, ql - 1);
+                        int bq_end = std::min(ql, q_anc + std::max(1, std::min(idiff, 8)));
+                        int bq_sum = 0;
+                        for (int qi = q_anc; qi < bq_end; ++qi) bq_sum += bam_bq_at(qq, qi, ql, has_q);
+                        const uint8_t bq = static_cast<uint8_t>(std::clamp(bq_sum / std::max(1, bq_end - q_anc), 0, kMaxPhredScore));
+                        const int ed = std::min(q_anc, ql - 1 - q_anc);
+                        int cd = 999;
+                        bool eff_clip = false;
+                        if (lead_sc > 0 && !(al == 1 && (rbp_lclip_only || (rv.pos >= pos0 - 2 && rv.pos <= rbp_base + 2 + mhom_ra)))) {
+                            cd = std::min(cd, static_cast<int>(std::abs(pos0 - rv.pos)));
+                            eff_clip = true;
                         }
-                        return seen_cnt < 400;
+                        if (tail_sc > 0 && !(al == 1 && rv.rend >= pos0 - 2 && rv.rend <= pos0 + static_cast<int64_t>(ra.size()) + 2 + mhom_ra)) {
+                            cd = std::min(cd, static_cast<int>(std::abs(pos0 - rv.rend)));
+                            eff_clip = true;
+                        }
+                        int nm_tot = 0, aln_len = 0;
+                        int64_t rp = rv.pos; int qp = 0;
+                        for (uint32_t ci = 0; ci < nc; ++ci) {
+                            const int op = bam_cigar_op(cig[ci]);
+                            const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+                            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                                aln_len += ln;
+                                for (int k = 0; k < ln; ++k) {
+                                    int64_t g = rp + k;
+                                    if (g >= rs0 && g < rs0 + rlen) {
+                                        int rb_g = base_to_idx(ref[static_cast<std::size_t>(g - rs0)]);
+                                        int qb_g = seq4_to_idx(bam_seqi(sq, qp + k));
+                                        if (rb_g >= 0 && qb_g >= 0 && qb_g != rb_g) ++nm_tot;
+                                    }
+                                }
+                                rp += ln; qp += ln;
+                            } else if (op == BAM_CINS) {
+                                if (!(al == 1 && std::abs(rp - pos0) <= 2 + mhom_ra)) nm_tot += ln;
+                                qp += ln;
+                            } else if (op == BAM_CDEL) {
+                                if (!(al == 1 && std::abs(rp - pos0) <= 2 + mhom_ra)) nm_tot += ln;
+                                rp += ln;
+                            } else if (op == BAM_CSOFT_CLIP) {
+                                qp += ln;
+                            } else if (op == BAM_CREF_SKIP) {
+                                rp += ln;
+                            }
+                        }
+                        ra_raw.push_back({mol_h, qh, al, rv.mi_strand, rv.has_mi, bq,
+                                          static_cast<uint8_t>(std::clamp(mq, 0, kMaxSamMapq)),
+                                          f1r2, is_rev, bin_end(ed), bin_clip(cd, eff_clip),
+                                          bin_nm(nm_tot, std::max(1, aln_len)), is_r2, static_cast<uint8_t>(!has_q)});
+                        return true;
                     };
                     if (!rbp_lclip_only) {
                         auto pit = pool.ranges.find(pos0);
                         if (pit != pool.ranges.end()) {
                             for (std::size_t ri_i = pit->second.first; ri_i < pit->second.second; ++ri_i) {
-                                if (!handle_ra(pool.view(ri_i))) break;
+                                handle_ra(pool.view(ri_i));
                             }
                             return;
                         }
@@ -3721,38 +5516,43 @@ inline void finish_chunk_post_ch(
                 };
                 eval_region(pos0 - 2, pos0 + 3, false);
                 if (split_del || split_ins) eval_region(rbp_base, rbp_base + 3 + mhom_ra, true);
-            };
-            int32_t tr, ta, af1, af2, afw, arv, rf1, rf2, rfw, rrv;
-            realign_bam(h.tf.get(), h.ti.get(), tid, true, tr, ta, af1, af2, afw, arv, rf1, rf2, rfw, rrv);
-            int32_t orig_t_dp = lc.t_ss_ref + lc.t_ss_alt;
-            int32_t orig_t_alt = lc.t_ss_alt;
-            (void)rf1; (void)rf2; (void)rfw; (void)rrv;
-            const int32_t eff_dp = std::min<int32_t>(orig_t_dp, 400);
-            if (eff_dp > 0 && tr + ta >= (eff_dp * 7) / 10) {
-                // Only prune alt reads when >= 70% of spanning reads resolve unambiguously (prevents repeat survivorship bias)
-                int32_t new_alt = std::min(orig_t_alt, ta);
-                int32_t new_ref = std::max(tr, orig_t_dp - new_alt);
-                if (new_alt < orig_t_alt) {
-                    lc.t_ss_ref = new_ref;
-                    lc.t_ss_alt = new_alt;
-                    lc.t_alt_f1r2 = std::min(lc.t_alt_f1r2, af1);
-                    lc.t_alt_f2r1 = std::min(lc.t_alt_f2r1, af2);
-                    lc.t_alt_fwd = std::min(lc.t_alt_fwd, afw);
-                    lc.t_alt_rev = std::min(lc.t_alt_rev, arv);
-                    const double keep_frac = static_cast<double>(new_alt) / static_cast<double>(std::max(1, orig_t_alt));
-                    for (int qb = 0; qb < 3; ++qb) {
-                        lc.k_q[qb] = static_cast<int32_t>(std::floor(lc.k_q[qb] * keep_frac + 1e-9));
-                        lc.n_q[qb] = std::max(lc.n_q[qb], lc.k_q[qb]);
+                // Deduplicate exact same read record (qh, is_r2) if spanned both eval_region windows
+                if (ra_raw.size() > 1) {
+                    std::sort(ra_raw.begin(), ra_raw.end(), [](const RawReadObs& a, const RawReadObs& c) {
+                        if (a.qh != c.qh) return a.qh < c.qh;
+                        if (a.is_r2 != c.is_r2) return a.is_r2 < c.is_r2;
+                        return a.allele > c.allele;
+                    });
+                    std::size_t w = 1;
+                    for (std::size_t i = 1; i < ra_raw.size(); ++i) {
+                        if (ra_raw[i].qh == ra_raw[w - 1].qh && ra_raw[i].is_r2 == ra_raw[w - 1].is_r2) continue;
+                        ra_raw[w++] = ra_raw[i];
                     }
-                    lc.k_q3_f1r2 = std::min(lc.k_q3_f1r2, lc.t_alt_f1r2);
-                    lc.k_q3_f2r1 = std::min(lc.k_q3_f2r1, lc.t_alt_f2r1);
-                    lc.n_q3_f1r2 = std::max(lc.n_q3_f1r2, lc.k_q3_f1r2);
-                    lc.n_q3_f2r1 = std::max(lc.n_q3_f2r1, lc.k_q3_f2r1);
+                    ra_raw.resize(w);
+                }
+                collapse_observations(ra_raw, 2, out_lc);
+                for (const auto& o : out_lc.obs) {
+                    if (o.allele == 1) ++out_alt;
+                    else if (o.allele == 0) ++out_ref;
+                }
+            };
+            int32_t tr = 0, ta = 0;
+            realign_bam(h.tf.get(), h.ti.get(), tid, true, t_lc, tr, ta);
+            const int32_t orig_t_dp = lc.t_ss_ref + lc.t_ss_alt;
+            const int32_t orig_t_alt = lc.t_ss_alt;
+            if (orig_t_dp > 0 && (tr + ta) * 10 >= orig_t_dp * 7) {
+                // Only prune/rebuild when >= 70% of spanning molecules resolve unambiguously (prevents repeat survivorship bias)
+                if (ta < orig_t_alt) {
+                    reset_tumor_cov_counts(lc);
+                    for (const auto& o : t_lc.obs) {
+                        if (o.allele == 1) accumulate_cov(lc, o, true);
+                        else if (o.allele == 0) accumulate_cov(lc, o, false);
+                    }
                 }
             }
             if (has_normal && ntid_ra >= 0) {
-                int32_t nr, na, d1, d2, d3, d4, d5, d6, d7, d8;
-                realign_bam(h.nf.get(), h.ni.get(), ntid_ra, false, nr, na, d1, d2, d3, d4, d5, d6, d7, d8);
+                int32_t nr = 0, na = 0;
+                realign_bam(h.nf.get(), h.ni.get(), ntid_ra, false, n_lc, nr, na);
                 if (nr + na >= 4) {
                     lc.n_dp = std::max(lc.n_dp, nr + na);
                     lc.n_alt = std::max(lc.n_alt, na);
@@ -3763,28 +5563,20 @@ inline void finish_chunk_post_ch(
 
     for (auto& kv : norm_indels) {
         if (kv.second.t_ss_alt + kv.second.t_k_dup < 2) continue;
-        CandidateCall cc;
-        cc.chrom = iv.chrom;
-        cc.pos0 = kv.first.pos0;
-        cc.seg_id = iv.seg_id;
-        cc.ref = kv.first.ref;
-        cc.alt = kv.first.alt;
-        cc.counts = kv.second;
-        out.candidates.push_back(std::move(cc));
+        ingest_candidate_compact(
+            out, iv.chrom, iv.seg_id, kv.first.pos0,
+            &kv.first.ref, &kv.first.alt, kv.second,
+            ch, ictx
+        );
     }
-
-    std::sort(out.candidates.begin(), out.candidates.end(), [](const CandidateCall& a, const CandidateCall& b) {
-        if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
-        if (a.ref != b.ref) return a.ref < b.ref;
-        return a.alt < b.alt;
-    });
-
+    out.shrink_compact();
 }
 
 inline void process_chunk(
     ThreadHandles& h,
     const Interval& iv,
     const ChannelModel& ch,
+    const IngestCtx* ictx,
     bool has_normal,
     ChunkOut& out,
     CalStats* cal_out = nullptr,
@@ -4100,7 +5892,7 @@ inline void process_chunk(
     }
     ChunkCalState cal_st;
     const bool do_cal = (cal_out != nullptr) && (t_itr != nullptr);
-    if (do_cal) cal_st.init(sc, *cal_out, iv.start0, iv.end0, rs0, ntid_chunk >= 0);
+    if (do_cal) cal_st.init(sc, *cal_out, iv.start0, iv.end0, rs0, ntid_chunk >= 0, !has_normal);
     bool local_n_saw_mi = false;
     sc.t_win.reset(iv.start0, iv.start0);
     sc.n_win.active = false;
@@ -4115,9 +5907,11 @@ inline void process_chunk(
             const bool want_mq = (b->core.qual != 0);
             FastAuxTags tags = want_mq ? scan_bam_aux_fast<true, true>(b) : scan_bam_aux_fast<true, false>(b);
             decode_umi_from_aux(tags, has_mi, mih, mis);
+            if (do_cal && b->core.pos >= iv.start0 && b->core.pos < iv.end0) cal_st.observe_dup_diag(0, b, has_mi);
             if (!has_mi && (fl & BAM_FDUP)) return;
             mq = want_mq ? effective_mapq_from_aux(b, tags.as, tags.xs) : 0;
         } else {
+            if (do_cal && b->core.pos >= iv.start0 && b->core.pos < iv.end0) cal_st.observe_dup_diag(0, b, false);
             if (fl & BAM_FDUP) return;
             mq = effective_mapq(b);
         }
@@ -4327,6 +6121,7 @@ inline void process_chunk(
                 FastAuxTags tags = scan_bam_aux_fast<true, true>(b);
                 decode_umi_from_aux(tags, has_mi, mih, mis);
                 if (has_mi) local_n_saw_mi = true;
+                if (do_cal && b->core.pos >= iv.start0 && b->core.pos < iv.end0) cal_st.observe_dup_diag(1, b, has_mi);
                 if (!has_mi && (fl & BAM_FDUP)) return;
                 mq = effective_mapq_from_aux(b, tags.as, tags.xs);
             } else {
@@ -4335,6 +6130,7 @@ inline void process_chunk(
                 if (!has_mi && (fl & BAM_FDUP)) return;
             }
         } else {
+            if (do_cal && b->core.pos >= iv.start0 && b->core.pos < iv.end0) cal_st.observe_dup_diag(1, b, false);
             if (fl & BAM_FDUP) return;
             if (raw_mq >= 25) mq = effective_mapq(b);
         }
@@ -4774,7 +6570,10 @@ inline void process_chunk(
             if (has_normal) {
                 collapse_observations(n_snv_obs[sid], 4, n_lc);
                 for (const auto& o : n_lc.obs) {
-                    if (o.allele >= 0 && o.allele < 4 && (o.is_duplex || ((o.no_qual || o.bq >= kMinNormalSnvBq) && o.mq >= 5))) n_all[o.allele]++;
+                    if (o.allele >= 0 && o.allele < 4 && (o.is_duplex || ((o.no_qual || o.bq >= kMinNormalSnvBq) && o.mq >= 5))) {
+                        n_all[o.allele]++;
+                        if (o.allele == rb) accumulate_norm_ref_geom(lc, o);
+                    }
                 }
                 lc.n_dp = n_all[0] + n_all[1] + n_all[2] + n_all[3];
                 lc.n_alt = n_all[best_a];
@@ -4787,14 +6586,15 @@ inline void process_chunk(
                     if (!is_germ_other && o.bq >= 20 && o.mq >= 20) lc.t_other_alt++;
                 }
             }
-            CandidateCall cc;
-            cc.chrom = iv.chrom;
-            cc.pos0 = g;
-            cc.seg_id = iv.seg_id;
-            cc.ref = std::string(1, idx_to_base(rb));
-            cc.alt = std::string(1, idx_to_base(best_a));
-            cc.counts = lc;
-            out.candidates.push_back(std::move(cc));
+            if (deferred != nullptr) {
+                deferred->push_snv(g, iv.chrom, iv.seg_id, lc);
+            } else {
+                ingest_candidate_compact(
+                    out, iv.chrom, iv.seg_id, g,
+                    nullptr, nullptr, lc,
+                    ch, *ictx
+                );
+            }
         }
 
         // Ingest ind_cands: short indels -> norm_indels, long indels -> raw_indels
@@ -4865,6 +6665,11 @@ inline void process_chunk(
                             lc.n_dp = n_dp_loc;
                             lc.n_alt = has_normal ? n_al_cnt[static_cast<std::size_t>(a)] : 0;
                             lc.n_nearby_indel = n_any_ind;
+                            if (has_normal) {
+                                for (const auto& no : n_lc.obs) {
+                                    if (no.allele == 0) accumulate_norm_ref_geom(lc, no);
+                                }
+                            }
                             lc.t_other_alt = std::max(0, tot_alt_ind - t_al_cnt[static_cast<std::size_t>(a)]);
                             for (const auto& o : t_lc.obs) {
                                 if (o.allele == a) accumulate_cov(lc, o, true);
@@ -5121,6 +6926,10 @@ inline void process_chunk(
                         ndp_c = sat16(n_cnt_p[ns4 + rb] + add_n) + n_alt_sum;
                     }
                     if (tdp_c >= 5u && ndp_c >= 5u) { ++out.callable_bp; if (call_tdp_hist) ++call_tdp_hist[std::min<uint32_t>(tdp_c, 511u)]; }
+                    if (has_normal && tdp_c > 0u && ndp_c > 0u) {
+                        out.log_tn_sum += fast_log_pos(tdp_c) - fast_log_pos(ndp_c);
+                        ++out.log_tn_cnt;
+                    }
                     if (has_normal && t_indel[t_flush] == 0 && n_indel[t_flush] == 0) {
                         const uint32_t nref_cl = sat16(n_cl_p[ns4 + rb] + add_n);
                         int best_a = -1; uint32_t nalt = 0, noth = 0;
@@ -5262,11 +7071,44 @@ inline void process_chunk(
     sc.t_win.active = false;
     sc.n_win.active = false;
 
-    // Process any deferred ultra-deep tiles using indexed htslib streaming now that t_itr/n_itr are closed
+    // Process any deferred ultra-deep tiles in bounded sub-batches using indexed htslib streaming
+    // so ultra-deep/centromeric chunks never hold chunk-wide per-locus RawReadObs vectors simultaneously.
     ChunkReadCache empty_cache;
     if (!def_snv_cands.empty() || !def_ind_cands.empty()) {
-        process_snv_ind_batch(def_snv_cands, def_ind_cands, empty_cache, empty_cache, iv.start0, L, Lext, true);
+        constexpr std::size_t kDefBatchMax = 512;  // Infrastructure batch size bounding deferred per-locus observation RAM.
+        std::size_t si = 0, ii = 0;
+        std::vector<int64_t> sub_snv, sub_ind;
+        while (si < def_snv_cands.size() || ii < def_ind_cands.size()) {
+            sub_snv.clear();
+            sub_ind.clear();
+            int64_t hi_pos = std::numeric_limits<int64_t>::max();
+            if (si < def_snv_cands.size()) {
+                std::size_t si_end = std::min(def_snv_cands.size(), si + kDefBatchMax);
+                sub_snv.assign(def_snv_cands.begin() + static_cast<std::ptrdiff_t>(si),
+                               def_snv_cands.begin() + static_cast<std::ptrdiff_t>(si_end));
+                si = si_end;
+                if (si < def_snv_cands.size()) hi_pos = sub_snv.back();
+            }
+            if (ii < def_ind_cands.size()) {
+                std::size_t ii_end = ii;
+                while (ii_end < def_ind_cands.size() && def_ind_cands[ii_end] <= hi_pos && (ii_end - ii) < kDefBatchMax) {
+                    ++ii_end;
+                }
+                if (ii_end == ii && sub_snv.empty()) {
+                    ii_end = std::min(def_ind_cands.size(), ii + kDefBatchMax);
+                }
+                sub_ind.assign(def_ind_cands.begin() + static_cast<std::ptrdiff_t>(ii),
+                               def_ind_cands.begin() + static_cast<std::ptrdiff_t>(ii_end));
+                ii = ii_end;
+            }
+            process_snv_ind_batch(sub_snv, sub_ind, empty_cache, empty_cache, iv.start0, L, Lext, true);
+        }
     }
+    std::vector<std::vector<RawReadObs>>().swap(t_snv_obs);
+    std::vector<std::vector<RawReadObs>>().swap(n_snv_obs);
+    std::vector<std::vector<RawReadObs>>().swap(t_ind_obs);
+    std::vector<std::vector<RawReadObs>>().swap(n_ind_obs);
+    std::vector<IndelTable>().swap(ind_tables);
     if (!def_lclip_cands.empty()) {
         scan_lclip_batch(def_lclip_cands, empty_cache, h.tf.get(), h.ti.get(), tid, true);
     }
@@ -5278,7 +7120,8 @@ inline void process_chunk(
     if (!def_lclip_cands.empty() && has_normal && ntid_chunk >= 0 && !raw_indels.empty()) {
         scan_lclip_batch(def_lclip_cands, empty_cache, h.nf.get(), h.ni.get(), ntid_chunk, false);
     }
-    if (out.candidates.empty() && norm_indels.empty() && raw_indels.empty() && t_sv_sa.empty()) return;
+    const bool no_snvs = (deferred != nullptr) ? (deferred->deferred_snvs.empty() && deferred->deferred_overflow.empty()) : (out.n_cands_seen == 0);
+    if (no_snvs && norm_indels.empty() && raw_indels.empty() && t_sv_sa.empty()) return;
 
     bam1_t* b = h.b.get();
     // 3-4. Batched single-pass augmentation of split-read and canonical-anchor evidence for |idiff| >= kMinClipIndelLen
@@ -5702,6 +7545,7 @@ inline void process_chunk(
                 for (const auto& o : n_lc.obs) {
                     if (o.allele >= 0 && o.allele < 3) {
                         ++n_dp_loc;
+                        if (o.allele == 0) accumulate_norm_ref_geom(lc, o);
                         if (o.allele == 1) ++n_alt_loc;
                         if (o.allele > 0) ++n_nonref;
                     }
@@ -5715,11 +7559,16 @@ inline void process_chunk(
                 else if (o.allele == 0) accumulate_cov(lc, o, false);
             }
             norm_indels.emplace(nk, std::move(lc));
+            std::vector<RawReadObs>().swap(ri.t_obs);
+            std::vector<RawReadObs>().swap(ri.n_obs);
         }
     }
-
+    raw_indels.clear();
+    saved_ind_obs.clear();
+    std::vector<std::pair<NormIndelKey, RawReadObs>>().swap(pending_n_lclip);
 
     if (deferred != nullptr) {
+        deferred->deferred_overflow.shrink_to_fit();
         deferred->t_sv_sa = std::move(t_sv_sa);
         deferred->norm_indels = std::move(norm_indels);
         deferred->ra_t_pool = std::move(sc.ra_t_pool);
@@ -5728,7 +7577,154 @@ inline void process_chunk(
         deferred->ntid = ntid_chunk;
         return;
     }
-    finish_chunk_post_ch(h, iv, ch, has_normal, tid, ntid_chunk, ref, rs0, t_sv_sa, norm_indels, sc.ra_t_pool, sc.ra_n_pool, out);
+    finish_chunk_post_ch(h, iv, ch, *ictx, has_normal, tid, ntid_chunk, ref, rs0, t_sv_sa, norm_indels, sc.ra_t_pool, sc.ra_n_pool, out);
+}
+
+// Safe htslib VCF/VCF.GZ loader for tumor-only population-AF (INFO/AF) and PON priors.
+// Filters records to scanned interval bounds and trims shared allele suffixes/prefixes so
+// multi-allelic and unnormalized indel records match SOLVUS left-aligned minimal alleles.
+inline std::unordered_map<std::string, float> load_vcf_af_htslib(
+    const std::string& vcf_path,
+    const std::vector<Interval>& intervals
+) {
+    std::unordered_map<std::string, float> out;
+    if (vcf_path.empty() || intervals.empty()) return out;
+    std::unordered_map<std::string, std::pair<int64_t, int64_t>> chrom_span;
+    for (const auto& iv : intervals) {
+        auto it = chrom_span.find(iv.chrom);
+        if (it == chrom_span.end()) {
+            chrom_span.emplace(iv.chrom, std::make_pair(iv.start0 + 1, iv.end0));
+        } else {
+            it->second.first = std::min(it->second.first, iv.start0 + 1);
+            it->second.second = std::max(it->second.second, iv.end0);
+        }
+    }
+    struct HtsFileCloser { void operator()(htsFile* f) const noexcept { if (f) hts_close(f); } };
+    std::unique_ptr<htsFile, HtsFileCloser> fp(hts_open(vcf_path.c_str(), "r"));
+    if (!fp) throw std::runtime_error("Failed to open VCF: " + vcf_path);
+    kstring_t ks = {0, 0, nullptr};
+    auto free_ks = [&]() { if (ks.s) { std::free(ks.s); ks.s = nullptr; ks.l = ks.m = 0; } };
+    auto upper_str = [](std::string_view sv) -> std::string {
+        std::string s(sv);
+        for (char& ch : s) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        return s;
+    };
+    auto parse_af_list = [](std::string_view info, const char* key, std::vector<float>& vals) -> bool {
+        vals.clear();
+        const std::size_t klen = std::strlen(key);
+        std::size_t pos = 0;
+        while (pos < info.size()) {
+            std::size_t end = info.find(';', pos);
+            if (end == std::string_view::npos) end = info.size();
+            std::string_view tok = info.substr(pos, end - pos);
+            if (tok.size() > klen && tok.substr(0, klen) == key && tok[klen] == '=') {
+                std::string_view vstr = tok.substr(klen + 1);
+                std::size_t vp = 0;
+                while (vp <= vstr.size()) {
+                    std::size_t ve = vstr.find(',', vp);
+                    if (ve == std::string_view::npos) ve = vstr.size();
+                    std::string item(vstr.substr(vp, ve - vp));
+                    float fv = -1.0f;
+                    if (!item.empty() && item != ".") {
+                        char* ep = nullptr;
+                        double d = std::strtod(item.c_str(), &ep);
+                        if (ep != item.c_str() && std::isfinite(d) && d >= 0.0 && d <= 1.0) {
+                            fv = static_cast<float>(d);
+                        }
+                    }
+                    vals.push_back(fv);
+                    if (ve == vstr.size()) break;
+                    vp = ve + 1;
+                }
+                return true;
+            }
+            pos = (end == info.size()) ? end : (end + 1);
+        }
+        return false;
+    };
+    std::vector<float> af_vals;
+    try {
+        while (hts_getline(fp.get(), '\n', &ks) >= 0) {
+            if (ks.l == 0 || ks.s[0] == '#') continue;
+            std::string_view ln(ks.s, ks.l);
+            // Parse first 8 tab-delimited columns: CHROM POS ID REF ALT QUAL FILTER INFO
+            std::string_view cols[8]{};
+            int ncol = 0;
+            std::size_t p = 0;
+            while (ncol < 8 && p <= ln.size()) {
+                std::size_t t = ln.find('	', p);
+                if (t == std::string_view::npos) t = ln.size();
+                cols[ncol++] = ln.substr(p, t - p);
+                if (t == ln.size()) break;
+                p = t + 1;
+            }
+            if (ncol < 5) continue;
+            std::string ch(cols[0]);
+            auto sit = chrom_span.find(ch);
+            if (sit == chrom_span.end()) continue;
+            char* ep = nullptr;
+            std::string pos_s(cols[1]);
+            int64_t pos1 = std::strtoll(pos_s.c_str(), &ep, 10);
+            if (ep == pos_s.c_str() || pos1 < sit->second.first - 64 || pos1 > sit->second.second + 64) continue;
+            const std::string ref_full = upper_str(cols[3]);
+            if (ref_full.empty()) continue;
+            af_vals.clear();
+            if (ncol >= 8 && !cols[7].empty() && cols[7] != ".") {
+                if (!parse_af_list(cols[7], "AF", af_vals)) {
+                    (void)parse_af_list(cols[7], "AF_popmax", af_vals);
+                }
+            }
+            std::string_view alt_col = cols[4];
+            std::size_t ap = 0;
+            std::size_t aidx = 0;
+            while (ap <= alt_col.size()) {
+                std::size_t ae = alt_col.find(',', ap);
+                if (ae == std::string_view::npos) ae = alt_col.size();
+                std::string alt_a = upper_str(alt_col.substr(ap, ae - ap));
+                if (!alt_a.empty() && alt_a != "*" && alt_a != ref_full) {
+                    float af = (aidx < af_vals.size()) ? af_vals[aidx] : -1.0f;
+                    // Insert exact representation
+                    auto ins = [&](int64_t p1, const std::string& rf, const std::string& al) {
+                        std::string k;
+                        k.reserve(ch.size() + rf.size() + al.size() + 24);
+                        k.append(ch).push_back('	');
+                        k.append(std::to_string(p1)).push_back('	');
+                        k.append(rf).push_back('	');
+                        k.append(al);
+                        auto it = out.find(k);
+                        if (it == out.end() || af > it->second) out[std::move(k)] = af;
+                    };
+                    ins(pos1, ref_full, alt_a);
+                    // Also insert right- and left-trimmed minimal allele representation
+                    std::string rf = ref_full, al = alt_a;
+                    int64_t p_norm = pos1;
+                    while (rf.size() > 1 && al.size() > 1 && rf.back() == al.back()) {
+                        rf.pop_back(); al.pop_back();
+                    }
+                    std::size_t ltrim = 0;
+                    while (rf.size() - ltrim > 1 && al.size() - ltrim > 1 && rf[ltrim] == al[ltrim]) {
+                        ++ltrim;
+                    }
+                    if (ltrim > 0) {
+                        rf.erase(0, ltrim);
+                        al.erase(0, ltrim);
+                        p_norm += static_cast<int64_t>(ltrim);
+                    }
+                    if (p_norm != pos1 || rf != ref_full || al != alt_a) {
+                        ins(p_norm, rf, al);
+                    }
+                }
+                ++aidx;
+                if (ae == alt_col.size()) break;
+                ap = ae + 1;
+            }
+        }
+    } catch (...) {
+        free_ks();
+        throw;
+    }
+    free_ks();
+    return out;
 }
 
 inline ScanResult scan_and_call_htslib(
@@ -5736,11 +7732,22 @@ inline ScanResult scan_and_call_htslib(
     const std::string& normal_bam,
     const std::string& ref_fasta,
     const std::vector<Interval>& intervals,
-    int requested_threads
+    int requested_threads,
+    const std::string& germline_vcf = "",
+    const std::string& pon_vcf = ""
 ) {
     ScanResult res;
     if (intervals.empty()) return res;
     bool has_normal = !normal_bam.empty();
+
+    // Pre-warm immutable lookup tables once before parallel regions.
+    (void)lgamma_int_table();
+    (void)vaf_lw_art();
+    (void)vaf_lw_ghet_t();
+    (void)vaf_lw_ghet_to();
+    (void)vaf_lw_ghom();
+    const BmaVafGrid& bma = bma_vaf_grid();
+    const SymBafTemplates& sbt = sym_baf_templates();
 
     // Compute total span (determines fixed chunk size independent of thread count!)
     int64_t total_bp = 0;
@@ -5760,6 +7767,15 @@ inline ScanResult scan_and_call_htslib(
     int n_chunks = static_cast<int>(chunks.size());
     int n_threads = std::min(effective_threads(requested_threads), std::max(1, n_chunks));
     (void)n_threads;
+
+    // Tumor-only population-AF (--germline-vcf) & PON (--pon-vcf) maps (loaded once, read-only during scan, freed after scan).
+    const bool to_has_germ = (!has_normal && !germline_vcf.empty());
+    const bool to_has_pon = (!has_normal && !pon_vcf.empty());
+    const bool to_use_loc_pr = (to_has_germ || to_has_pon);
+    std::unordered_map<std::string, float> gmap;
+    std::unordered_map<std::string, float> pmap;
+    if (to_has_germ) gmap = load_vcf_af_htslib(germline_vcf, intervals);
+    if (to_has_pon) pmap = load_vcf_af_htslib(pon_vcf, intervals);
 
     // Deterministic full-region calibration: partition ALL chunks into up to kMaxCalChunks equal-bp buckets
     // so calibration uses 100% of the target region regardless of whether input is 1 chromosome or 250k BED intervals.
@@ -5794,34 +7810,65 @@ inline ScanResult scan_and_call_htslib(
     std::array<uint64_t, 512> global_tdp_hist{};
     CalStats merged_cal;
     std::vector<ChunkOut> chunk_outs(static_cast<std::size_t>(n_chunks));
-    std::vector<int> chunk_order(static_cast<std::size_t>(n_chunks));
-    for (int i = 0; i < n_chunks; ++i) chunk_order[static_cast<std::size_t>(i)] = i;
-    (void)chunk_order;
+    std::vector<int> rem_chunks;
     std::string err_msg;
     bool cal_ok = true;
     bool cal_reusable = false;
+    bool need_dup_refine = false;
+    ChannelLogPriors pr0{};
+    IngestCtx ictx{};
+    double to_max_nom_dp = 25.0;
     (void)cal_ok;
     const ChannelModel empty_ch{};
+
+    auto init_post_cal_ctx = [&]() {
+        pr0 = ChannelLogPriors::from(res.channel);
+        need_dup_refine = res.channel.duplex_detected && (merged_cal.dup_site_pairs < 10000);
+        const double to_n_bar = (merged_cal.t_call_sites > 0)
+            ? std::max(2.0, static_cast<double>(merged_cal.t_cov_dpsum) / static_cast<double>(merged_cal.t_call_sites))
+            : 30.0;
+        to_max_nom_dp = std::max(25.0, 2.5 * to_n_bar);
+        ictx.pr0 = &pr0;
+        ictx.bma = &bma;
+        ictx.to_max_nom_dp = to_max_nom_dp;
+        ictx.has_normal = has_normal;
+        ictx.need_dup_refine = need_dup_refine;
+        ictx.gmap = to_has_germ ? &gmap : nullptr;
+        ictx.pmap = to_has_pon ? &pmap : nullptr;
+    };
 
     auto run_finish_deferred = [&](ThreadHandles& th, int ci, int slot) {
         auto& def = cal_deferred[static_cast<std::size_t>(slot)];
         auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+        const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+        LocusCounts lc_tmp;
+        def.deferred_snvs.consume_and_free([&](const CompactDeferredSnv& ds) {
+            ds.unpack(lc_tmp);
+            ingest_candidate_compact(
+                co, ivc.chrom, ivc.seg_id, ds.pos0,
+                nullptr, nullptr, lc_tmp,
+                res.channel, ictx
+            );
+        });
+        for (const auto& ov : def.deferred_overflow) {
+            ingest_candidate_compact(
+                co, ivc.chrom, ivc.seg_id, ov.pos0,
+                &ov.ref, &ov.alt, ov.counts,
+                res.channel, ictx
+            );
+        }
+        std::vector<CandidateCall>().swap(def.deferred_overflow);
         if (def.t_sv_sa.empty() && def.norm_indels.empty()) {
-            std::sort(co.candidates.begin(), co.candidates.end(), [](const CandidateCall& a, const CandidateCall& b) {
-                if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
-                if (a.ref != b.ref) return a.ref < b.ref;
-                return a.alt < b.alt;
-            });
+            co.shrink_compact();
             def.clear();
             return;
         }
-        const auto& ivc = chunks[static_cast<std::size_t>(ci)];
         constexpr int64_t kPad = 512;
         constexpr int64_t kRightIndelPad = 260;
         const int64_t Lsv = (ivc.end0 - ivc.start0) + kRightIndelPad + kMaxSvDelLen;
         const int64_t rs0 = std::max<int64_t>(0, ivc.start0 - kPad);
         fetch_ref_and_idx(th.fai.get(), ivc.chrom, rs0, ivc.start0 + Lsv + kPad, th.sc.ref, th.sc.ref_idx);
-        finish_chunk_post_ch(th, ivc, res.channel, has_normal, def.tid, def.ntid, th.sc.ref, rs0,
+        finish_chunk_post_ch(th, ivc, res.channel, ictx, has_normal, def.tid, def.ntid, th.sc.ref, rs0,
                              def.t_sv_sa, def.norm_indels, def.ra_t_pool, def.ra_n_pool, co);
         def.clear();
     };
@@ -5849,7 +7896,7 @@ inline ScanResult scan_and_call_htslib(
                     const int ci = bkt[j];
                     if (use_fused_cal && j == 0 && cal_slot[static_cast<std::size_t>(ci)] == i) {
                         bool n_mi = false;
-                        process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, has_normal,
+                        process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
                                       chunk_outs[static_cast<std::size_t>(ci)],
                                       &cal_parts[static_cast<std::size_t>(i)],
                                       &cal_deferred[static_cast<std::size_t>(i)], &n_mi, loc_tdp_hist.data());
@@ -5872,7 +7919,8 @@ inline ScanResult scan_and_call_htslib(
                     merged_cal.add(cal_parts[static_cast<std::size_t>(i)]);
                     if (cal_n_saw_mi[static_cast<std::size_t>(i)]) any_n_mi = true;
                 }
-                res.channel = fit_channel_model(merged_cal, &cal_parts);
+                res.channel = fit_channel_model(merged_cal, &cal_parts, has_normal);
+                init_post_cal_ctx();
                 // Fused calibration pass parsed MI/RX unconditionally; exact iff ch.has_umi is true OR zero MI/RX tags appeared.
                 cal_reusable = use_fused_cal && (res.channel.has_umi || (merged_cal.n_reads_mi == 0 && !any_n_mi));
                 if (!cal_reusable) {
@@ -5884,9 +7932,14 @@ inline ScanResult scan_and_call_htslib(
                         }
                     }
                 }
-                // Deterministic LPT scheduling by BGZF compressed byte span descending to avoid single-chunk tail stalls.
-                // Already-calibrated deferred chunks get weight 0 so full-scan chunks launch first.
-                if (ok && n_threads > 1 && n_chunks > n_threads) {
+                // Collect remaining non-reusable chunks and apply deterministic LPT scheduling by BGZF byte span descending.
+                rem_chunks.reserve(static_cast<std::size_t>(n_chunks));
+                for (int ci = 0; ci < n_chunks; ++ci) {
+                    if (!(cal_reusable && cal_slot[static_cast<std::size_t>(ci)] >= 0)) {
+                        rem_chunks.push_back(ci);
+                    }
+                }
+                if (ok && n_threads > 1 && static_cast<int>(rem_chunks.size()) > n_threads) {
                     auto span_bytes = [](hts_idx_t* idx, int qtid, int64_t s0, int64_t e0) -> uint64_t {
                         if (!idx || qtid < 0) return 0;
                         HtsItrPtr it(sam_itr_queryi(idx, qtid, static_cast<hts_pos_t>(s0), static_cast<hts_pos_t>(e0)));
@@ -5899,44 +7952,53 @@ inline ScanResult scan_and_call_htslib(
                         }
                         return tot;
                     };
-                    std::vector<std::pair<uint64_t, int>> weights(static_cast<std::size_t>(n_chunks));
-                    for (int ci = 0; ci < n_chunks; ++ci) {
-                        uint64_t w = 0;
-                        if (!(cal_reusable && cal_slot[static_cast<std::size_t>(ci)] >= 0)) {
-                            const auto& ivc = chunks[static_cast<std::size_t>(ci)];
-                            int qtt = sam_hdr_name2tid(th.th.get(), ivc.chrom.c_str());
-                            w = span_bytes(th.ti.get(), qtt, ivc.start0, ivc.end0);
-                            if (has_normal && th.ni && th.nh) {
-                                int qtn = sam_hdr_name2tid(th.nh.get(), ivc.chrom.c_str());
-                                w += span_bytes(th.ni.get(), qtn, ivc.start0, ivc.end0);
-                            }
-                            if (w == 0) w = 1;
+                    std::vector<std::pair<uint64_t, int>> weights(rem_chunks.size());
+                    for (std::size_t k = 0; k < rem_chunks.size(); ++k) {
+                        const int ci = rem_chunks[k];
+                        const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+                        int qtt = sam_hdr_name2tid(th.th.get(), ivc.chrom.c_str());
+                        uint64_t w = span_bytes(th.ti.get(), qtt, ivc.start0, ivc.end0);
+                        if (has_normal && th.ni && th.nh) {
+                            int qtn = sam_hdr_name2tid(th.nh.get(), ivc.chrom.c_str());
+                            w += span_bytes(th.ni.get(), qtn, ivc.start0, ivc.end0);
                         }
-                        weights[static_cast<std::size_t>(ci)] = {w, ci};
+                        if (w == 0) w = 1;
+                        weights[k] = {w, ci};
                     }
                     std::sort(weights.begin(), weights.end(), [](const auto& a, const auto& c) {
                         if (a.first != c.first) return a.first > c.first;
                         return a.second < c.second;
                     });
-                    for (int ci = 0; ci < n_chunks; ++ci) chunk_order[static_cast<std::size_t>(ci)] = weights[static_cast<std::size_t>(ci)].second;
+                    for (std::size_t k = 0; k < rem_chunks.size(); ++k) rem_chunks[k] = weights[k].second;
                 }
             } else {
                 cal_ok = false;
             }
         }
         if (!cal_reusable) loc_tdp_hist.fill(0);
+        // Finalize and immediately free all fused calibration deferred buffers BEFORE scanning remaining chunks.
         #pragma omp for schedule(dynamic, 1)
-        for (int oi = 0; oi < n_chunks; ++oi) {
-            if (!ok || !cal_ok) continue;
-            const int i = chunk_order[static_cast<std::size_t>(oi)];
+        for (int slot = 0; slot < n_cal; ++slot) {
+            if (!ok || !cal_ok || !cal_reusable) continue;
+            const int ci = cal_idx[static_cast<std::size_t>(slot)];
+            if (ci < 0) continue;
             try {
-                const int slot = cal_reusable ? cal_slot[static_cast<std::size_t>(i)] : -1;
-                if (slot >= 0) {
-                    run_finish_deferred(th, i, slot);
-                } else {
-                    process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, has_normal,
-                                  chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, loc_tdp_hist.data());
-                }
+                run_finish_deferred(th, ci, slot);
+            } catch (const std::exception& ex) {
+                #pragma omp critical
+                { if (err_msg.empty()) err_msg = ex.what(); }
+            }
+        }
+        #pragma omp single
+        { if (cal_reusable) trim_heap_pages(); }
+        const int n_rem = static_cast<int>(rem_chunks.size());
+        #pragma omp for schedule(dynamic, 1)
+        for (int oi = 0; oi < n_rem; ++oi) {
+            if (!ok || !cal_ok) continue;
+            const int i = rem_chunks[static_cast<std::size_t>(oi)];
+            try {
+                process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, &ictx, has_normal,
+                              chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, loc_tdp_hist.data());
             } catch (const std::exception& ex) {
                 #pragma omp critical
                 { if (err_msg.empty()) err_msg = ex.what(); }
@@ -5958,7 +8020,7 @@ inline ScanResult scan_and_call_htslib(
                 const int ci = bkt[j];
                 if (use_fused_cal && j == 0 && cal_slot[static_cast<std::size_t>(ci)] == i) {
                     bool n_mi = false;
-                    process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, has_normal,
+                    process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
                                   chunk_outs[static_cast<std::size_t>(ci)],
                                   &cal_parts[static_cast<std::size_t>(i)],
                                   &cal_deferred[static_cast<std::size_t>(i)], &n_mi, global_tdp_hist.data());
@@ -5969,116 +8031,296 @@ inline ScanResult scan_and_call_htslib(
             }
             merged_cal.add(cal_parts[static_cast<std::size_t>(i)]);
         }
-        res.channel = fit_channel_model(merged_cal, &cal_parts);
+        res.channel = fit_channel_model(merged_cal, &cal_parts, has_normal);
+        init_post_cal_ctx();
         cal_reusable = use_fused_cal && (res.channel.has_umi || (merged_cal.n_reads_mi == 0 && !any_n_mi));
         if (!cal_reusable) global_tdp_hist.fill(0);
-        for (int i = 0; i < n_chunks; ++i) {
-            const int slot = cal_reusable ? cal_slot[static_cast<std::size_t>(i)] : -1;
-            if (slot >= 0) {
-                run_finish_deferred(th, i, slot);
-            } else {
-                if (cal_slot[static_cast<std::size_t>(i)] >= 0) {
-                    chunk_outs[static_cast<std::size_t>(i)] = ChunkOut{};
-                    cal_deferred[static_cast<std::size_t>(cal_slot[static_cast<std::size_t>(i)])].clear();
-                }
-                process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, has_normal,
-                              chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, global_tdp_hist.data());
+        if (cal_reusable) {
+            for (int slot = 0; slot < n_cal; ++slot) {
+                const int ci = cal_idx[static_cast<std::size_t>(slot)];
+                if (ci >= 0) run_finish_deferred(th, ci, slot);
             }
+            trim_heap_pages();
+        } else {
+            for (int slot = 0; slot < n_cal; ++slot) {
+                const int ci = cal_idx[static_cast<std::size_t>(slot)];
+                if (ci >= 0) {
+                    chunk_outs[static_cast<std::size_t>(ci)] = ChunkOut{};
+                    cal_deferred[static_cast<std::size_t>(slot)].clear();
+                }
+            }
+        }
+        for (int i = 0; i < n_chunks; ++i) {
+            if (cal_reusable && cal_slot[static_cast<std::size_t>(i)] >= 0) continue;
+            process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, &ictx, has_normal,
+                          chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, global_tdp_hist.data());
         }
     }
 #endif
     if (!err_msg.empty()) throw std::runtime_error(err_msg);
+    std::vector<DeferredChunk>().swap(cal_deferred);
+    std::vector<CalStats>().swap(cal_parts);
+    std::vector<std::vector<int>>().swap(cal_buckets);
+    trim_heap_pages();
 
-    // Concatenate in canonical chunk order (strictly 1t == Nt invariant!)
-    size_t tot_c = 0, tot_h = 0, tot_b = 0;
+    // Move het_snps and depth_bins in canonical chunk order, aggregate log_tn and duplex counters, and release per-chunk buffers.
+    size_t tot_h = 0, tot_b = 0;
+    int64_t total_cands_seen = 0;
+    double tot_ltn_sum = 0.0;
+    uint64_t tot_ltn_cnt = 0;
+    uint64_t dup_p = merged_cal.dup_site_pairs;
+    uint64_t dup_disc = merged_cal.dup_site_disc;
+    uint64_t dup_alt1 = merged_cal.dup_site_alt_bg;
     for (const auto& co : chunk_outs) {
-        tot_c += co.candidates.size();
         tot_h += co.het_snps.size();
         tot_b += co.depth_bins.size();
+        total_cands_seen += co.n_cands_seen;
+        tot_ltn_sum += co.log_tn_sum;
+        tot_ltn_cnt += co.log_tn_cnt;
+        dup_p += co.dup_p;
+        dup_disc += co.dup_disc;
+        dup_alt1 += co.dup_alt1;
     }
-    res.candidates.reserve(tot_c);
+    const double mu_ltn_global = (tot_ltn_cnt > 0) ? (tot_ltn_sum / static_cast<double>(tot_ltn_cnt)) : 0.0;
     res.het_snps.reserve(tot_h);
     res.depth_bins.reserve(tot_b);
     for (auto& co : chunk_outs) {
-        for (auto& c : co.candidates) res.candidates.push_back(std::move(c));
         for (auto& hs : co.het_snps) res.het_snps.push_back(hs);
         for (auto& db : co.depth_bins) res.depth_bins.push_back(std::move(db));
+        std::vector<HetSnpObs>().swap(co.het_snps);
+        std::vector<DepthBin>().swap(co.depth_bins);
         res.callable_bp += co.callable_bp;
+        res.n_candidates_evaluated += co.n_cands_seen;
+    }
+
+    // Finalize 17th hypothesis (H_shared_abs) per chunk using exact global-shrunk mu_ltn_loc.
+    if (has_normal && total_cands_seen > 0) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if(n_chunks >= 2)
+#endif
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            if (co.eb_sites.empty() && co.full_sites.empty()) continue;
+            const double mu_loc = (co.log_tn_sum + 20.0 * mu_ltn_global) / (static_cast<double>(co.log_tn_cnt) + 20.0);
+            const double mu_use = std::isfinite(mu_loc) ? mu_loc : 0.0;
+            const double p_tn = (mu_use >= 0.0)
+                ? (1.0 / (1.0 + std::exp(-mu_use)))
+                : (std::exp(mu_use) / (1.0 + std::exp(mu_use)));
+            co.eb_sites.for_each_mut([&](CompactEbSite& eb) { finalize_compact_eb_sh_abs(eb, p_tn); });
+            co.full_sites.for_each_mut([&](CompactFullSite& fs) { finalize_compact_full_sh_abs(fs, p_tn); });
+        }
     }
 
     // Refine duplex error rate from candidate sites if calibration probes saw few duplex pairs
-    if (res.channel.duplex_detected && merged_cal.dup_site_pairs < 10000) {
-        uint64_t dp_p = merged_cal.dup_site_pairs;
-        uint64_t dp_disc = merged_cal.dup_site_disc;
-        uint64_t dp_alt1 = merged_cal.dup_site_alt_bg;
-        for (const auto& cc : res.candidates) {
-            if (cc.counts.t_n_dup_tot > 0) {
-                dp_p += static_cast<uint64_t>(cc.counts.t_n_dup_tot);
-                dp_disc += static_cast<uint64_t>(cc.counts.t_k_disc);
-                if (cc.counts.t_k_dup == 1) dp_alt1 += 1;
-            }
-        }
-        if (dp_p > 0) {
-            res.channel.eps_ss = std::clamp((static_cast<double>(dp_disc) + 2.0) / (2.0 * static_cast<double>(dp_p) + 1000.0), 1e-4, 0.05);
+    if (need_dup_refine) {
+        if (dup_p > 0) {
+            res.channel.eps_ss = std::clamp((static_cast<double>(dup_disc) + 2.0) / (2.0 * static_cast<double>(dup_p) + 1000.0), 1e-4, 0.05);
             double mu_d = std::max(1e-7, (res.channel.eps_ss * res.channel.eps_ss) / 3.0);
-            res.channel.eps_dup = std::clamp((static_cast<double>(dp_alt1) + 0.05) / (static_cast<double>(dp_p) + 0.05 / mu_d), 1e-7, 1e-3);
+            res.channel.eps_dup = std::clamp((static_cast<double>(dup_alt1) + 0.05) / (static_cast<double>(dup_p) + 0.05 / mu_d), 1e-7, 1e-3);
+        }
+        pr0 = ChannelLogPriors::from(res.channel);
+        ictx.need_dup_refine = false;
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            if (co.deferred_dup_cands.empty()) continue;
+            const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+            const double mu_loc = (co.log_tn_sum + 20.0 * mu_ltn_global) / (static_cast<double>(co.log_tn_cnt) + 20.0);
+            for (auto& dc : co.deferred_dup_cands) {
+                dc.counts.log_tn_loc = mu_loc;
+                ingest_candidate_compact(
+                    co, ivc.chrom, ivc.seg_id, dc.pos0,
+                    &dc.ref, &dc.alt, dc.counts,
+                    res.channel, ictx, true
+                );
+            }
+            std::vector<CandidateCall>().swap(co.deferred_dup_cands);
+            co.shrink_compact();
         }
     }
+    // Population-AF and PON hash tables are no longer needed after ingestion completes.
+    gmap.clear();
+    pmap.clear();
 
-    (void)lgamma_int_table();
-    (void)vaf_lw_art();
-    (void)vaf_lw_ghet_t();
-    (void)vaf_lw_ghet_to();
-    (void)vaf_lw_ghom();
-    const int64_t nc_tot = static_cast<int64_t>(res.candidates.size());
-    std::vector<SomaticLocusCache> loc_caches(static_cast<std::size_t>(nc_tot));
-    auto score_all_candidates = [&]() {
-        const ChannelLogPriors pr = ChannelLogPriors::from(res.channel);
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) num_threads(n_threads) if(nc_tot >= 256)
-#endif
-        for (int64_t i = 0; i < nc_tot; ++i) {
-            res.candidates[static_cast<std::size_t>(i)].score =
-                score_from_cache(loc_caches[static_cast<std::size_t>(i)], res.channel.lw_som, pr);
+    // Update per-locus tumor-only Hardy-Weinberg / PON overrides only for matched Tier-1 sites.
+    auto refresh_to_loc_priors = [&]() {
+        if (!to_use_loc_pr) return;
+        const double l_pon = std::log(0.5);
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            if (co.to_pr_meta.empty()) continue;
+            co.full_sites.for_each([&](const CompactFullSite& fs) {
+                if (fs.to_pr_idx == CompactFullSite::kNoIdx) return;
+                auto& pm = co.to_pr_meta[fs.to_pr_idx];
+                const bool is_ind = (fs.flags & 1u) != 0u;
+                const double pi_s = is_ind ? res.channel.pi_som_indel : res.channel.pi_som;
+                double p_gh = res.channel.pi_germ_het;
+                double p_gm = res.channel.pi_germ_hom;
+                if (to_has_germ && pm.in_germ) {
+                    const float af_raw = pm.germ_af;
+                    if (af_raw >= 0.0f) {
+                        const double af = std::clamp(static_cast<double>(af_raw), 0.0, 1.0);
+                        p_gh = std::max(p_gh, 2.0 * af * (1.0 - af));
+                        p_gm = std::max(p_gm, af * af);
+                    } else {
+                        p_gh = 0.50;
+                        p_gm = 0.25;
+                    }
+                }
+                const double p_null = std::max(1e-6, 1.0 - pi_s - p_gh - p_gm);
+                auto& lp = pm.lpr;
+                lp.active = (to_has_germ && pm.in_germ) || (to_has_pon && pm.in_pon);
+                lp.in_pon = (pm.in_pon != 0);
+                lp.lp_null = std::log(p_null);
+                lp.lp_ghet = std::log(std::max(1e-12, p_gh));
+                lp.lp_ghom = std::log(std::max(1e-12, p_gm));
+                lp.lp_sh = l_pon;
+            });
         }
     };
-    // Pass 1: build per-locus likelihood caches once and score at tin_fraction = 0
-    {
-        const ChannelLogPriors pr = ChannelLogPriors::from(res.channel);
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) num_threads(n_threads) if(nc_tot >= 256)
-#endif
-        for (int64_t i = 0; i < nc_tot; ++i) {
-            auto& cc = res.candidates[static_cast<std::size_t>(i)];
-            auto& ca = loc_caches[static_cast<std::size_t>(i)];
-            build_somatic_cache(cc.counts, res.channel, ca);
-            cc.score = score_from_cache(ca, res.channel.lw_som, pr);
+
+    // Tumor-only hierarchical single-state symmetric germline BAF BMA (chrom -> segment).
+    if (!has_normal && total_cands_seen > 0) {
+        constexpr int kNumSymBaf = SymBafTemplates::kNumSymBaf;
+        const auto& lw_baf = sbt.lw_baf;
+        const auto& lw_broad = vaf_lw_ghet_t();
+
+        int32_t max_seg = 0;
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            if (chunk_outs[static_cast<std::size_t>(ci)].n_cands_seen > 0) {
+                if (chunks[static_cast<std::size_t>(ci)].seg_id > max_seg) max_seg = chunks[static_cast<std::size_t>(ci)].seg_id;
+            }
         }
+        const std::size_t n_segs_to = static_cast<std::size_t>(max_seg + 1);
+        std::map<std::string, int> chrom_to_id;
+        std::vector<int> seg_to_chr(n_segs_to, 0);
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            if (chunk_outs[static_cast<std::size_t>(ci)].n_cands_seen == 0) continue;
+            const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+            auto it = chrom_to_id.find(ivc.chrom);
+            int cid = 0;
+            if (it == chrom_to_id.end()) {
+                cid = static_cast<int>(chrom_to_id.size());
+                chrom_to_id.emplace(ivc.chrom, cid);
+            } else {
+                cid = it->second;
+            }
+            if (ivc.seg_id >= 0) seg_to_chr[static_cast<std::size_t>(ivc.seg_id)] = cid;
+        }
+        const std::size_t n_chrs_to = std::max<std::size_t>(1, chrom_to_id.size());
+
+        struct UpperObs {
+            int32_t seg_id;
+            int chr_id;
+            double wt;
+            double ll_hom;
+            double ll_out;
+            std::array<double, kNumSymBaf> ll_m;
+        };
+        std::vector<std::vector<UpperObs>> chr_obs(n_chrs_to);
+        std::vector<std::vector<UpperObs>> seg_obs(n_segs_to);
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            const auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            const int32_t seg_id = std::max<int32_t>(0, chunks[static_cast<std::size_t>(ci)].seg_id);
+            const int chr_id = seg_to_chr[static_cast<std::size_t>(seg_id)];
+            co.full_sites.for_each([&](const CompactFullSite& fs) {
+                if ((fs.flags & 64u) == 0u) return;  // not UpperObs-eligible
+                const double best_g = std::max(fs.ll_ghet, fs.ll_ghom);
+                if (best_g <= fs.ll_null + 10.0) return;
+                const double max_dir_art = std::max({fs.ll_art_of1, fs.ll_art_of2, fs.ll_art_sf, fs.ll_art_sr,
+                                                     fs.ll_art_end, fs.ll_art_clip, fs.ll_art_bq, fs.ll_art_mq,
+                                                     fs.ll_art_nm, fs.ll_art_multi, fs.ll_art_ss_dmg});
+                if (best_g <= max_dir_art) return;
+                const int32_t ta = fs.t_ss_alt + fs.t_k_dup;
+                const int32_t td = ta + fs.t_ss_ref + (fs.t_n_dup - fs.t_k_dup);
+                UpperObs uo{};
+                uo.seg_id = seg_id;
+                uo.chr_id = chr_id;
+                uo.wt = (2 * ta == td) ? 0.5 : 1.0;
+                uo.ll_hom = fs.ll_ghom;
+                uo.ll_out = eval_to_ll_ghet_compact(fs, co, lw_broad);
+                for (int m = 0; m < kNumSymBaf; ++m) uo.ll_m[m] = eval_to_ll_ghet_compact(fs, co, lw_baf[m]);
+                chr_obs[static_cast<std::size_t>(uo.chr_id)].push_back(uo);
+                seg_obs[static_cast<std::size_t>(uo.seg_id)].push_back(uo);
+            });
+        }
+
+        const double l_w_het = std::log(0.65);
+        const double l_w_hom = std::log(0.30);
+        const double l_w_out = std::log(0.05);
+        auto eval_bma_logpost = [&](const std::vector<UpperObs>& obs,
+                                    const std::array<double, kNumSymBaf>& log_p0) -> std::array<double, kNumSymBaf> {
+            std::array<double, kNumSymBaf> lp = log_p0;
+            for (const auto& uo : obs) {
+                const double hom_out = logsumexp2(l_w_hom + uo.ll_hom, l_w_out + uo.ll_out);
+                for (int m = 0; m < kNumSymBaf; ++m) {
+                    lp[m] += uo.wt * logsumexp2(l_w_het + uo.ll_m[m], hom_out);
+                }
+            }
+            const double lz = logsumexp_arr(lp.data(), kNumSymBaf);
+            for (int m = 0; m < kNumSymBaf; ++m) lp[m] -= lz;
+            return lp;
+        };
+
+        const std::array<double, kNumSymBaf> base_lp = {0.0, -2.0, -2.0, -2.0, -2.0, -2.0};
+        std::vector<std::array<double, kNumSymBaf>> lp_chr(n_chrs_to);
+        for (std::size_t c = 0; c < n_chrs_to; ++c) {
+            lp_chr[c] = eval_bma_logpost(chr_obs[c], base_lp);
+        }
+        std::vector<std::array<double, kVafGrid>> lw_ghet_seg(n_segs_to);
+        for (std::size_t s = 0; s < n_segs_to; ++s) {
+            const auto& lpc = lp_chr[static_cast<std::size_t>(seg_to_chr[s])];
+            std::array<double, kNumSymBaf> seg_lp0{};
+            constexpr double kSegJumpProb = 0.05; // Segment copy-number state transition probability from chromosome prior.
+            const double l_stay = std::log1p(-kSegJumpProb);
+            const double l_jump = std::log(kSegJumpProb / static_cast<double>(kNumSymBaf));
+            for (int m = 0; m < kNumSymBaf; ++m) seg_lp0[m] = logsumexp2(l_stay + lpc[m], l_jump);
+            const auto lps = eval_bma_logpost(seg_obs[s], seg_lp0);
+            for (int g = 0; g < kVafGrid; ++g) {
+                double buf[kNumSymBaf];
+                for (int m = 0; m < kNumSymBaf; ++m) buf[m] = lps[m] + lw_baf[m][g];
+                lw_ghet_seg[s][g] = logsumexp_arr(buf, kNumSymBaf);
+            }
+            const double lz = logsumexp_arr(lw_ghet_seg[s].data(), kVafGrid);
+            for (int g = 0; g < kVafGrid; ++g) lw_ghet_seg[s][g] -= lz;
+        }
+        const double lp_ghet_ch = pr0.lp_ghet;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if(n_chunks >= 2)
+#endif
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            if (co.eb_sites.empty() && co.full_sites.empty()) continue;
+            const std::size_t s = static_cast<std::size_t>(std::max<int32_t>(0, chunks[static_cast<std::size_t>(ci)].seg_id));
+            const auto& lwg = lw_ghet_seg[s];
+            co.full_sites.for_each_mut([&](CompactFullSite& fs) {
+                fs.ll_ghet = eval_to_ll_ghet_compact(fs, co, lwg);
+            });
+            co.eb_sites.for_each_mut([&](CompactEbSite& eb) {
+                finalize_compact_eb_to_ghet(eb, lwg, lp_ghet_ch);
+            });
+        }
+        refresh_to_loc_priors();
     }
 
     // Empirical-Bayes EM for continuous Tumor-in-Normal (alpha_TiN in [0, 0.25])
     int n_iter = 1;
-    if (has_normal && !res.candidates.empty()) {
-        // Identify candidates with strong tumor-only somatic support and low normal VAF (<= 0.15)
-        std::vector<size_t> tin_pool;
-        for (size_t i = 0; i < res.candidates.size(); ++i) {
-            const auto& cc = res.candidates[i];
-            const auto& c = cc.counts;
-            int32_t t_alt = c.t_ss_alt + c.t_k_dup;
-            int32_t t_dp = t_alt + c.t_ss_ref + (c.t_n_dup - c.t_k_dup);
-            if (c.is_indel || t_alt < 6 || t_dp < 20 || c.n_dp < 15) continue;
-            double f_t = static_cast<double>(t_alt) / static_cast<double>(t_dp);
-            if (f_t < 0.08) continue;
-            if (static_cast<double>(c.n_alt) > 0.15 * static_cast<double>(c.n_dp)) continue;
-            // Check clean tumor-only covariates (no orientation/strand/end/clip/bq/mq/nm/multi artifact)
-            if (cc.score.filter == FilterCode::PASS
-                || cc.score.filter == FilterCode::ARTIFACT_SHARED
-                || cc.score.filter == FilterCode::LOW_EV) {
-                double ll_som_to = kNegInf, ll_null_to = kNegInf, ll_art_to = kNegInf;
-                tumor_only_lls_from_cache(loc_caches[i], res.channel.lw_som, ll_som_to, ll_null_to, ll_art_to);
-                // Require strong tumor somatic-vs-null & somatic-vs-artifact support
-                if (ll_som_to - ll_null_to > 18.0 && ll_som_to - ll_art_to > 2.0) {
-                    tin_pool.push_back(i);
+    if (has_normal && total_cands_seen > 0) {
+        const ChannelLogPriors pr_init = ChannelLogPriors::from(res.channel);
+        std::vector<std::pair<int, size_t>> tin_pool;
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            const auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+            for (size_t fi = 0; fi < co.full_sites.size(); ++fi) {
+                const auto& fs = co.full_sites[fi];
+                if (fs.tin_idx == CompactFullSite::kNoIdx) continue;
+                LocusScore sc0 = score_compact_full(fs, co, res.channel.lw_som, pr_init);
+                if (sc0.filter == FilterCode::PASS
+                    || sc0.filter == FilterCode::ARTIFACT_SHARED
+                    || sc0.filter == FilterCode::LOW_EV) {
+                    double ll_som_to = kNegInf, ll_null_to = kNegInf, ll_art_to = kNegInf;
+                    tumor_only_lls_compact(fs, co, res.channel.lw_som, ll_som_to, ll_null_to, ll_art_to);
+                    if (ll_som_to - ll_null_to > 18.0 && ll_som_to - ll_art_to > 2.0) {
+                        tin_pool.emplace_back(ci, fi);
+                    }
                 }
             }
         }
@@ -6089,25 +8331,22 @@ inline ScanResult scan_and_call_htslib(
                 ++n_iter;
                 double num = 0.0;
                 double den = 0.0;
-                for (size_t idx : tin_pool) {
-                    const auto& c = res.candidates[idx].counts;
-                    int32_t t_alt = c.t_ss_alt + c.t_k_dup;
-                    int32_t t_dp = t_alt + c.t_ss_ref + (c.t_n_dup - c.t_k_dup);
+                for (const auto& idx : tin_pool) {
+                    const auto& fs = chunk_outs[static_cast<std::size_t>(idx.first)].full_sites[idx.second];
+                    int32_t t_alt = fs.t_ss_alt + fs.t_k_dup;
+                    int32_t t_dp = t_alt + fs.t_ss_ref + (fs.t_n_dup - fs.t_k_dup);
                     double f_t = static_cast<double>(t_alt) / static_cast<double>(t_dp);
-                    double e_n = res.channel.eps_n[sub_idx(c.ref_idx, c.alt_idx)];
-                    // Responsibility that site is true somatic+TiN (vs shared artifact)
+                    double e_n = res.channel.eps_n[fs.si];
                     double pn = clamp_prob(e_n + std::max(alpha, 0.005) * f_t, 1e-6);
-                    double ll_s = log_betabinom(c.n_alt, c.n_dp, 250.0 * pn, 250.0 * (1.0 - pn))
+                    double ll_s = log_betabinom(fs.n_alt, fs.n_dp, 250.0 * pn, 250.0 * (1.0 - pn))
                                 + std::log(res.channel.pi_som);
-                    double ll_a = log_betabinom(c.n_alt, c.n_dp, 0.05 + 40.0 * f_t, 0.05 + 40.0 * (1.0 - f_t))
+                    double ll_a = log_betabinom(fs.n_alt, fs.n_dp, 0.05 + 40.0 * f_t, 0.05 + 40.0 * (1.0 - f_t))
                                 + std::log(res.channel.pi_art_shared);
                     double r_s = std::exp(ll_s - logsumexp2(ll_s, ll_a));
-                    // Excess normal alt reads attributable to TiN (above background e_n)
-                    double excess = std::max(0.0, static_cast<double>(c.n_alt) - static_cast<double>(c.n_dp) * e_n);
+                    double excess = std::max(0.0, static_cast<double>(fs.n_alt) - static_cast<double>(fs.n_dp) * e_n);
                     num += r_s * excess;
-                    den += r_s * static_cast<double>(c.n_dp) * f_t;
+                    den += r_s * static_cast<double>(fs.n_dp) * f_t;
                 }
-                // Sparsity-preserving shrinkage (Beta(0.5, 40) style) so single-read noise stays 0
                 double new_alpha = (den > 50.0 && num > 1.5) ? std::clamp((num - 1.0) / (den + 40.0), 0.0, 0.25) : 0.0;
                 if (std::abs(new_alpha - alpha) < 1e-5) { alpha = new_alpha; tin_conv = true; break; }
                 alpha = new_alpha;
@@ -6116,60 +8355,25 @@ inline ScanResult scan_and_call_htslib(
             res.converged = res.converged && tin_conv;
             if (alpha > 1e-4) {
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(static) num_threads(n_threads) if(nc_tot >= 256)
+                #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if(n_chunks >= 2)
 #endif
-                for (int64_t i = 0; i < nc_tot; ++i) {
-                    update_cache_tin(res.candidates[static_cast<std::size_t>(i)].counts, res.channel, loc_caches[static_cast<std::size_t>(i)]);
+                for (int ci = 0; ci < n_chunks; ++ci) {
+                    auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+                    co.full_sites.for_each_mut([&](CompactFullSite& fs) { update_compact_full_tin(fs, co, res.channel); });
+                    co.eb_sites.for_each_mut([&](CompactEbSite& eb) { update_compact_eb_tin(eb, res.channel); });
                 }
-                score_all_candidates();
             }
         }
+        // Release tumor-only TiN auxiliary buffers immediately after TiN EM completes.
+        for (auto& co : chunk_outs) std::vector<TinAux>().swap(co.tin_aux);
     }
-    // Joint Empirical-Bayes EM for SNV mixture priors (pi_som, pi_art_orient, pi_art_strand, pi_art_end, pi_art_shared;
-    // conjugate Beta shrinkage toward {1.5e-6, 1e-7, 5e-7}) and Hierarchical-Bayes (BMA) somatic VAF prior.
-    // Instead of method-of-moments shrinkage with a fixed pseudo-count w0 (which can collapse on sparse nulls) or
-    // floored Horvitz-Thompson weights for SNVs (which bias ultra-low-VAF pi_som downward; pi_som_indel retains the floored update below), we average over a canonical
-    // grid of Beta(mu * conc, (1 - mu) * conc) priors plus the broad Beta(0.7, 1.4) baseline under a unit-information
-    // conjugate KL prior (kVafPriorInfo = 2.0) using exact Gamma-Poisson thinned-process marginal evidence,
-    // and update pi_som with the exact conjugate posterior mean (S + a0_pi) / (N * p_det_bar + n0_pi).
-    // pi_som_indel and pi_art_shared_indel are updated jointly on uniquely mappable (rep_bin == 0) indels.
+
+    // Joint Empirical-Bayes EM for SNV/indel mixture priors and Hierarchical-Bayes (145-model D2c BMA) somatic VAF prior.
+    // Runs whenever callable_bp > 0 (including zero-candidate regions -> exact Jeffreys posterior mean).
     if (res.callable_bp > 0) {
         const double n0_pi = 2.0e6;
         const double n_call = static_cast<double>(res.callable_bp);
-        constexpr int kNumMu = 9;                        // Number of log-spaced mean nodes in the BMA Beta VAF-prior grid.
-        constexpr int kNumConc = 4;                      // Number of log-spaced concentration nodes in the BMA Beta VAF-prior grid.
-        constexpr int kNumVafModels = 1 + kNumMu * kNumConc; // Total BMA models: broad baseline Beta(0.7, 1.4) plus 9 x 4 grid.
-        static constexpr std::array<double, kNumMu> kVafMuGrid = {
-            0.005, 0.012, 0.025, 0.05, 0.10, 0.18, 0.30, 0.48, 0.70
-        };
-        static constexpr std::array<double, kNumConc> kVafConcGrid = {
-            2.5, 6.0, 15.0, 40.0
-        };
-        std::array<std::array<double, kVafGrid>, kNumVafModels> lw_models{};
-        std::array<std::array<double, kVafGrid>, kNumVafModels> w_models{};
-        std::array<double, kNumVafModels> log_p0{};
-        // Unit-information conjugate prior (1 pseudo-observation per free Beta parameter alpha, beta).
-        constexpr double kVafPriorInfo = 2.0;            // Unit-information conjugate prior weight (dim = 2 for Beta alpha, beta).
-        lw_models[0] = make_vaf_logw(0.7, 1.4);
-        int mi = 1;
-        for (int imu = 0; imu < kNumMu; ++imu) {
-            for (int ic = 0; ic < kNumConc; ++ic) {
-                double a_m = kVafMuGrid[imu] * kVafConcGrid[ic];
-                double b_m = (1.0 - kVafMuGrid[imu]) * kVafConcGrid[ic];
-                lw_models[mi] = make_vaf_logw(a_m, b_m);
-                ++mi;
-            }
-        }
-        for (int m = 0; m < kNumVafModels; ++m) {
-            for (int g = 0; g < kVafGrid; ++g) w_models[m][g] = std::exp(lw_models[m][g]);
-        }
-        for (int m = 0; m < kNumVafModels; ++m) {
-            double kl = 0.0;
-            for (int g = 0; g < kVafGrid; ++g) {
-                kl += w_models[0][g] * (lw_models[0][g] - lw_models[m][g]);
-            }
-            log_p0[m] = -kVafPriorInfo * std::max(0.0, kl);
-        }
+        constexpr int kNumVafModels = BmaVafGrid::kNumVafModels;
         auto binom_ge2 = [](double dn, double f) -> double {
             if (dn < 2.0) return 1.0;
             double lq = std::log1p(-f);
@@ -6177,7 +8381,6 @@ inline ScanResult scan_and_call_htslib(
             double p1 = dn * f * std::exp((dn - 1.0) * lq);
             return std::clamp(-std::expm1(-x) - p1, 1e-12, 1.0);
         };
-        // Jeffreys prior shape a0 = 0.5 for the Poisson somatic mutation rate pi_som ~ Gamma(0.5, n0_pi).
         const double a0_pi = 0.5;
         uint64_t hist_tot = 0;
         for (int d = 5; d < 512; ++d) hist_tot += global_tdp_hist[static_cast<std::size_t>(d)];
@@ -6196,99 +8399,159 @@ inline ScanResult scan_and_call_htslib(
         std::array<double, kNumVafModels> pdet_bar_m{};
         for (int m = 0; m < kNumVafModels; ++m) {
             double s = 0.0;
-            for (int g = 0; g < kVafGrid; ++g) s += w_models[m][g] * pdet_bar_g[g];
+            for (int g = 0; g < kVafGrid; ++g) s += bma.w_models[m][g] * pdet_bar_g[g];
             pdet_bar_m[m] = std::clamp(s, 1e-12, 1.0);
         }
 
         double hp_all_sum = static_cast<double>(merged_cal.hp_tot[0] + merged_cal.hp_tot[1] + merged_cal.hp_tot[2] + merged_cal.hp_tot[3]);
         const double rb0_ind_frac = (hp_all_sum > 100.0) ? std::clamp(static_cast<double>(merged_cal.hp_tot[0]) / hp_all_sum, 0.5, 1.0) : 1.0;
-        std::array<double, kVafGrid> vp{};
-        std::array<double, kVafGrid> lvp_minus_old{};
-        bool eb_conv = false;
-        for (int it = 0; it < 100; ++it) {
-            const auto lw_old = res.channel.lw_som;
-            const ChannelLogPriors pr_old = ChannelLogPriors::from(res.channel);
-            std::array<double, kNumVafModels> log_ev = log_p0;
+
+        struct ChunkEbAcc {
             double sum_r_or = 0.0;
             double sum_r_str = 0.0;
             double sum_r_end = 0.0;
             double sum_r_sh = 0.0;
+            double sum_r_sh_abs = 0.0;
             double sum_r_rb0 = 0.0;
             double sum_r_ind_rb0 = 0.0;
             double sum_r_ind_sh = 0.0;
+            double sum_r_ind_sh_abs = 0.0;
             double sum_w_ind = 0.0;
-            for (std::size_t ci = 0; ci < res.candidates.size(); ++ci) {
-                const auto& cc = res.candidates[ci];
-                const auto& c = cc.counts;
-                if (c.rep_bin != 0) continue;
-                // Estimate mixture priors on uniquely mapped loci so paralogous/segdup regions do not inflate artifact priors.
-                if (c.mq_alt[2] <= c.mq_alt[0] + c.mq_alt[1]) continue;
-                const int32_t td_eb = c.t_ss_alt + c.t_k_dup + c.t_ss_ref + (c.t_n_dup - c.t_k_dup);
-                if (td_eb < 5 || (has_normal && c.n_dp < 5)) continue;
-                if (c.is_indel) {
-                    double ri = cc.score.post;
-                    sum_r_ind_rb0 += ri;
-                    if (c.n_alt > 0 && (c.n_dp == 0 || c.n_alt * 20 < c.n_dp * 3)) {
-                        sum_r_ind_sh += static_cast<double>(cc.score.post_shared);
-                    }
-                    if (ri >= 1e-4) {
-                        int32_t ta = c.t_ss_alt + c.t_k_dup;
-                        int32_t td = ta + c.t_ss_ref + (c.t_n_dup - c.t_k_dup);
-                        (void)score_from_cache(loc_caches[ci], lw_old, pr_old, vp.data());
-                        double dn = static_cast<double>(std::max(1, td));
-                        for (int g = 0; g < kVafGrid; ++g) {
-                            double q_det = 1.0;
-                            if (td >= 2) {
-                                double f = kVafPts[g];
-                                double log_q = std::log1p(-f);
-                                double p0 = std::exp(dn * log_q);
-                                double p1 = dn * f * std::exp((dn - 1.0) * log_q);
-                                q_det = std::clamp(1.0 - p0 - p1, 0.20, 1.0);
-                            }
-                            sum_w_ind += (ri * vp[g]) / q_det;
+            std::array<double, kNumVafModels> log_ev_delta{};
+        };
+        std::vector<ChunkEbAcc> chunk_accs(static_cast<std::size_t>(n_chunks));
+
+        bool eb_conv = false;
+        for (int it = 0; it < 100; ++it) {
+            const auto lw_old = res.channel.lw_som;
+            const ChannelLogPriors pr_old = ChannelLogPriors::from(res.channel);
+
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads) if(n_chunks >= 2)
+#endif
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                ChunkEbAcc acc;
+                const auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+                std::array<double, kVafGrid> vp{};
+                std::array<double, kVafGrid> lvp_minus_old{};
+
+                auto accum_bma_snv = [&](double r, int32_t td, const double* vp_p) {
+                    if (td < 2) return;
+                    int n_act = 0;
+                    int act_idx[kVafGrid];
+                    for (int g = 0; g < kVafGrid; ++g) {
+                        if (vp_p[g] > 1e-250) {
+                            lvp_minus_old[n_act] = std::log(vp_p[g]) - lw_old[g];
+                            act_idx[n_act] = g;
+                            ++n_act;
                         }
                     }
-                    continue;
-                }
-                double r = cc.score.post;
-                sum_r_rb0 += r;
-                sum_r_or += static_cast<double>(cc.score.post_orient);
-                sum_r_str += static_cast<double>(cc.score.post_strand);
-                sum_r_end += static_cast<double>(cc.score.post_end);
-                // Exclude germline-level normal VAF (>= 0.15) already modeled by H_ghet.
-                if (c.n_alt > 0 && (c.n_dp == 0 || c.n_alt * 20 < c.n_dp * 3)) {
-                    sum_r_sh += static_cast<double>(cc.score.post_shared);
-                }
-                if (r < 1e-4) continue;
-                int32_t ta = c.t_ss_alt + c.t_k_dup;
-                int32_t td = ta + c.t_ss_ref + (c.t_n_dup - c.t_k_dup);
-                if (td < 2) continue;
-                (void)score_from_cache(loc_caches[ci], lw_old, pr_old, vp.data());
-                int n_act = 0;
-                int act_idx[kVafGrid];
-                for (int g = 0; g < kVafGrid; ++g) {
-                    if (vp[g] > 1e-250) {
-                        lvp_minus_old[n_act] = std::log(vp[g]) - lw_old[g];
-                        act_idx[n_act] = g;
-                        ++n_act;
+                    if (n_act == 0) return;
+                    for (int m = 0; m < kNumVafModels; ++m) {
+                        double mx = kNegInf;
+                        for (int ai = 0; ai < n_act; ++ai) {
+                            double tv = lvp_minus_old[ai] + bma.lw_models[m][act_idx[ai]];
+                            if (tv > mx) mx = tv;
+                        }
+                        double s = 0.0;
+                        for (int ai = 0; ai < n_act; ++ai) {
+                            s += std::exp(lvp_minus_old[ai] + bma.lw_models[m][act_idx[ai]] - mx);
+                        }
+                        acc.log_ev_delta[m] += r * (mx + std::log(s));
                     }
-                }
-                if (n_act == 0) continue;
-                for (int m = 0; m < kNumVafModels; ++m) {
-                    double mx = kNegInf;
-                    for (int ai = 0; ai < n_act; ++ai) {
-                        double t = lvp_minus_old[ai] + lw_models[m][act_idx[ai]];
-                        if (t > mx) mx = t;
+                };
+                auto accum_ind_w = [&](double ri, int32_t td, const double* vp_p) {
+                    double dn = static_cast<double>(std::max<int32_t>(1, td));
+                    for (int g = 0; g < kVafGrid; ++g) {
+                        double q_det = 1.0;
+                        if (td >= 2) {
+                            double f = kVafPts[g];
+                            double log_q = std::log1p(-f);
+                            double p0 = std::exp(dn * log_q);
+                            double p1 = dn * f * std::exp((dn - 1.0) * log_q);
+                            q_det = std::clamp(1.0 - p0 - p1, 0.20, 1.0);
+                        }
+                        acc.sum_w_ind += (ri * vp_p[g]) / q_det;
                     }
-                    double s = 0.0;
-                    for (int ai = 0; ai < n_act; ++ai) {
-                        s += std::exp(lvp_minus_old[ai] + lw_models[m][act_idx[ai]] - mx);
+                };
+
+                co.eb_sites.for_each([&](const CompactEbSite& eb) {
+                    double p_som = 0.0, p_or = 0.0, p_str = 0.0, p_end = 0.0, p_sh = 0.0, p_sh_abs = 0.0;
+                    eval_compact_eb_site(eb, lw_old, pr_old, p_som, p_or, p_str, p_end, p_sh, p_sh_abs, nullptr);
+                    const bool is_ind = (eb.flags & 1u) != 0u;
+                    const bool sh_el = (eb.flags & 8u) != 0u;
+                    if (is_ind) {
+                        acc.sum_r_ind_rb0 += p_som;
+                        if (sh_el) {
+                            acc.sum_r_ind_sh += p_sh;
+                            acc.sum_r_ind_sh_abs += p_sh_abs;
+                        }
+                        if (p_som >= 1e-4) {
+                            eval_compact_eb_site(eb, lw_old, pr_old, p_som, p_or, p_str, p_end, p_sh, p_sh_abs, vp.data());
+                            accum_ind_w(p_som, static_cast<int32_t>(eb.td), vp.data());
+                        }
+                    } else {
+                        acc.sum_r_rb0 += p_som;
+                        acc.sum_r_or += p_or;
+                        acc.sum_r_str += p_str;
+                        acc.sum_r_end += p_end;
+                        if (sh_el) {
+                            acc.sum_r_sh += p_sh;
+                            acc.sum_r_sh_abs += p_sh_abs;
+                        }
+                        if (p_som >= 1e-4) {
+                            eval_compact_eb_site(eb, lw_old, pr_old, p_som, p_or, p_str, p_end, p_sh, p_sh_abs, vp.data());
+                            accum_bma_snv(p_som, static_cast<int32_t>(eb.td), vp.data());
+                        }
                     }
-                    log_ev[m] += r * (mx + std::log(s));
-                }
+                });
+                co.full_sites.for_each([&](const CompactFullSite& fs) {
+                    if ((fs.flags & 16u) == 0u) return;  // not EB-eligible
+                    LocusScore sc = score_compact_full(fs, co, lw_old, pr_old, vp.data());
+                    const bool is_ind = (fs.flags & 1u) != 0u;
+                    const bool sh_el = (fs.flags & 32u) != 0u;
+                    const int32_t td = (fs.t_ss_alt + fs.t_k_dup) + fs.t_ss_ref + (fs.t_n_dup - fs.t_k_dup);
+                    if (is_ind) {
+                        acc.sum_r_ind_rb0 += sc.post;
+                        if (sh_el) {
+                            acc.sum_r_ind_sh += static_cast<double>(sc.post_shared);
+                            acc.sum_r_ind_sh_abs += static_cast<double>(sc.post_shared_abs);
+                        }
+                        if (sc.post >= 1e-4) accum_ind_w(sc.post, td, vp.data());
+                    } else {
+                        acc.sum_r_rb0 += sc.post;
+                        acc.sum_r_or += static_cast<double>(sc.post_orient);
+                        acc.sum_r_str += static_cast<double>(sc.post_strand);
+                        acc.sum_r_end += static_cast<double>(sc.post_end);
+                        if (sh_el) {
+                            acc.sum_r_sh += static_cast<double>(sc.post_shared);
+                            acc.sum_r_sh_abs += static_cast<double>(sc.post_shared_abs);
+                        }
+                        if (sc.post >= 1e-4) accum_bma_snv(sc.post, td, vp.data());
+                    }
+                });
+                chunk_accs[static_cast<std::size_t>(ci)] = acc;
             }
-            // Exact Gamma-Poisson thinned-process marginal evidence:
-            // integral pi^(S + a0 - 1) exp(-(n0_pi + n_call * p_det_m) * pi) dpi = Gamma(S + a0) / (n0_pi + n_call * p_det_m)^(S + a0)
+
+            // Canonical chunk-order reduction (strict 1t == Nt invariance).
+            std::array<double, kNumVafModels> log_ev = bma.log_p0;
+            double sum_r_or = 0.0, sum_r_str = 0.0, sum_r_end = 0.0, sum_r_sh = 0.0, sum_r_sh_abs = 0.0;
+            double sum_r_rb0 = 0.0, sum_r_ind_rb0 = 0.0, sum_r_ind_sh = 0.0, sum_r_ind_sh_abs = 0.0, sum_w_ind = 0.0;
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                const auto& a = chunk_accs[static_cast<std::size_t>(ci)];
+                sum_r_or += a.sum_r_or;
+                sum_r_str += a.sum_r_str;
+                sum_r_end += a.sum_r_end;
+                sum_r_sh += a.sum_r_sh;
+                sum_r_sh_abs += a.sum_r_sh_abs;
+                sum_r_rb0 += a.sum_r_rb0;
+                sum_r_ind_rb0 += a.sum_r_ind_rb0;
+                sum_r_ind_sh += a.sum_r_ind_sh;
+                sum_r_ind_sh_abs += a.sum_r_ind_sh_abs;
+                sum_w_ind += a.sum_w_ind;
+                for (int m = 0; m < kNumVafModels; ++m) log_ev[m] += a.log_ev_delta[m];
+            }
+
             for (int m = 0; m < kNumVafModels; ++m) {
                 log_ev[m] -= (sum_r_rb0 + a0_pi) * std::log(n0_pi + n_call * pdet_bar_m[m]);
             }
@@ -6298,7 +8561,7 @@ inline ScanResult scan_and_call_htslib(
             std::array<double, kVafGrid> lw_new{};
             for (int g = 0; g < kVafGrid; ++g) {
                 double buf[kNumVafModels];
-                for (int m = 0; m < kNumVafModels; ++m) buf[m] = lpost_m[m] + lw_models[m][g];
+                for (int m = 0; m < kNumVafModels; ++m) buf[m] = lpost_m[m] + bma.lw_models[m][g];
                 lw_new[g] = logsumexp_arr(buf, kNumVafModels);
             }
             double lz_w = logsumexp_arr(lw_new.data(), kVafGrid);
@@ -6315,7 +8578,7 @@ inline ScanResult scan_and_call_htslib(
                 var_v += wg * d * d;
             }
             p_det_bar = std::clamp(p_det_bar, 1e-6, 1.0);
-            double conc_v = std::clamp(mean_v * (1.0 - mean_v) / std::max(1e-6, var_v) - 1.0, 1.0, kVafConcGrid.back());
+            double conc_v = std::clamp(mean_v * (1.0 - mean_v) / std::max(1e-6, var_v) - 1.0, 1.0, BmaVafGrid::kVafConcGrid.back());
             double new_a = mean_v * conc_v;
             double new_b = (1.0 - mean_v) * conc_v;
 
@@ -6325,10 +8588,12 @@ inline ScanResult scan_and_call_htslib(
             double new_pi_str = std::clamp((0.5 * sum_r_str + 0.2) / (n_call + n0_pi), 1.0e-7, 2.0e-4);
             double new_pi_end = std::clamp((sum_r_end + 0.2) / (n_call + n0_pi), 1.0e-7, 2.0e-4);
             double new_pi_sh = std::clamp((sum_r_sh + 1.0) / (n_call + n0_pi), 5.0e-7, 2.0e-4);
+            double new_pi_sh_abs = std::clamp((sum_r_sh_abs + 0.02) / (n_call + n0_pi), 1.0e-8, 2.0e-4);
             double p_det_ind = (sum_w_ind > 1e-6) ? std::clamp(sum_r_ind_rb0 / sum_w_ind, 0.35, 1.0) : 1.0;
             double n_call_ind0 = n_call * rb0_ind_frac;
             double new_pi_ind = std::clamp((sum_r_ind_rb0 / p_det_ind + 3.0) / (n_call_ind0 + n0_pi), 1.0e-12, 2.0e-3);
             double new_pi_sh_ind = std::clamp((sum_r_ind_sh + 1.0) / (n_call + n0_pi), 5.0e-7, 2.0e-4);
+            double new_pi_sh_abs_ind = std::clamp((sum_r_ind_sh_abs + 0.02) / (n_call + n0_pi), 1.0e-8, 2.0e-4);
             double dlp = std::abs(std::log(new_pi) - std::log(res.channel.pi_som));
             double dlpo = std::abs(std::log(new_pi_or) - std::log(res.channel.pi_art_orient));
             double dlpst = std::abs(std::log(new_pi_str) - std::log(res.channel.pi_art_strand));
@@ -6343,21 +8608,47 @@ inline ScanResult scan_and_call_htslib(
             res.channel.pi_art_strand = new_pi_str;
             res.channel.pi_art_end = new_pi_end;
             res.channel.pi_art_shared = new_pi_sh;
+            res.channel.pi_art_shared_abs = new_pi_sh_abs;
             res.channel.pi_som_indel = new_pi_ind;
             res.channel.pi_art_shared_indel = new_pi_sh_ind;
+            res.channel.pi_art_shared_abs_indel = new_pi_sh_abs_ind;
             res.channel.vaf_alpha = new_a;
             res.channel.vaf_beta = new_b;
             res.channel.lw_som = lw_new;
+            refresh_to_loc_priors();
             if (dlp < 0.02 && dlpo < 0.05 && dlpst < 0.05 && dlpe < 0.05 && dlps < 0.05 && dlpi < 0.02 && dlpsi < 0.05 && dlw < 0.03) {
-                score_all_candidates();
                 eb_conv = true;
                 break;
             }
             ++n_iter;
-            score_all_candidates();
         }
         res.converged = res.converged && eb_conv;
     }
+
+    // Final exact scoring of Tier-1 sites and materialization of emitted calls (PASS or post >= 0.05).
+    const ChannelLogPriors pr_final = ChannelLogPriors::from(res.channel);
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        auto& co = chunk_outs[static_cast<std::size_t>(ci)];
+        co.eb_sites.clear();
+        if (!co.full_sites.empty()) {
+            const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+            const size_t base_out = res.candidates.size();
+            co.full_sites.for_each([&](const CompactFullSite& fs) {
+                LocusScore sc = score_compact_full(fs, co, res.channel.lw_som, pr_final);
+                if (sc.filter != FilterCode::PASS && sc.post < kEmitPostMin) return;
+                res.candidates.push_back(materialize_candidate(fs, co, ivc, sc));
+            });
+            std::sort(res.candidates.begin() + static_cast<std::ptrdiff_t>(base_out), res.candidates.end(),
+                      [](const CandidateCall& a, const CandidateCall& b) {
+                          if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+                          if (a.ref != b.ref) return a.ref < b.ref;
+                          return a.alt < b.alt;
+                      });
+        }
+        co = ChunkOut{};
+    }
+    std::vector<ChunkOut>().swap(chunk_outs);
+    trim_heap_pages();
 
     res.n_iter = n_iter;
     return res;
@@ -6382,7 +8673,6 @@ namespace detail_microhap {
 
 inline constexpr int kMinMapq = 30;                 // Matches n_clean_cnt / t_clean_cnt MAPQ floor.
 inline constexpr int kMinBq = 20;                   // Matches n_clean_cnt / t_clean_cnt Phred BQ floor.
-inline constexpr int32_t kMinLinks = 2;             // Minimum concordant normal fragments per phase edge.
 inline constexpr int32_t kMinBlockDp = 8;           // Matches germline het-SNP minimum tumor depth floor.
 inline constexpr int64_t kMaxSpanBp = 2'000'000;    // Target window span before splitting at a wide gap.
 inline constexpr int64_t kSplitGapBp = 10'000;      // Gap threshold for bounded-memory window splits.
@@ -6564,12 +8854,23 @@ inline void run_task(
     nobs.clear();
     nobs.shrink_to_fit();
 
-    if (votes.empty()) { emit_raw(); return; }
+    // Keep running even when votes is empty so singleton SNPs are QNAME-deduplicated
     std::sort(votes.begin(), votes.end(), [](const EdgeVote& a, const EdgeVote& b) {
         if (a.u != b.u) return a.u < b.u;
         return a.v < b.v;
     });
-    std::vector<std::vector<std::pair<int32_t, uint8_t>>> adj(m);
+    // Exact binomial phase-edge LLR vs 50/50 random/paralogous phasing at pair error rate e = 2 * 10^(-kMinBq/10)
+    const double pair_err = 2.0 * std::pow(10.0, -0.1 * static_cast<double>(kMinBq));
+    const double llr_maj = std::log((1.0 - pair_err) / 0.5);
+    const double llr_min = std::log(pair_err / 0.5);
+    struct StrongEdge {
+        int32_t u;
+        int32_t v;
+        int32_t margin;
+        int32_t maj;
+        uint8_t rel;
+    };
+    std::vector<StrongEdge> edges;
     for (std::size_t a = 0; a < votes.size(); ) {
         std::size_t c = a + 1;
         int32_t cis = 0, trs = 0;
@@ -6578,86 +8879,112 @@ inline void run_task(
             if (votes[k].rel == 0) ++cis;
             else ++trs;
         }
-        if ((cis >= kMinLinks && trs == 0) || (trs >= kMinLinks && cis == 0)) {
-            const uint8_t rel = (cis > trs) ? 0u : 1u;
-            adj[static_cast<std::size_t>(votes[a].u)].emplace_back(votes[a].v, rel);
-            adj[static_cast<std::size_t>(votes[a].v)].emplace_back(votes[a].u, rel);
+        const int32_t maj = (cis >= trs) ? cis : trs;
+        const int32_t mn = (cis >= trs) ? trs : cis;
+        const double edge_llr = static_cast<double>(maj) * llr_maj + static_cast<double>(mn) * llr_min;
+        if (maj >= 1 && edge_llr > 0.0) {
+            edges.push_back({votes[a].u, votes[a].v, maj - mn, maj, static_cast<uint8_t>(trs > cis)});
         }
         a = c;
     }
     votes.clear();
     votes.shrink_to_fit();
 
-    // 3. Connected-component 2-coloring (drop any component with a parity conflict)
-    std::vector<int32_t> blk_id(m, -1);
-    std::vector<uint8_t> phase(m, 0);
-    std::vector<int8_t> col(m, -1);
-    std::vector<int32_t> comp_nodes;
-    int32_t n_blocks = 0;
-    for (std::size_t i = 0; i < m; ++i) {
-        if (col[i] >= 0 || adj[i].empty()) continue;
-        comp_nodes.clear();
-        col[i] = 0;
-        comp_nodes.push_back(static_cast<int32_t>(i));
-        bool conflict = false;
-        for (std::size_t qi = 0; qi < comp_nodes.size(); ++qi) {
-            const int32_t u = comp_nodes[qi];
-            const int8_t cu = col[static_cast<std::size_t>(u)];
-            for (const auto& [v, rel] : adj[static_cast<std::size_t>(u)]) {
-                const int8_t exp_c = static_cast<int8_t>(cu ^ static_cast<int8_t>(rel));
-                int8_t& cv = col[static_cast<std::size_t>(v)];
-                if (cv < 0) {
-                    cv = exp_c;
-                    comp_nodes.push_back(v);
-                } else if (cv != exp_c) {
-                    conflict = true;
-                }
-            }
+    // 3. Deterministic strength-ordered Union-Find with parity (maximum-support conflict-free phasing forest)
+    std::sort(edges.begin(), edges.end(), [](const StrongEdge& a, const StrongEdge& b) {
+        if (a.margin != b.margin) return a.margin > b.margin;
+        if (a.maj != b.maj) return a.maj > b.maj;
+        if (a.u != b.u) return a.u < b.u;
+        return a.v < b.v;
+    });
+    std::vector<int32_t> parent(m);
+    std::vector<uint8_t> par(m, 0);
+    for (std::size_t i = 0; i < m; ++i) parent[i] = static_cast<int32_t>(i);
+    auto find_root = [&](int32_t x) -> std::pair<int32_t, uint8_t> {
+        int32_t cur = x;
+        uint8_t p = 0;
+        while (parent[static_cast<std::size_t>(cur)] != cur) {
+            p ^= par[static_cast<std::size_t>(cur)];
+            cur = parent[static_cast<std::size_t>(cur)];
         }
-        if (!conflict && comp_nodes.size() >= 2) {
-            for (int32_t u : comp_nodes) {
-                blk_id[static_cast<std::size_t>(u)] = n_blocks;
-                phase[static_cast<std::size_t>(u)] = static_cast<uint8_t>(col[static_cast<std::size_t>(u)]);
+        int32_t root = cur;
+        // Path compression
+        cur = x;
+        uint8_t acc = p;
+        while (parent[static_cast<std::size_t>(cur)] != root) {
+            int32_t nxt = parent[static_cast<std::size_t>(cur)];
+            uint8_t cur_p = par[static_cast<std::size_t>(cur)];
+            parent[static_cast<std::size_t>(cur)] = root;
+            par[static_cast<std::size_t>(cur)] = acc;
+            acc ^= cur_p;
+            cur = nxt;
+        }
+        return {root, p};
+    };
+    for (const auto& e : edges) {
+        auto [ru, pu] = find_root(e.u);
+        auto [rv, pv] = find_root(e.v);
+        if (ru != rv) {
+            if (ru < rv) {
+                parent[static_cast<std::size_t>(rv)] = ru;
+                par[static_cast<std::size_t>(rv)] = static_cast<uint8_t>(pu ^ pv ^ e.rel);
+            } else {
+                parent[static_cast<std::size_t>(ru)] = rv;
+                par[static_cast<std::size_t>(ru)] = static_cast<uint8_t>(pu ^ pv ^ e.rel);
             }
-            ++n_blocks;
         }
     }
-    if (n_blocks == 0) { emit_raw(); return; }
+    edges.clear();
+    edges.shrink_to_fit();
 
-    // 4. Count each tumor DNA fragment (QNAME) at most once per phase block
-    std::vector<int64_t> p_blk;
+    std::vector<int32_t> root_to_blk(m, -1);
+    std::vector<int32_t> unit_id(m, -1);
+    std::vector<uint8_t> phase(m, 0);
+    int32_t n_units = 0;
+    for (std::size_t i = 0; i < m; ++i) {
+        if (ref_b[i] < 0 || alt_b[i] < 0) continue;
+        auto [r, p] = find_root(static_cast<int32_t>(i));
+        int32_t& bid = root_to_blk[static_cast<std::size_t>(r)];
+        if (bid < 0) bid = n_units++;
+        unit_id[i] = bid;
+        phase[i] = p;
+    }
+
+    // 4. Count each tumor DNA fragment (QNAME) at most once per phase unit (blocks AND singletons!)
+    std::vector<int64_t> p_scan;
     std::vector<int32_t> p_orig;
-    p_blk.reserve(m);
+    p_scan.reserve(m);
     p_orig.reserve(m);
     for (std::size_t i = 0; i < m; ++i) {
-        if (blk_id[i] >= 0) {
-            p_blk.push_back(task.pos[i]);
+        if (unit_id[i] >= 0) {
+            p_scan.push_back(task.pos[i]);
             p_orig.push_back(static_cast<int32_t>(i));
         } else {
             out_dp.push_back(task.raw_dp[i]);
             out_alt.push_back(task.raw_alt[i]);
         }
     }
+    if (p_scan.empty()) return;
 
     std::vector<FragObs> tobs;
-    tobs.reserve(p_blk.size() * 16);
+    tobs.reserve(p_scan.size() * 16);
     visit_clean_snp_bases(
-        h.tf.get(), h.ti.get(), ttid, p_blk, h.b.get(),
+        h.tf.get(), h.ti.get(), ttid, p_scan, h.b.get(),
         [&](const char* qn, int32_t bi, uint8_t qb) {
             const std::size_t oi = static_cast<std::size_t>(p_orig[static_cast<std::size_t>(bi)]);
             const int8_t bv = static_cast<int8_t>(qb);
             const int al = (bv == ref_b[oi]) ? 0 : (bv == alt_b[oi] ? 1 : -1);
             if (al < 0) return;
             const uint8_t hap = static_cast<uint8_t>(al) ^ phase[oi];
-            tobs.push_back({qn, blk_id[oi], static_cast<uint8_t>(1u << hap)});
+            tobs.push_back({qn, unit_id[oi], static_cast<uint8_t>(1u << hap)});
         }
     );
     std::sort(tobs.begin(), tobs.end(), [](const FragObs& a, const FragObs& b) {
         if (a.idx != b.idx) return a.idx < b.idx;
         return a.qname < b.qname;
     });
-    std::vector<int32_t> h0(static_cast<std::size_t>(n_blocks), 0);
-    std::vector<int32_t> h1(static_cast<std::size_t>(n_blocks), 0);
+    std::vector<int32_t> h0(static_cast<std::size_t>(n_units), 0);
+    std::vector<int32_t> h1(static_cast<std::size_t>(n_units), 0);
     for (std::size_t a = 0; a < tobs.size(); ) {
         std::size_t c = a + 1;
         uint8_t mask = tobs[a].val;
@@ -6670,7 +8997,7 @@ inline void run_task(
         else if (mask == 2u) ++h1[bi];
         a = c;
     }
-    for (int32_t bi = 0; bi < n_blocks; ++bi) {
+    for (int32_t bi = 0; bi < n_units; ++bi) {
         const std::size_t u = static_cast<std::size_t>(bi);
         const int32_t tot = h0[u] + h1[u];
         if (tot >= kMinBlockDp) {
@@ -6751,7 +9078,7 @@ inline MicrohapResult collapse_microhaplotypes_htslib(
     std::vector<std::vector<int32_t>> t_dp(n_tasks);
     std::vector<std::vector<int32_t>> t_alt(n_tasks);
     std::string err_msg;
-    bool failed = false;
+    std::atomic<bool> failed{false};
 
 #ifdef _OPENMP
     const int nt = solvus::effective_threads(threads);
@@ -6770,14 +9097,17 @@ inline MicrohapResult collapse_microhaplotypes_htslib(
 #pragma omp critical
 #endif
             {
-                if (!failed) { failed = true; err_msg = ex.what(); }
+                if (!failed.load(std::memory_order_relaxed)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    err_msg = ex.what();
+                }
             }
         }
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
         for (std::ptrdiff_t ti = 0; ti < static_cast<std::ptrdiff_t>(n_tasks); ++ti) {
-            if (!open_ok || failed) continue;
+            if (!open_ok || failed.load(std::memory_order_relaxed)) continue;
             try {
                 const std::size_t u = static_cast<std::size_t>(ti);
                 detail_microhap::run_task(tasks[u], h, t_dp[u], t_alt[u]);
@@ -6786,12 +9116,15 @@ inline MicrohapResult collapse_microhaplotypes_htslib(
 #pragma omp critical
 #endif
                 {
-                    if (!failed) { failed = true; err_msg = ex.what(); }
+                    if (!failed.load(std::memory_order_relaxed)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        err_msg = ex.what();
+                    }
                 }
             }
         }
     }
-    if (failed) throw std::runtime_error(err_msg);
+    if (failed.load(std::memory_order_relaxed)) throw std::runtime_error(err_msg);
 
     std::size_t total = 0;
     for (std::size_t u = 0; u < n_tasks; ++u) total += t_dp[u].size();

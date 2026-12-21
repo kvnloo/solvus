@@ -199,10 +199,9 @@ std::vector<double> precompute_baf_table(
                 double pm = std::clamp(p_grid[g], kPmLo, kPmHi);
                 double pmin = 1.0 - pm;
                 if (pm == 0.5) is_half[g] = 1;
-                double a = pm * conc;
-                double b = pmin * conc;
-                if (!(a > 1.0e-300)) a = 1.0e-300;
-                if (!(b > 1.0e-300)) b = 1.0e-300;
+                constexpr double kBetaShapeLo = 1.0e-300;  // Strict positivity floor for lgamma shape argument
+                double a = std::isfinite(pm * conc) ? std::max(pm * conc, kBetaShapeLo) : kBetaShapeLo;
+                double b = std::isfinite(pmin * conc) ? std::max(pmin * conc, kBetaShapeLo) : kBetaShapeLo;
                 const double lga0 = std::lgamma(a);
                 const double lgb0 = std::lgamma(b);
                 double* row_a = lg_a.data() + g * stride;
@@ -261,9 +260,7 @@ std::vector<double> precompute_baf_table(
                 for (int64_t i = lo; i < hi; ++i) {
                     int d = dp[i];
                     if (d <= 0) continue;
-                    int k = alt[i];
-                    if (k < 0) k = 0;
-                    if (k > d) k = d;
+                    int k = std::clamp(static_cast<int>(alt[i]), 0, d);
                     int r = d - k;
                     double base = lg_fac[d] - lg_fac[k] - lg_fac[r] - lg_dab[d];
                     double e0 = row_a[k] + row_b[r];
@@ -280,9 +277,7 @@ std::vector<double> precompute_baf_table(
                 for (int64_t i = lo; i < hi; ++i) {
                     int d = dp[i];
                     if (d <= 0) continue;
-                    int k = alt[i];
-                    if (k < 0) k = 0;
-                    if (k > d) k = d;
+                    int k = std::clamp(static_cast<int>(alt[i]), 0, d);
                     int r = d - k;
                     double base = lg_fac[d] - lg_fac[k] - lg_fac[r];
                     if (half) {
@@ -308,9 +303,7 @@ std::vector<double> precompute_baf_table(
             for (int64_t i = lo; i < hi; ++i) {
                 int d = dp[i];
                 if (d <= 0) continue;
-                int k = alt[i];
-                if (k < 0) k = 0;
-                if (k > d) k = d;
+                int k = std::clamp(static_cast<int>(alt[i]), 0, d);
                 int r = d - k;
                 double e_maj = 0.0;
                 double e_min = 0.0;

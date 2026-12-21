@@ -6,7 +6,11 @@ import inspect
 import json
 import math
 import os
+import shutil as _shutil
 import subprocess
+import sys as _sys
+
+_SOLVUS_CLI = [_shutil.which('solvus')] if _shutil.which('solvus') else [_sys.executable, '-m', 'solvus.cli']
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +23,7 @@ pytestmark = pytest.mark.filterwarnings("error")
 
 
 def test_version_and_zero_knob_api():
-    assert solvus.__version__ == "0.4.1"
+    assert solvus.__version__ == "0.5.0"
     allowed = {
         "call_somatic": {
             "tumor_bam", "ref_fasta", "out_dir", "normal_bam", "region", "regions_bed",
@@ -105,10 +109,10 @@ def test_cli_exit_codes_nonfinite_and_pickle_rejection(tmp_path: Path):
     fa.write_text(">chr1\n" + "ACGT" * 10 + "\n")
     tb = tmp_path / "t.bam"
     tb.write_bytes(b"\x1f\x8b\x08\x04" + b"\x00" * 24)
-    assert subprocess.run(["solvus", "call", "--tumor", str(tmp_path / "none.bam"), "--ref", str(fa), "--out", str(tmp_path / "o0")], capture_output=True).returncode == 2
-    assert subprocess.run(["solvus", "call", "--tumor", str(tb), "--ref", str(fa), "--out", str(tmp_path / "o1")], capture_output=True).returncode == 2
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["call", "--tumor", str(tmp_path / "none.bam"), "--ref", str(fa), "--out", str(tmp_path / "o0")], capture_output=True).returncode == 2
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["call", "--tumor", str(tb), "--ref", str(fa), "--out", str(tmp_path / "o1")], capture_output=True).returncode == 2
     (tmp_path / "r.fa.fai").write_text("chr1\t40\t6\t40\t41\n")
-    assert subprocess.run(["solvus", "call", "--tumor", str(tb), "--ref", str(fa), "--out", str(tmp_path / "o2")], capture_output=True).returncode == 2
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["call", "--tumor", str(tb), "--ref", str(fa), "--out", str(tmp_path / "o2")], capture_output=True).returncode == 2
 
     # Symlink refusal -> exit 4 without modifying victim
     victim = tmp_path / "victim.txt"
@@ -116,14 +120,14 @@ def test_cli_exit_codes_nonfinite_and_pickle_rejection(tmp_path: Path):
     so = tmp_path / "sym_out"
     so.mkdir()
     os.symlink(victim, so / "summary.json")
-    assert subprocess.run(["solvus", "call", "--tumor", str(tb), "--ref", str(fa), "--out", str(so)], capture_output=True).returncode == 4
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["call", "--tumor", str(tb), "--ref", str(fa), "--out", str(so)], capture_output=True).returncode == 4
     assert victim.read_text() == "SAFE"
 
     # Non-finite input -> exit 3
     nan_npz = tmp_path / "nan.npz"
     np.savez(nan_npz, seg_lrr=np.array([0.0, np.nan]), seg_weights=np.ones(2),
              snp_seg=np.zeros(0, dtype=np.int32), snp_dp_t=np.zeros(0, dtype=np.int32), snp_alt_t=np.zeros(0, dtype=np.int32))
-    assert subprocess.run(["solvus", "ploidy", "--input", str(nan_npz), "--out", str(tmp_path / "p.json")], capture_output=True).returncode == 3
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["ploidy", "--input", str(nan_npz), "--out", str(tmp_path / "p.json")], capture_output=True).returncode == 3
 
     with pytest.raises(ValueError):
         solvus.call_sc_cnv(np.array([[1.0, np.nan]]), np.ones((2, 2)), np.array(["chr1", "chr2"]), np.array([1, 2]))
@@ -136,7 +140,7 @@ def test_cli_exit_codes_nonfinite_and_pickle_rejection(tmp_path: Path):
     evil_npz = tmp_path / "evil.npz"
     np.savez(evil_npz, X_query=np.array([{"a": 1}], dtype=object), X_ref=np.ones((2, 2)),
              gene_chr=np.array(["chr1", "chr2"]), gene_pos=np.array([1, 2]))
-    assert subprocess.run(["solvus", "sccnv", "--input", str(evil_npz), "--out", str(tmp_path / "s.json")], capture_output=True).returncode != 0
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["sccnv", "--input", str(evil_npz), "--out", str(tmp_path / "s.json")], capture_output=True).returncode != 0
 
 
 def test_gauge_invariance_diploid_null_and_loh_free_wgd():
@@ -292,7 +296,7 @@ def test_mini_bam_end_to_end_65bp_del_and_truncated_bam(tmp_path: Path):
     raw = tb.read_bytes()
     trunc.write_bytes(raw[: len(raw) // 2])
     (tmp_path / "trunc.bam.bai").write_bytes((tmp_path / "t.bam.bai").read_bytes())
-    assert subprocess.run(["solvus", "call", "--tumor", str(trunc), "--ref", str(fa), "--region", "chrM:1-30000", "--out", str(tmp_path / "ot")], capture_output=True).returncode == 3
+    assert subprocess.run([_SOLVUS_CLI[0]] + _SOLVUS_CLI[1:] + ["call", "--tumor", str(trunc), "--ref", str(fa), "--region", "chrM:1-30000", "--out", str(tmp_path / "ot")], capture_output=True).returncode == 3
 
 
 def test_twin_parity_v020_grid_and_eb_priors():
@@ -1352,7 +1356,7 @@ def test_v041_offtarget_low_ndp_eb_em_contraction_and_bed_invariance(tmp_path):
     """Adding poorly covered (NDP=0..2) off-target germline hets must not inflate pi_som or alter in-BED calls."""
     import gzip, shutil, subprocess
     import solvus
-    assert solvus.__version__ == "0.4.1"
+    assert solvus.__version__ == "0.5.0"
     sam = shutil.which("samtools")
     if sam is None or not solvus._core.HAVE_HTSLIB:
         pytest.skip("requires samtools and htslib")
@@ -1475,3 +1479,773 @@ def test_v041_cram_calibration_parity_above_32_chunks(tmp_path):
     assert sm_bam["channel_summary"]["mean_kappa_sub"] == sm_cram["channel_summary"]["mean_kappa_sub"]
     assert sm_bam["channel_summary"]["pi_som"] == sm_cram["channel_summary"]["pi_som"]
     assert sm_cram["channel_summary"]["mean_eps_f1r2"] != 0.0001
+
+
+# --- Added in v0.5.0 (v050_sccnv_f) ---
+
+
+def test_v050_sccnv_dilution_subpopulation_and_invariance():
+    """Mixture-over-cells EM recovers diluted (5% and 20%) subpopulations, pure CN-LOH,
+    and heavy-aneuploidy genomes while remaining invariant to row/column/allele permutations."""
+    rng = np.random.default_rng(2027)
+    n_ref, n_q, n_chr, g_per = 200, 200, 12, 100
+    G = n_chr * g_per
+    gchr = np.repeat([f"chr{i}" for i in range(1, n_chr + 1)], g_per)
+    gpos = np.tile(np.arange(1, g_per + 1, dtype=np.int64) * 20_000, n_chr)
+    base_mu = rng.uniform(0.5, 4.0, size=G)
+    Xr = rng.poisson(base_mu, size=(n_ref, G)).astype(np.float32)
+
+    # 1) 5% tumor subpopulation (10/200 cells) carrying a single-chromosome gain (chr3 1.8x)
+    Xq_5 = rng.poisson(base_mu, size=(n_q, G)).astype(np.float32)
+    Xq_5[:10, 2 * g_per : 3 * g_per] = rng.poisson(base_mu[2 * g_per : 3 * g_per] * 1.8, size=(10, g_per))
+    r5 = solvus.call_sc_cnv(Xq_5, Xr, gchr, gpos)
+    assert {c["chrom"] for c in r5["calls"]} == {"chr3"}
+    assert int(np.sum(r5["cell_aneuploid"][:10])) >= 9
+    assert int(np.sum(r5["cell_aneuploid"][10:])) == 0
+
+    # 2) Heavy-aneuploidy genome (5 of 12 chroms altered) in 20% of cells + row/col shuffle invariance
+    Xq_h = rng.poisson(base_mu, size=(n_q, G)).astype(np.float32)
+    for ci, mult in [(0, 1.6), (2, 1.6), (4, 0.5), (6, 0.5), (8, 1.6)]:
+        Xq_h[:40, ci * g_per : (ci + 1) * g_per] = rng.poisson(
+            base_mu[ci * g_per : (ci + 1) * g_per] * mult, size=(40, g_per)
+        )
+    rh1 = solvus.call_sc_cnv(Xq_h, Xr, gchr, gpos)
+    assert {"chr1", "chr3", "chr5", "chr7", "chr9"}.issubset({c["chrom"] for c in rh1["calls"]})
+    assert int(np.sum(rh1["cell_aneuploid"][:40])) == 40
+    assert int(np.sum(rh1["cell_aneuploid"][40:])) == 0
+
+    qp = rng.permutation(n_q)
+    rp = rng.permutation(n_ref)
+    gp = rng.permutation(G)
+    rh2 = solvus.call_sc_cnv(Xq_h[qp][:, gp], Xr[rp][:, gp], gchr[gp], gpos[gp])
+    inv_qp = np.argsort(qp)
+    assert rh1["calls"] == rh2["calls"]
+    assert np.array_equal(rh1["cell_aneuploid"], rh2["cell_aneuploid"][inv_qp])
+    assert float(np.max(np.abs(rh1["cell_posterior"] - rh2["cell_posterior"][inv_qp]))) < 1e-10
+
+    # 3) Pure CN-LOH (no expression CNA) recovers event and affected cells
+    Xq_loh = rng.poisson(base_mu, size=(n_q, G)).astype(np.float32)
+    achr = np.repeat([f"chr{i}" for i in range(1, n_chr + 1)], 60)
+    adp = rng.poisson(0.3, size=(n_q, n_chr * 60)).astype(np.int32)
+    pa = np.full_like(adp, 0.5, dtype=np.float64)
+    pa[:80, achr == "chr7"] = 0.99
+    aalt = rng.binomial(adp, pa).astype(np.int32)
+    rloh = solvus.call_sc_cnv(Xq_loh, Xr, gchr, gpos, allele_chr=achr, allele_dp=adp, allele_alt=aalt)
+    assert {(c["chrom"], c["type"]) for c in rloh["calls"]} == {("chr7", "cnloh")}
+    assert int(np.sum(rloh["cell_aneuploid"][:80])) >= 75
+    assert int(np.sum(rloh["cell_aneuploid"][80:])) <= 2
+
+
+def test_v050_sccnv_depth_log1p_and_binary_nulls():
+    """Depth-shifted, linear-ramp, Scanpy log1p, and binary 0/1 diploid nulls return 0 calls and clean warnings."""
+    rng = np.random.default_rng(2028)
+    n_c, n_chr, g_per = 160, 12, 80
+    G = n_chr * g_per
+    gchr = np.repeat([f"chr{i}" for i in range(1, n_chr + 1)], g_per)
+    gpos = np.tile(np.arange(1, g_per + 1, dtype=np.int64) * 50_000, n_chr)
+    base_mu = rng.lognormal(mean=0.0, sigma=0.8, size=G)
+    # Depth varying across cells (3x shift + linear ramp)
+    depths_r = rng.uniform(0.8, 1.2, size=(n_c, 1))
+    depths_q = np.linspace(0.3, 1.2, n_c)[:, None]
+    Xr = rng.poisson(base_mu[None, :] * depths_r).astype(np.float64)
+    Xq = rng.poisson(base_mu[None, :] * depths_q).astype(np.float64)
+
+    r_raw = solvus.call_sc_cnv(Xq, Xr, gchr, gpos)
+    assert len(r_raw["calls"]) == 0 and int(np.sum(r_raw["cell_aneuploid"])) == 0
+    assert r_raw["diagnostics"]["warnings"] == []
+
+    # Scanpy-style normalize_total(1e4) + log1p (float32)
+    def _log1p_norm(m: np.ndarray) -> np.ndarray:
+        return np.log1p((m / np.maximum(m.sum(axis=1, keepdims=True), 1.0)) * 1e4).astype(np.float32)
+
+    r_log = solvus.call_sc_cnv(_log1p_norm(Xq), _log1p_norm(Xr), gchr, gpos)
+    assert len(r_log["calls"]) == 0 and int(np.sum(r_log["cell_aneuploid"])) == 0
+    assert "non_integer_input" in r_log["diagnostics"]["warnings"]
+
+    # Binary 0/1 clipped counts under depth ramp
+    r_bin = solvus.call_sc_cnv((Xq > 0).astype(np.float64), (Xr > 0).astype(np.float64), gchr, gpos)
+    assert len(r_bin["calls"]) == 0 and int(np.sum(r_bin["cell_aneuploid"])) == 0
+    assert "binary_input" in r_bin["diagnostics"]["warnings"]
+
+
+
+# --- Added in v0.5.0 (v050_ffpe) ---
+
+
+
+def test_v050_twin_kappa_sub_tumor_parity():
+    """Verify _twin.score_somatic_locus matches _core and honors kappa_sub_tumor < kappa_sub."""
+    from solvus import _core, _twin
+
+    ch_base = {
+        "eps_f1r2": [5e-5] * 12,
+        "eps_f2r1": [5e-5] * 12,
+        "kappa_sub": [15000.0] * 12,
+        "eps_n": [1e-4] * 12,
+        "kappa_n": [9000.0] * 12,
+        "rep_snv_mult": [1.0, 2.0, 8.0, 25.0],
+        "rep_snv_kappa": [2500.0, 500.0, 50.0, 15.0],
+        "pi_som": 1.5e-6,
+    }
+    lc = {
+        "is_indel": False,
+        "is_del": False,
+        "has_normal": True,
+        "ref_idx": 1,
+        "alt_idx": 3,
+        "rep_bin": 0,
+        "k_q3_f1r2": 2,
+        "n_q3_f1r2": 25,
+        "k_q3_f2r1": 1,
+        "n_q3_f2r1": 25,
+        "t_ss_ref": 47,
+        "t_ss_alt": 3,
+        "t_alt_f1r2": 2,
+        "t_alt_f2r1": 1,
+        "t_ref_f1r2": 23,
+        "t_ref_f2r1": 24,
+        "t_alt_fwd": 2,
+        "t_alt_rev": 1,
+        "t_ref_fwd": 24,
+        "t_ref_rev": 23,
+        "end_ref": [2, 5, 40],
+        "end_alt": [0, 0, 3],
+        "clip_ref": [0, 0, 47],
+        "clip_alt": [0, 0, 3],
+        "bq_ref": [0, 0, 47],
+        "bq_alt": [0, 0, 3],
+        "mq_ref": [0, 0, 47],
+        "mq_alt": [0, 0, 3],
+        "nm_ref": [0, 0, 47],
+        "nm_alt": [0, 0, 3],
+        "n_dp": 50,
+        "n_alt": 0,
+    }
+    c_res = _core.score_somatic_locus(lc, ch_base)
+    t_res = _twin.score_somatic_locus(lc, ch_base)
+    assert abs(float(c_res[0]) - float(t_res[0])) <= 1e-9
+    assert abs(float(c_res[1]) - float(t_res[1])) <= 1e-9
+
+    ch_ffpe = dict(ch_base, kappa_sub_tumor=[2000.0] * 12)
+    ch_equiv = dict(ch_base, kappa_sub=[2000.0] * 12)
+    t_ffpe = _twin.score_somatic_locus(lc, ch_ffpe)
+    c_equiv = _core.score_somatic_locus(lc, ch_equiv)
+    assert abs(float(t_ffpe[0]) - float(c_equiv[0])) <= 1e-9
+    assert float(t_ffpe[0]) < float(t_res[0]) - 1.5
+
+
+def test_v050_ploidy_hmm_lut_clamp_parity():
+    """Verify ploidy_hmm LUT std::clamp matches exact per-site loglik on boundary alt/dp/conc."""
+    from solvus import _core
+
+    alt = np.array([-3, 0, 5, 25, 42, 100], dtype=np.int32)
+    dp = np.array([20, 20, 20, 20, 40, 50], dtype=np.int32)
+    ps = np.array([1, 1, 1, 0, 2, 2], dtype=np.int64)
+    phase = np.array([0, 1, 0, 0, 1, 0], dtype=np.int8)
+    seg_off = np.array([0, len(alt)], dtype=np.int64)
+    p_grid = np.array([0.5, 0.65, 0.85, 0.999], dtype=np.float64)
+
+    for conc in [1e-12, 25.0, 1e9]:
+        for is_phased in [False, True]:
+            tbl = _core.precompute_baf_table(
+                alt, dp, ps if is_phased else None, phase if is_phased else None,
+                seg_off, p_grid, 0.02, conc, 2
+            )
+            assert np.all(np.isfinite(tbl))
+            for gi, pm in enumerate(p_grid):
+                ref = (
+                    _core.phased_baf_loglik(alt, dp, ps, phase, float(pm), 0.02, conc)
+                    if is_phased
+                    else _core.phased_baf_loglik(alt, dp, np.zeros_like(ps), np.zeros_like(phase), float(pm), 0.02, conc)
+                )
+                assert abs(float(tbl[0, gi]) - float(ref)) <= 1e-9
+
+
+def test_v050_sa_cigar_overflow_safety(tmp_path):
+    """Verify parse_sa_cigar_bounds safely rejects INT_MAX-overflowing and malformed SA CIGARs."""
+    pysam = pytest.importorskip("pysam")
+    if not getattr(_core, "HAVE_HTSLIB", False):
+        pytest.skip("htslib required")
+
+    ref_p = tmp_path / "ref.fa"
+    seq = ("ACGTACGTACGTTGCATGCATGCA" * 100)[:2000]
+    ref_p.write_text(f">chr1\n{seq}\n")
+    pysam.faidx(str(ref_p))
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+
+    def write_bam(path, add_malformed_sa):
+        raw = tmp_path / (path.stem + ".unsorted.bam")
+        with pysam.AlignmentFile(str(raw), "wb", header=hdr) as out:
+            for i in range(40):
+                a = pysam.AlignedSegment(out.header)
+                a.query_name = f"r_{i}"
+                a.flag = 99 if (i % 2 == 0) else 163
+                a.reference_id = 0
+                a.reference_start = 200 + (i % 10)
+                a.mapping_quality = 60
+                a.cigarstring = "50M50S" if (add_malformed_sa and i < 12) else "100M"
+                a.query_sequence = seq[a.reference_start : a.reference_start + 100]
+                a.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                a.next_reference_id = 0
+                a.next_reference_start = a.reference_start + 120
+                a.template_length = 220
+                if add_malformed_sa and i < 12:
+                    huge_cig = "1000000M" * 2200
+                    sa_val = f"chr1,500,+,{huge_cig},60,0;chr1,600,+,,60,0;chr1,700,+,999999999999M,60,0;"
+                    a.set_tag("SA", sa_val)
+                out.write(a)
+        pysam.sort("-o", str(path), str(raw))
+        pysam.index(str(path))
+
+    tbam = tmp_path / "T.bam"
+    nbam = tmp_path / "N.bam"
+    write_bam(tbam, True)
+    write_bam(nbam, False)
+    out_dir = tmp_path / "out"
+    res = solvus.call_somatic(str(tbam), str(ref_p), str(out_dir), normal_bam=str(nbam), region="chr1:1-2000", threads=2)
+    assert res["n_indels_pass"] == 0 and res["n_snvs_pass"] == 0
+
+
+def test_v050_cross_chem_overdispersion_and_streaming_umi(tmp_path):
+    """Verify streaming dup_probes eviction matches 1t==4t and cross-chemistry overdispersion stays calibrated."""
+    pysam = pytest.importorskip("pysam")
+    if not getattr(_core, "HAVE_HTSLIB", False):
+        pytest.skip("htslib required")
+
+    rng = np.random.default_rng(5050)
+    bases = np.array(list("ACGT"))
+    L = 4000
+    seq = "".join(bases[rng.integers(0, 4, size=L)])
+    ref_p = tmp_path / "ref.fa"
+    ref_p.write_text(f">chr1\n{seq}\n")
+    pysam.faidx(str(ref_p))
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": L}]}
+
+    def make_umi_bam(path, n_mols=120):
+        raw = tmp_path / (path.stem + ".u.bam")
+        with pysam.AlignmentFile(str(raw), "wb", header=hdr) as out:
+            for m in range(n_mols):
+                pos = 100 + (m * 25) % 3000
+                for strand in ("A", "B"):
+                    for c in range(2):
+                        a = pysam.AlignedSegment(out.header)
+                        a.query_name = f"m{m}_{strand}_{c}"
+                        a.flag = 99 if strand == "A" else 163
+                        a.reference_id = 0
+                        a.reference_start = pos
+                        a.mapping_quality = 60
+                        a.cigarstring = "100M"
+                        a.query_sequence = seq[pos : pos + 100]
+                        a.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                        a.next_reference_id = 0
+                        a.next_reference_start = pos + 100
+                        a.template_length = 200
+                        a.set_tag("MI", f"{m}/{strand}")
+                        out.write(a)
+        pysam.sort("-o", str(path), str(raw))
+        pysam.index(str(path))
+
+    tbam = tmp_path / "umi_T.bam"
+    nbam = tmp_path / "umi_N.bam"
+    make_umi_bam(tbam, 120)
+    make_umi_bam(nbam, 60)
+    r1 = solvus.call_somatic(str(tbam), str(ref_p), str(tmp_path / "o1"), normal_bam=str(nbam), region="chr1:1-4000", threads=1)
+    r4 = solvus.call_somatic(str(tbam), str(ref_p), str(tmp_path / "o4"), normal_bam=str(nbam), region="chr1:1-4000", threads=4)
+    assert r1["duplex_detected"] is True and r4["duplex_detected"] is True
+    assert r1["n_snvs_pass"] == 0 and r4["n_snvs_pass"] == 0
+    assert r1["channel_summary"]["eps_ss"] == r4["channel_summary"]["eps_ss"]
+    assert r1["channel_summary"]["eps_dup"] == r4["channel_summary"]["eps_dup"]
+
+
+# --- Added in v0.5.0 (v050_tomode) ---
+
+def test_tumor_only_runtime_warning_and_data_driven_dispersion(tmp_path: Path, capsys):
+    """Tumor-only mode emits UserWarning + stderr + summary warning and estimates dispersion without hardcoded 2500."""
+    import warnings as _warn
+    import pysam
+
+    # Build a deterministic 80 kb reference with varied non-repeat sequence
+    rng = np.random.default_rng(7)
+    bases = np.array(list("ACGT"))
+    ref_len = 80_000
+    ref_arr = bases[rng.integers(0, 4, size=ref_len)]
+    ref_seq = "".join(ref_arr.tolist())
+    ref_p = tmp_path / "ref.fa"
+    ref_p.write_text(">chr1\n" + ref_seq + "\n")
+    pysam.faidx(str(ref_p))
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": ref_len}]}
+
+    def _build_bam(path: Path, noisy_sites: set[int], seed: int):
+        rrng = np.random.default_rng(seed)
+        uns = path.with_suffix(".uns.bam")
+        specs = [(99, +250, +370), (147, -250, -370), (163, +250, +370), (83, -250, -370)]
+        with pysam.AlignmentFile(str(uns), "wb", header=header) as out:
+            rlen = 120
+            rid = 0
+            # Tile 48x non-overlapping paired coverage across [2000, 77000)
+            for start in range(2000, 77000, 30):
+                sub = list(ref_seq[start:start + rlen])
+                for rep in range(12):
+                    seq = list(sub)
+                    # Uniform iid sequencing error (~0.25% per interior base) -> pure Binomial (high kappa)
+                    if rrng.random() < 0.22:
+                        ep = int(rrng.integers(15, rlen - 15))
+                        seq[ep] = "A" if seq[ep] != "A" else "G"
+                    # Inject site-specific overdispersed k=2 errors (only 1 of 4 overlapping windows, rep<2 -> exactly 2 reads!)
+                    if rep < 2:
+                        for p0 in range(start + 15, start + 45):
+                            if p0 in noisy_sites:
+                                seq[p0 - start] = "A" if seq[p0 - start] != "A" else "C"
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"r_{rid}"
+                    rid += 1
+                    a.reference_id = 0
+                    a.reference_start = start
+                    a.query_sequence = "".join(seq)
+                    a.query_qualities = pysam.qualitystring_to_array("I" * rlen)
+                    a.cigar = [(0, rlen)]
+                    a.mapping_quality = 60
+                    fl, dm, tl = specs[rep % 4]
+                    a.flag = fl
+                    a.next_reference_id = 0
+                    a.next_reference_start = max(0, start + dm)
+                    a.template_length = tl
+                    out.write(a)
+        pysam.sort("-o", str(path), str(uns))
+        pysam.index(str(path))
+        uns.unlink()
+
+    clean_bam = tmp_path / "clean.bam"
+    noisy_bam = tmp_path / "noisy.bam"
+    _build_bam(clean_bam, set(), seed=11)
+    # Inject ~2,400 site-specific k=2 overdispersed error sites across 75 kb (simulating FFPE dispersion)
+    noisy_sites = set(range(3000, 75000, 30))
+    _build_bam(noisy_bam, noisy_sites, seed=11)
+
+    with pytest.warns(UserWarning, match="tumor-only mode without a matched normal"):
+        sm_clean = solvus.call_somatic(str(clean_bam), str(ref_p), str(tmp_path / "out_clean"), normal_bam=None, threads=2)
+    captured = capsys.readouterr()
+    assert "tumor-only mode without a matched normal" in captured.err
+    assert "without --germline-vcf or --pon-vcf" in captured.err
+    assert any("tumor-only mode without a matched normal" in w for w in sm_clean["diagnostics"]["warnings"])
+
+    with _warn.catch_warnings():
+        _warn.simplefilter("ignore", UserWarning)
+        sm_noisy = solvus.call_somatic(str(noisy_bam), str(ref_p), str(tmp_path / "out_noisy"), normal_bam=None, threads=2)
+
+    k_clean = sm_clean["channel_summary"]["mean_kappa_sub"]
+    k_noisy = sm_noisy["channel_summary"]["mean_kappa_sub"]
+    assert k_clean != 2500.0, f"clean tumor-only kappa_sub fell back to hardcoded 2500: {k_clean}"
+    assert sm_clean["channel_summary"]["rep_snv_kappa"][0] == k_clean
+    assert k_clean > k_noisy * 2.0, f"expected clean kappa_sub ({k_clean}) >> noisy ({k_noisy})"
+
+    # Paired mode must NOT emit the tumor-only runtime warning
+    with _warn.catch_warnings(record=True) as rec:
+        _warn.simplefilter("always")
+        sm_paired = solvus.call_somatic(
+            str(clean_bam), str(ref_p), str(tmp_path / "out_paired"), normal_bam=str(clean_bam), threads=2
+        )
+    assert not any("tumor-only mode" in str(w.message) for w in rec)
+    assert not any("tumor-only mode" in w for w in sm_paired["diagnostics"]["warnings"])
+
+
+def test_tumor_only_pop_af_pon_and_thread_invariance(tmp_path: Path):
+    """Tumor-only INFO/AF Hardy-Weinberg rescues clonal somatic SNVs, preserves AF=1e-6 hotspots, filters PON, and is 1t==4t exact."""
+    import gzip
+    import warnings as _warn
+    import pysam
+
+    rng = np.random.default_rng(19)
+    bases = np.array(list("ACGT"))
+    ref_len = 60_000
+    ref_arr = bases[rng.integers(0, 4, size=ref_len)]
+    ref_seq = "".join(ref_arr.tolist())
+    ref_p = tmp_path / "ref.fa"
+    ref_p.write_text(">chr1\n" + ref_seq + "\n")
+    pysam.faidx(str(ref_p))
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": ref_len}]}
+
+    def _alt(b: str) -> str:
+        return "A" if b != "A" else "G"
+
+    # 200 germline homs (VAF 1.0) in germline_vcf
+    hom_sites = [2512 + 120 * i for i in range(200)]
+    unlisted_ghet = 31_012  # VAF 0.50, NOT in germline_vcf -> must STAY GERMLINE (absence != somatic!)
+    common_ghet = 33_012    # VAF 0.25, in germline_vcf with AF=0.25 -> GERMLINE via HWE prior
+    som_sites = [35_012 + 250 * i for i in range(30)]  # VAF 0.167 (100% interior), NOT in germline_vcf -> PASS
+    rare_hot = 44_012       # VAF 0.167, in germline_vcf with ultra-rare AF=1e-6 -> preserved PASS!
+    pon_art = 46_012        # VAF 0.167, in pon_vcf -> ARTIFACT_SHARED!
+
+    uns = tmp_path / "T.uns.bam"
+    tbam = tmp_path / "T.bam"
+    specs = [(99, +250, +350), (147, -250, -350), (163, +250, +350), (83, -250, -350)]
+    with pysam.AlignmentFile(str(uns), "wb", header=header) as out:
+        rlen = 100
+        rid = 0
+        # 64x non-overlapping paired depth over [2000, 56000) with balanced F1R2/F2R1 & fwd/rev strands
+        for start in range(2000, 55000, 25):
+            win_idx = ((start - 2000) // 25) % 2
+            sub_reps = (0, 1) if win_idx == 0 else (2, 3)
+            for rep in range(16):
+                seq = list(ref_seq[start:start + rlen])
+                for p0 in hom_sites:
+                    if start <= p0 < start + rlen:
+                        seq[p0 - start] = _alt(seq[p0 - start])
+                if start <= unlisted_ghet < start + rlen and (rep < 8):
+                    seq[unlisted_ghet - start] = _alt(seq[unlisted_ghet - start])
+                if start <= common_ghet < start + rlen and (rep < 4):
+                    seq[common_ghet - start] = _alt(seq[common_ghet - start])
+                for sp in som_sites:
+                    if start <= sp < start + rlen and (rep in sub_reps):
+                        seq[sp - start] = _alt(seq[sp - start])
+                if start <= rare_hot < start + rlen and (rep in sub_reps):
+                    seq[rare_hot - start] = _alt(seq[rare_hot - start])
+                if start <= pon_art < start + rlen and (rep in sub_reps):
+                    seq[pon_art - start] = _alt(seq[pon_art - start])
+                a = pysam.AlignedSegment()
+                a.query_name = f"r_{rid}"
+                rid += 1
+                a.reference_id = 0
+                a.reference_start = start
+                a.query_sequence = "".join(seq)
+                a.query_qualities = pysam.qualitystring_to_array("I" * rlen)
+                a.cigar = [(0, rlen)]
+                a.mapping_quality = 60
+                fl, dm, tl = specs[rep % 4]
+                a.flag = fl
+                a.next_reference_id = 0
+                a.next_reference_start = max(0, start + dm)
+                a.template_length = tl
+                out.write(a)
+    pysam.sort("-o", str(tbam), str(uns))
+    pysam.index(str(tbam))
+    uns.unlink()
+
+    gvcf = tmp_path / "germ.vcf.gz"
+    g_lines = [
+        "##fileformat=VCFv4.3",
+        f"##contig=<ID=chr1,length={ref_len}>",
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Population allele frequency">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+    ]
+    for p0 in hom_sites:
+        rb = ref_seq[p0]
+        g_lines.append(f"chr1\t{p0 + 1}\t.\t{rb}\t{_alt(rb)}\t50\tPASS\tAF=0.50")
+    g_lines.append(f"chr1\t{common_ghet + 1}\t.\t{ref_seq[common_ghet]}\t{_alt(ref_seq[common_ghet])}\t50\tPASS\tAF=0.25")
+    g_lines.append(f"chr1\t{rare_hot + 1}\t.\t{ref_seq[rare_hot]}\t{_alt(ref_seq[rare_hot])}\t50\tPASS\tAF=0.000001")
+    with gzip.open(gvcf, "wt") as f:
+        f.write("\n".join(g_lines) + "\n")
+
+    pvcf = tmp_path / "pon.vcf"
+    p_lines = [
+        "##fileformat=VCFv4.3",
+        f"##contig=<ID=chr1,length={ref_len}>",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+        f"chr1\t{pon_art + 1}\t.\t{ref_seq[pon_art]}\t{_alt(ref_seq[pon_art])}\t50\tPASS\t.",
+    ]
+    pvcf.write_text("\n".join(p_lines) + "\n")
+
+    out1 = tmp_path / "out_1t"
+    out4 = tmp_path / "out_4t"
+    with _warn.catch_warnings():
+        _warn.simplefilter("ignore", UserWarning)
+        sm1 = solvus.call_somatic(str(tbam), str(ref_p), str(out1), normal_bam=None, germline_vcf=str(gvcf), pon_vcf=str(pvcf), threads=1)
+        sm4 = solvus.call_somatic(str(tbam), str(ref_p), str(out4), normal_bam=None, germline_vcf=str(gvcf), pon_vcf=str(pvcf), threads=4)
+
+    assert sm1 == sm4
+    assert gzip.open(out1 / "somatic.vcf.gz", "rt").read() == gzip.open(out4 / "somatic.vcf.gz", "rt").read()
+    assert any("--germline-vcf" in w and "--pon-vcf" in w for w in sm1["diagnostics"]["warnings"])
+
+    pass_pos = set()
+    with gzip.open(out1 / "somatic.vcf.gz", "rt") as f:
+        for ln in f:
+            if ln.startswith("#"):
+                continue
+            c = ln.rstrip("\n").split("\t")
+            if c[6] == "PASS":
+                pass_pos.add(int(c[1]))
+    assert (som_sites[0] + 1) in pass_pos, f"subclonal somatic SNV missed: {pass_pos}"
+    assert (rare_hot + 1) in pass_pos, f"ultra-rare AF=1e-6 somatic hotspot wrongly filtered: {pass_pos}"
+    assert (unlisted_ghet + 1) not in pass_pos, f"unlisted germline het at VAF=0.50 wrongly called PASS: {pass_pos}"
+    assert (common_ghet + 1) not in pass_pos, f"common AF=0.25 germline het wrongly called PASS: {pass_pos}"
+    assert (pon_art + 1) not in pass_pos, f"PON artifact wrongly called PASS: {pass_pos}"
+
+
+def test_sym_ghet_twin_properties():
+    """Symmetric tumor-only germline BAF prior reduces to Beta(35, 35) at b=0.5 and shifts mass cleanly at b=0.35."""
+    from solvus import _twin
+
+    lw_dip = _twin._make_sym_ghet_logw(0.5)
+    lw_b35 = _twin._make_vaf_logw(35.0, 35.0)
+    assert all(abs(a - b) < 1e-12 for a, b in zip(lw_dip, lw_b35))
+    lw_tri = _twin._make_sym_ghet_logw(0.35)
+    # Normalization check
+    assert abs(sum(math.exp(x) for x in lw_tri) - 1.0) < 1e-12
+    # At b=0.35, density at 0.35 and 0.60-0.72 exceeds diploid Beta(35,35)
+    idx_35 = _twin._VAF_PTS.index(0.35)
+    assert lw_tri[idx_35] > lw_dip[idx_35] + 1.0
+
+
+
+# --- Added in v0.5.0 (v050_ampliseq_e) ---
+
+
+def test_v050_strand_end_geometry_and_shared_abs_twin_parity():
+    """Verify exact C++/_twin parity and mathematical behavior of locus-geometry strand/end & H_shared_abs."""
+    rng = np.random.default_rng(202612)
+    max_diff = 0.0
+    for _ in range(100):
+        nf = int(rng.integers(0, 60))
+        nr = int(rng.integers(0, 60))
+        kf = int(rng.integers(0, nf + 1)) if nf > 0 else 0
+        kr = int(rng.integers(0, nr + 1)) if nr > 0 else 0
+        if kf + kr == 0:
+            kf = 1
+            nf = max(nf, 1)
+        kt = kf + kr
+        rt = (nf - kf) + (nr - kr)
+        kf1 = int(rng.integers(0, kt + 1))
+        kf2 = kt - kf1
+        rf1 = int(rng.integers(0, rt + 1))
+        rf2 = rt - rf1
+        ea = rng.multinomial(kt, [0.1, 0.2, 0.7]).tolist()
+        er = rng.multinomial(rt, [0.06, 0.12, 0.82]).tolist()
+        counts = {
+            "is_indel": bool(rng.integers(0, 2)),
+            "is_del": bool(rng.integers(0, 2)),
+            "has_normal": bool(rng.integers(0, 2)),
+            "ref_idx": 0,
+            "alt_idx": 2,
+            "rep_bin": int(rng.integers(0, 4)),
+            "indel_len": int(rng.integers(1, 6)),
+            "k_q": [0, 0, 0],
+            "n_q": [0, 0, 0],
+            "k_q3_f1r2": kf1,
+            "n_q3_f1r2": kf1 + rf1,
+            "k_q3_f2r1": kf2,
+            "n_q3_f2r1": kf2 + rf2,
+            "t_ss_ref": rt,
+            "t_ss_alt": kt,
+            "t_other_alt": 0,
+            "t_alt_f1r2": kf1,
+            "t_alt_f2r1": kf2,
+            "t_ref_f1r2": rf1,
+            "t_ref_f2r1": rf2,
+            "t_alt_fwd": kf,
+            "t_alt_rev": kr,
+            "t_ref_fwd": nf - kf,
+            "t_ref_rev": nr - kr,
+            "end_ref": er,
+            "end_alt": ea,
+            "clip_ref": er,
+            "clip_alt": ea,
+            "bq_ref": er,
+            "bq_alt": ea,
+            "mq_ref": er,
+            "mq_alt": ea,
+            "nm_ref": er,
+            "nm_alt": ea,
+            "n_dp": int(rng.integers(0, 200)),
+            "n_alt": int(rng.integers(0, 12)),
+        }
+        ch = {
+            "pi_som": float(10.0 ** rng.uniform(-6, -4)),
+            "pi_art_strand": float(10.0 ** rng.uniform(-7, -5)),
+            "pi_art_end": float(10.0 ** rng.uniform(-7, -4)),
+            "pi_art_shared": float(10.0 ** rng.uniform(-7, -5)),
+            "tin_fraction": float(rng.choice([0.0, 0.1])),
+        }
+        c_res = _core.score_somatic_locus(counts, ch)
+        p_res = _twin.score_somatic_locus(counts, ch)
+        for a, b in zip(c_res, p_res):
+            if math.isfinite(a) and math.isfinite(b):
+                max_diff = max(max_diff, abs(a - b))
+    assert max_diff <= 1e-9
+
+    # Single-strand amplicon site (ref+alt both 100% forward, Jeffreys str_prior_t=1.0) must PASS cleanly
+    amp_counts = {
+        "is_indel": False, "is_del": False, "has_normal": True,
+        "ref_idx": 1, "alt_idx": 3, "rep_bin": 0, "indel_len": 1,
+        "k_q": [0, 0, 0], "n_q": [0, 0, 0],
+        "k_q3_f1r2": 125, "n_q3_f1r2": 400, "k_q3_f2r1": 125, "n_q3_f2r1": 400,
+        "t_ss_ref": 550, "t_ss_alt": 250, "t_other_alt": 0,
+        "t_alt_f1r2": 125, "t_alt_f2r1": 125, "t_ref_f1r2": 275, "t_ref_f2r1": 275,
+        "t_alt_fwd": 250, "t_alt_rev": 0, "t_ref_fwd": 550, "t_ref_rev": 0,
+        "end_ref": [0, 0, 550], "end_alt": [0, 0, 250],
+        "clip_ref": [0, 0, 550], "clip_alt": [0, 0, 250],
+        "bq_ref": [0, 0, 550], "bq_alt": [0, 0, 250],
+        "mq_ref": [0, 0, 550], "mq_alt": [0, 0, 250],
+        "nm_ref": [0, 0, 550], "nm_alt": [0, 0, 250],
+        "n_dp": 600, "n_alt": 0,
+    }
+    _, post_amp, *_ = _twin.score_somatic_locus(amp_counts, {"pi_som": 1e-4, "str_prior_t": 1.0})
+    assert post_amp > 0.99
+
+    # Balanced-F1R2/F2R1 strand-artifact trap (50/50 ref, 100% fwd alt) must be rejected even at str_prior_t=1.0
+    trap_counts = dict(amp_counts)
+    trap_counts.update({
+        "k_q3_f1r2": 11, "n_q3_f1r2": 57, "k_q3_f2r1": 11, "n_q3_f2r1": 57,
+        "t_ss_ref": 92, "t_ss_alt": 22, "t_alt_f1r2": 11, "t_alt_f2r1": 11,
+        "t_ref_f1r2": 46, "t_ref_f2r1": 46, "t_alt_fwd": 22, "t_alt_rev": 0,
+        "t_ref_fwd": 46, "t_ref_rev": 46, "end_ref": [0, 0, 92], "end_alt": [0, 0, 22],
+        "clip_ref": [0, 0, 92], "clip_alt": [0, 0, 22], "bq_ref": [0, 0, 92], "bq_alt": [0, 0, 22],
+        "mq_ref": [0, 0, 92], "mq_alt": [0, 0, 22], "nm_ref": [0, 0, 92], "nm_alt": [0, 0, 22],
+    })
+    _, post_trap, *_ = _twin.score_somatic_locus(trap_counts, {"pi_som": 1e-4, "str_prior_t": 1.0})
+    assert post_trap < 0.05
+
+    # Clean-interior alt against primer-end ref must never invert ARTIFACT_END
+    clean_int = dict(amp_counts)
+    clean_int.update({
+        "t_alt_fwd": 125, "t_alt_rev": 125, "t_ref_fwd": 275, "t_ref_rev": 275,
+        "end_ref": [300, 5, 245], "end_alt": [0, 0, 250],
+    })
+    _, post_int, *_ = _twin.score_somatic_locus(clean_int, {"pi_som": 1e-4})
+    assert post_int > 0.99
+
+    # Dropout shared artifact (t_alt=26/27, n_alt=15/280, log_tn_loc=0) rejected by H_shared_abs;
+    # 0.5x CNV deletion with 20% TiN preserved
+    drop_counts = dict(amp_counts)
+    drop_counts.update({
+        "k_q3_f1r2": 13, "n_q3_f1r2": 14, "k_q3_f2r1": 13, "n_q3_f2r1": 13,
+        "t_ss_ref": 1, "t_ss_alt": 26, "t_alt_f1r2": 13, "t_alt_f2r1": 13,
+        "t_ref_f1r2": 1, "t_ref_f2r1": 0, "t_alt_fwd": 13, "t_alt_rev": 13,
+        "t_ref_fwd": 1, "t_ref_rev": 0, "end_ref": [0, 0, 1], "end_alt": [0, 0, 26],
+        "clip_ref": [0, 0, 1], "clip_alt": [0, 0, 26], "bq_ref": [0, 0, 1], "bq_alt": [0, 0, 26],
+        "mq_ref": [0, 0, 1], "mq_alt": [0, 0, 26], "nm_ref": [0, 0, 1], "nm_alt": [0, 0, 26],
+        "n_dp": 280, "n_alt": 15, "log_tn_loc": 0.0,
+    })
+    _, post_drop, *_ = _twin.score_somatic_locus(drop_counts, {"pi_som": 1e-4, "pi_art_shared_abs": 1e-8})
+    assert post_drop < 0.01
+
+
+@pytest.mark.skipif(not _core.HAVE_HTSLIB, reason="htslib not compiled in")
+def test_v050_high_depth_indel_realign_rc_symmetry(tmp_path: Path):
+    """High-depth (>400x) somatic indel keeps balanced strand tallies and passes identically under reverse complement."""
+    pysam = pytest.importorskip("pysam")
+    comp = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    rng = np.random.default_rng(777)
+    L = 16_000
+    seq = "".join(rng.choice(list("ACGT"), size=L))
+    seq = seq[:7980] + "GCTAGTCATGCAATCGATGCTAGTCATGCAGTCAGTGCAT" + seq[8020:]
+    seq_rc = seq.translate(comp)[::-1]
+    hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrS", "LN": L}]})
+
+    def run_orient(is_rc: bool):
+        s_use = seq_rc if is_rc else seq
+        del_s = (L - 8004) if is_rc else 8001
+        tag = "rc" if is_rc else "fw"
+        fa = tmp_path / f"{tag}.fa"
+        fa.write_text(f">chrS\n{s_use}\n", encoding="utf-8")
+        pysam.faidx(str(fa))
+        tb, nb = tmp_path / f"{tag}_T.bam", tmp_path / f"{tag}_N.bam"
+        for is_tum, bp in ((True, tb), (False, nb)):
+            recs = []
+            for p in range(400, L - 400, 120):
+                for k in range(20):
+                    st = p + (k * 3) % 60
+                    rlen = 120
+                    if st + rlen >= L:
+                        continue
+                    m = k % 4
+                    is_rev, is_r1 = (m >= 2), (m in (0, 2))
+                    a = pysam.AlignedSegment(hdr)
+                    a.query_name = f"bg_{p}_{k}"
+                    a.query_sequence = s_use[st : st + rlen]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * rlen)
+                    a.reference_id = 0
+                    a.reference_start = st
+                    a.mapping_quality = 60
+                    a.cigar = [(0, rlen)]
+                    a.flag = 0x1 | 0x2 | (0x40 if is_r1 else 0x80) | (0x10 if is_rev else 0x20)
+                    a.next_reference_id = 0
+                    a.next_reference_start = st + 150 if not is_rev else max(0, st - 150)
+                    a.template_length = 270 if not is_rev else -270
+                    recs.append(a)
+            for i in range(600):
+                rlen = 120
+                is_alt = is_tum and (i % 2 == 0)
+                st = del_s - 60 + ((i % 20) - 10)
+                m = i % 4
+                is_rev, is_r1 = (m >= 2), (m in (0, 2))
+                a = pysam.AlignedSegment(hdr)
+                a.query_name = f"ind_{i}"
+                a.reference_id = 0
+                a.reference_start = st
+                a.mapping_quality = 60
+                if is_alt:
+                    l_arm = del_s - st
+                    r_arm = rlen - l_arm
+                    a.query_sequence = s_use[st:del_s] + s_use[del_s + 3 : del_s + 3 + r_arm]
+                    a.cigar = [(0, l_arm), (2, 3), (0, r_arm)]
+                else:
+                    a.query_sequence = s_use[st : st + rlen]
+                    a.cigar = [(0, rlen)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * rlen)
+                a.flag = 0x1 | 0x2 | (0x40 if is_r1 else 0x80) | (0x10 if is_rev else 0x20)
+                a.next_reference_id = 0
+                a.next_reference_start = st + 150 if not is_rev else max(0, st - 150)
+                a.template_length = 270 if not is_rev else -270
+                recs.append(a)
+            recs.sort(key=lambda r: r.reference_start)
+            with pysam.AlignmentFile(str(bp), "wb", header=hdr) as out_b:
+                for r in recs:
+                    out_b.write(r)
+            pysam.index(str(bp))
+        solvus.call_somatic(str(tb), str(fa), str(tmp_path / f"out_{tag}"), normal_bam=str(nb), threads=2)
+        calls = []
+        with gzip.open(tmp_path / f"out_{tag}/somatic.vcf.gz", "rt") as fh:
+            for ln in fh:
+                if ln.startswith("#"):
+                    continue
+                c = ln.rstrip("\n").split("\t")
+                if c[6] == "PASS":
+                    inf = dict(kv.split("=", 1) for kv in c[7].split(";") if "=" in kv)
+                    calls.append((c[3], c[4], inf["STRAND"], float(inf["POST"])))
+        return calls
+
+    c_fw = run_orient(False)
+    c_rc = run_orient(True)
+    assert len(c_fw) == 1 and len(c_rc) == 1
+    assert c_fw[0][2] == "150,150" and c_rc[0][2] == "150,150"
+    assert abs(c_fw[0][3] - c_rc[0][3]) < 1e-4
+
+
+def test_v050_d1_d3_unmarked_dup_diagnostic_and_binomial_limit_key(tmp_path):
+    """D3 flags 0x400-absent BAMs with elevated duplicate rate (pure diagnostic); D1 exposes binomial limit key."""
+    import shutil
+    import subprocess
+    if shutil.which("samtools") is None:
+        pytest.skip("samtools not installed")
+    fa = tmp_path / "r.fa"
+    seq = ("ACGT" * 2500)
+    fa.write_text(f">chr1\n{seq}\n")
+    subprocess.run(["samtools", "faidx", str(fa)], check=True)
+    def _mk_bam(path, n_pairs, dup_frac, mark_flag=False):
+        sam = tmp_path / (path.name + ".sam")
+        hdr = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:10000\n@RG\tID:r\tSM:s\n"
+        recs = []
+        rseq = "A" * 50
+        rq = "I" * 50
+        n_dup = int(n_pairs * dup_frac)
+        for i in range(n_pairs):
+            pos = 100 + ((i // 2) * 3 if i < 2 * n_dup else i * 3)
+            mpos = pos + 150
+            fl = 99 | (0x400 if (mark_flag and i < 2 * n_dup and i % 2 == 1) else 0)
+            recs.append((pos, f"q{i}\t{fl}\tchr1\t{pos}\t60\t50M\t=\t{mpos}\t200\t{seq[pos-1:pos+49]}\t{rq}\tRG:Z:r\n"))
+            fl2 = 147 | (0x400 if (mark_flag and i < 2 * n_dup and i % 2 == 1) else 0)
+            recs.append((mpos, f"q{i}\t{fl2}\tchr1\t{mpos}\t60\t50M\t=\t{pos}\t-200\t{seq[mpos-1:mpos+49]}\t{rq}\tRG:Z:r\n"))
+        recs.sort(key=lambda x: x[0])
+        sam.write_text(hdr + "".join(x[1] for x in recs))
+        subprocess.run(["samtools", "view", "-b", "-o", str(path), str(sam)], check=True)
+        subprocess.run(["samtools", "index", str(path)], check=True)
+    bu = tmp_path / "unmk.bam"; bm = tmp_path / "mark.bam"
+    _mk_bam(bu, 1500, 0.25, False); _mk_bam(bm, 1500, 0.25, True)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        smu = solvus.call_somatic(str(bu), str(fa), str(tmp_path / "ou"), region="chr1:1-10000", threads=1)
+        smm = solvus.call_somatic(str(bm), str(fa), str(tmp_path / "om"), region="chr1:1-10000", threads=1)
+    assert any("0x400" in w for w in smu["diagnostics"]["warnings"]), smu["diagnostics"]["warnings"]
+    assert not any("0x400" in w for w in smm["diagnostics"]["warnings"]), smm["diagnostics"]["warnings"]
+    assert "kappa_sub_at_binomial_limit" in smu["diagnostics"]
