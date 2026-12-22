@@ -1354,14 +1354,8 @@ inline void collapse_observations(std::vector<RawReadObs>& raw, int n_alleles, L
         if (a.mol_h != b.mol_h) return a.mol_h < b.mol_h;
         if (a.mi_strand != b.mi_strand) return a.mi_strand < b.mi_strand;
         if (a.qh != b.qh) return a.qh < b.qh;
-        const uint8_t ka = static_cast<uint8_t>(a.is_rev ^ static_cast<uint8_t>((a.qh.h1 ^ a.qh.h2) & 1ULL));
-        const uint8_t kb = static_cast<uint8_t>(b.is_rev ^ static_cast<uint8_t>((b.qh.h1 ^ b.qh.h2) & 1ULL));
-        if (ka != kb) return ka < kb;
-        if (a.allele != b.allele) return a.allele < b.allele;
-        if (a.bq != b.bq) return a.bq > b.bq;
-        if (a.no_qual != b.no_qual) return a.no_qual < b.no_qual;
-        if (a.nm_b != b.nm_b) return a.nm_b < b.nm_b;
-        return a.mq > b.mq;
+        if (a.is_r2 != b.is_r2) return a.is_r2 < b.is_r2;
+        return a.allele < b.allele;
     });
 
     auto make_sscs = [&](size_t l, size_t r, CollapsedObs& res) -> bool {
@@ -2250,14 +2244,6 @@ struct ThreadHandles {
 };
 
 // Streaming single-pass calibration accumulator shared by calibrate_chunk and fused process_chunk.
-inline bool mate_owns_overlap(uint16_t fl, int64_t rstart, int64_t mpos, uint64_t qh64) noexcept {
-    const bool rev = (fl & BAM_FREVERSE) != 0;
-    const bool mate_rev = (fl & BAM_FMREVERSE) != 0;
-    const bool parity = (qh64 & 1ULL) != 0;
-    if (rev != mate_rev) return rev == parity;
-    return (rstart > mpos) == parity;
-}
-
 struct ChunkCalState {
     ThreadScratch* sc = nullptr;
     CalStats* st = nullptr;
@@ -2286,6 +2272,7 @@ struct ChunkCalState {
     bool n_init = false;
     int64_t dup_last_pos[2] = {-1, -1};
     std::vector<uint64_t> dup_pos_keys[2];
+    std::unordered_set<uint64_t> dup_open_twins[2]; // QNAMEs of same-strand pos == mpos templates awaiting their second mate.
     inline void observe_dup_diag(int side, const bam1_t* b, bool has_mi) {
         if (has_mi) return;
         const uint16_t fl = b->core.flag;
@@ -2294,10 +2281,17 @@ struct ChunkCalState {
             return;
         }
         if ((fl & (BAM_FPAIRED | BAM_FPROPER_PAIR)) != (BAM_FPAIRED | BAM_FPROPER_PAIR)) return;
-        const bool is_left = (b->core.tid == b->core.mtid)
-            ? (b->core.pos < b->core.mpos || (b->core.pos == b->core.mpos && !(fl & BAM_FREVERSE)))
-            : (b->core.tid < b->core.mtid);
-        if (!is_left) return;
+        // Count each template once from its leftmost mate, never by READ1/READ2. At pos == mpos the forward mate counts;
+        // same-strand mates are interchangeable there (isize can be 0 on both): the first record counts, its QNAME drops the second.
+        const bool rev = (fl & BAM_FREVERSE) != 0, mrev = (fl & BAM_FMREVERSE) != 0;
+        const int64_t to_mate = (b->core.tid == b->core.mtid) ? (b->core.mpos - b->core.pos) : (b->core.mtid - b->core.tid);
+        const bool twin = (to_mate == 0 && rev == mrev);
+        if (to_mate < 0 || (to_mate == 0 && rev && !mrev)) return;
+        if (twin) {
+            const char* qn = bam_get_qname(b);
+            const Hash128 qh = hash_bytes_128(qn, fast_qname_len(b, qn));
+            if (!dup_open_twins[side].insert(qh.h1 ^ qh.h2).second) { dup_open_twins[side].erase(qh.h1 ^ qh.h2); return; }
+        }
         if (side == 0) st->n_t_r1_prop += 1; else st->n_n_r1_prop += 1;
         const int64_t pos = b->core.pos;
         if (pos != dup_last_pos[side]) { dup_last_pos[side] = pos; dup_pos_keys[side].clear(); }
@@ -2305,10 +2299,10 @@ struct ChunkCalState {
             if (side == 0) st->n_t_r1_dup_est += 1; else st->n_n_r1_dup_est += 1;
             return;
         }
+        // F1R2 and F2R1 fragments now meet at the same pos, so the key keeps them apart (twins hold one of each).
+        const uint32_t isz = static_cast<uint32_t>(twin ? std::abs(b->core.isize) : b->core.isize);
         const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(b->core.mpos)) << 32)
-                           ^ (static_cast<uint64_t>(static_cast<uint32_t>(b->core.isize)) << 2)
-                           ^ (static_cast<uint64_t>(is_f1r2_read(fl)) << 1)
-                           ^ static_cast<uint64_t>((fl & BAM_FREVERSE) != 0);
+                           | ((isz << 3) | (uint32_t{rev} << 2) | (uint32_t{mrev} << 1) | uint32_t{!twin && is_f1r2_read(fl)});
         for (uint64_t k : dup_pos_keys[side]) {
             if (k == key) {
                 if (side == 0) st->n_t_r1_dup_est += 1; else st->n_n_r1_dup_est += 1;
@@ -2324,206 +2318,6 @@ struct ChunkCalState {
     uint32_t dup_probes_seen = 0;
     int64_t t_mm_max_span = 0;
     std::unordered_set<uint64_t> t_ov_mm;
-
-    template <typename V>
-    struct FlatHashMap {
-        struct Slot {
-            uint64_t key = 0;
-            bool used = false;
-            V val{};
-        };
-        std::vector<Slot> slots;
-        std::size_t n_used = 0;
-
-        bool empty() const { return n_used == 0; }
-        std::size_t size() const { return n_used; }
-        void clear() {
-            if (n_used == 0) return;
-            for (auto& s : slots) {
-                if (s.used) { s.used = false; s.val = V{}; }
-            }
-            n_used = 0;
-        }
-        void grow(std::size_t min_cap) {
-            std::size_t cap = slots.empty() ? 64 : (slots.size() << 1);
-            while (cap < min_cap) cap <<= 1;
-            std::vector<Slot> next(cap);
-            const std::size_t mask = cap - 1;
-            for (auto& s : slots) {
-                if (!s.used) continue;
-                std::size_t idx = static_cast<std::size_t>(s.key) & mask;
-                while (next[idx].used) idx = (idx + 1) & mask;
-                next[idx].key = s.key;
-                next[idx].used = true;
-                next[idx].val = std::move(s.val);
-            }
-            slots.swap(next);
-        }
-        V* find(uint64_t key) {
-            if (n_used == 0) return nullptr;
-            const std::size_t mask = slots.size() - 1;
-            std::size_t idx = static_cast<std::size_t>(key) & mask;
-            while (slots[idx].used) {
-                if (slots[idx].key == key) return &slots[idx].val;
-                idx = (idx + 1) & mask;
-            }
-            return nullptr;
-        }
-        void insert_or_assign(uint64_t key, V&& val) {
-            if (slots.empty() || (n_used + 1) * 2 > slots.size()) grow(64);
-            const std::size_t mask = slots.size() - 1;
-            std::size_t idx = static_cast<std::size_t>(key) & mask;
-            while (slots[idx].used) {
-                if (slots[idx].key == key) { slots[idx].val = std::move(val); return; }
-                idx = (idx + 1) & mask;
-            }
-            slots[idx].key = key;
-            slots[idx].used = true;
-            slots[idx].val = std::move(val);
-            ++n_used;
-        }
-        void erase_at(std::size_t idx) {
-            const std::size_t mask = slots.size() - 1;
-            slots[idx].used = false;
-            slots[idx].val = V{};
-            --n_used;
-            std::size_t hole = idx;
-            std::size_t cur = (idx + 1) & mask;
-            while (slots[cur].used) {
-                const std::size_t home = static_cast<std::size_t>(slots[cur].key) & mask;
-                if (((cur - home) & mask) >= ((cur - hole) & mask)) {
-                    slots[hole].key = slots[cur].key;
-                    slots[hole].used = true;
-                    slots[hole].val = std::move(slots[cur].val);
-                    slots[cur].used = false;
-                    slots[cur].val = V{};
-                    hole = cur;
-                }
-                cur = (cur + 1) & mask;
-            }
-        }
-        bool erase(uint64_t key) {
-            if (n_used == 0) return false;
-            const std::size_t mask = slots.size() - 1;
-            std::size_t idx = static_cast<std::size_t>(key) & mask;
-            while (slots[idx].used) {
-                if (slots[idx].key == key) { erase_at(idx); return true; }
-                idx = (idx + 1) & mask;
-            }
-            return false;
-        }
-        template <typename Pred>
-        bool take_if_match(uint64_t key, Pred&& pred, V& out) {
-            if (n_used == 0) return false;
-            const std::size_t mask = slots.size() - 1;
-            std::size_t idx = static_cast<std::size_t>(key) & mask;
-            while (slots[idx].used) {
-                if (slots[idx].key == key) {
-                    if (!pred(slots[idx].val)) return false;
-                    out = std::move(slots[idx].val);
-                    erase_at(idx);
-                    return true;
-                }
-                idx = (idx + 1) & mask;
-            }
-            return false;
-        }
-        template <typename Pred>
-        void erase_if(Pred&& pred) {
-            if (n_used == 0) return;
-            for (std::size_t i = 0; i < slots.size(); ) {
-                if (slots[i].used && pred(slots[i].val)) erase_at(i);
-                else ++i;
-            }
-        }
-    };
-
-    struct OpenMate {
-        int64_t rstart = 0;
-        int64_t rend = 0;
-        int64_t mpos = 0;
-    };
-    struct PendingTumorRead {
-        Bam1Ptr b;
-        bool has_qual = false;
-        bool has_mi = false;
-        Hash128 mih{};
-        uint8_t mis = 0;
-        int mq = 0;
-        int64_t rstart = 0;
-        int64_t rend = 0;
-        int64_t mpos = 0;
-        int64_t sc_left = -1;
-        int64_t sc_right = -1;
-        Hash128 qh{};
-        uint64_t qh64 = 0;
-    };
-    struct PendingNormalRead {
-        Bam1Ptr b;
-        int nmq = 0;
-        int64_t rstart = 0;
-        int64_t rend = 0;
-        int64_t mpos = 0;
-    };
-
-    std::vector<Bam1Ptr> bam_pool;
-    int64_t t_ov_max_span = 0;
-    FlatHashMap<OpenMate> open_t;
-    FlatHashMap<PendingTumorRead> pending_t;
-    int64_t pending_t_min_rstart = std::numeric_limits<int64_t>::max();
-
-    int64_t n_ov_max_span = 0;
-    FlatHashMap<OpenMate> open_n;
-    FlatHashMap<PendingNormalRead> pending_n;
-    int64_t pending_n_min_rstart = std::numeric_limits<int64_t>::max();
-
-    Bam1Ptr acquire_bam(const bam1_t* src) {
-        Bam1Ptr dst;
-        if (!bam_pool.empty()) {
-            dst = std::move(bam_pool.back());
-            bam_pool.pop_back();
-        } else {
-            dst.reset(bam_init1());
-        }
-        if (!dst || !bam_copy1(dst.get(), src)) throw std::bad_alloc();
-        return dst;
-    }
-    void release_bam(Bam1Ptr&& b) {
-        if (b) bam_pool.push_back(std::move(b));
-    }
-    void clear_ov_state() {
-        t_ov_max_span = 0;
-        open_t.clear();
-        pending_t.clear();
-        pending_t_min_rstart = std::numeric_limits<int64_t>::max();
-        n_ov_max_span = 0;
-        open_n.clear();
-        pending_n.clear();
-        pending_n_min_rstart = std::numeric_limits<int64_t>::max();
-        bam_pool.clear();
-    }
-    void prepare_t_ring(int64_t rstart, int64_t rend) {
-        const int64_t off_s = rstart - start0;
-        const int64_t flush_lim = pending_t.empty()
-            ? off_s : std::min(off_s, pending_t_min_rstart - start0);
-        if (flush_lim - t_flush >= 1024) flush_t_to(flush_lim);
-        const int64_t off_e = std::min(L, rend - start0);
-        if (off_e >= t_flush + static_cast<int64_t>(t_rsz) - 2) {
-            if (flush_lim > t_flush) flush_t_to(flush_lim);
-            grow_t_ring(off_e);
-        }
-    }
-    void prepare_n_ring(int64_t rstart, int64_t rend) {
-        const int64_t off_s = rstart - start0;
-        int64_t flush_lim = std::min(off_s, t_flush);
-        if (!pending_n.empty()) flush_lim = std::min(flush_lim, pending_n_min_rstart - start0);
-        if (flush_lim - n_flush >= 1024) flush_n_to(flush_lim);
-        const int64_t off_e = std::min(L, rend - start0);
-        if (off_e >= n_flush + static_cast<int64_t>(n_rsz) - 2) {
-            if (flush_lim > n_flush) flush_n_to(flush_lim);
-            grow_n_ring(off_e);
-        }
-    }
 
     void flush_dup_probes_before(int64_t limit_g) {
         if (dup_probes.empty()) return;
@@ -2603,9 +2397,9 @@ struct ChunkCalState {
         dup_probes_seen = 0;
         dup_last_pos[0] = dup_last_pos[1] = -1;
         dup_pos_keys[0].clear(); dup_pos_keys[1].clear();
+        dup_open_twins[0].clear(); dup_open_twins[1].clear();
         t_mm_max_span = 0;
         t_ov_mm.clear();
-        clear_ov_state();
         n_init = init_normal;
         collect_t_rtbb = collect_t_rtbb_;
         if (init_normal) {
@@ -2784,66 +2578,6 @@ struct ChunkCalState {
         if (!dup_probes.empty()) flush_dup_probes_before(start0 + target);
     }
 
-    void scan_pending_tumor(const PendingTumorRead& p, int64_t ov_s, int64_t ov_e) {
-        prepare_t_ring(p.rstart, p.rend);
-        if (ov_s >= 0) scan_tumor_bases<true>(p.b.get(), p.has_qual, p.has_mi, p.mih, p.mis, p.mq,
-            p.rstart, p.rend, p.sc_left, p.sc_right, p.qh, p.qh64, true, ov_s, ov_e);
-        else scan_tumor_bases<false>(p.b.get(), p.has_qual, p.has_mi, p.mih, p.mis, p.mq,
-            p.rstart, p.rend, p.sc_left, p.sc_right, p.qh, p.qh64, true, -1, -1);
-    }
-    void expire_pending_t(int64_t rstart) {
-        if (pending_t.empty()) {
-            pending_t_min_rstart = std::numeric_limits<int64_t>::max();
-            return;
-        }
-        std::vector<PendingTumorRead> expired;
-        int64_t min_r = std::numeric_limits<int64_t>::max();
-        for (std::size_t i = 0; i < pending_t.slots.size(); ) {
-            if (!pending_t.slots[i].used) { ++i; continue; }
-            if (pending_t.slots[i].val.mpos < rstart) {
-                expired.push_back(std::move(pending_t.slots[i].val));
-                pending_t.erase_at(i);
-            } else {
-                ++i;
-            }
-        }
-        for (const auto& s : pending_t.slots) {
-            if (s.used && s.val.rstart < min_r) min_r = s.val.rstart;
-        }
-        pending_t_min_rstart = min_r;
-        if (expired.size() > 1) {
-            std::sort(expired.begin(), expired.end(), [](const PendingTumorRead& a, const PendingTumorRead& b) {
-                return a.rstart < b.rstart;
-            });
-        }
-        for (auto& p : expired) {
-            scan_pending_tumor(p, -1, -1);
-            release_bam(std::move(p.b));
-        }
-    }
-    void drain_pending_t() {
-        if (pending_t.empty()) return;
-        std::vector<PendingTumorRead> rem;
-        rem.reserve(pending_t.size());
-        for (auto& s : pending_t.slots) {
-            if (s.used) {
-                rem.push_back(std::move(s.val));
-                s.used = false;
-            }
-        }
-        pending_t.n_used = 0;
-        pending_t_min_rstart = std::numeric_limits<int64_t>::max();
-        if (rem.size() > 1) {
-            std::sort(rem.begin(), rem.end(), [](const PendingTumorRead& a, const PendingTumorRead& b) {
-                return a.rstart < b.rstart;
-            });
-        }
-        for (auto& p : rem) {
-            scan_pending_tumor(p, -1, -1);
-            release_bam(std::move(p.b));
-        }
-    }
-
     void add_tumor_read(const bam1_t* b, bool has_mi, const Hash128& mih, uint8_t mis, int mq) {
         const int64_t rstart = b->core.pos;
         if (rstart >= end0) return;
@@ -2855,6 +2589,7 @@ struct ChunkCalState {
         }
         const int32_t qlen = b->core.l_qseq;
         if (qlen <= 0) return;
+        const uint8_t* __restrict__ seq = bam_get_seq(b);
         const uint8_t* __restrict__ qual = bam_get_qual(b);
         const bool has_qual = bam_has_qual(qual, qlen);
         s_out.n_reads_seq += 1;
@@ -2862,6 +2597,8 @@ struct ChunkCalState {
         const uint16_t fl = b->core.flag;
         const uint32_t* __restrict__ cigar = bam_get_cigar(b);
         const uint32_t nc = b->core.n_cigar;
+        const bool f1r2 = is_f1r2_read(fl);
+        const bool is_rev = (fl & BAM_FREVERSE) != 0;
         if ((fl & BAM_FPROPER_PAIR) && mq >= 20 && b->core.mtid == b->core.tid && b->core.isize > 0
             && b->core.isize < CalStats::kIsizeBins * CalStats::kIsizeBinWidth
             && rstart >= start0 && rstart < end0) {
@@ -2874,111 +2611,26 @@ struct ChunkCalState {
             if (op == BAM_CSOFT_CLIP) { if (ci == 0) sc_left = rstart; else sc_right = rtmp; }
             else if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF || op == BAM_CDEL || op == BAM_CREF_SKIP) rtmp += ln;
         }
-        const int64_t rend = rtmp;
-        const int64_t mpos = b->core.mpos;
-        const bool is_pp_same = ((fl & BAM_FPROPER_PAIR) != 0) && (b->core.mtid == b->core.tid);
-        if (!pending_t.empty() && rstart - pending_t_min_rstart >= 1024) expire_pending_t(rstart);
-
+        const int64_t off_s = rstart - start0;
+        if (off_s - t_flush >= 1024) flush_t_to(off_s);
+        const int64_t off_e = std::min(L, rtmp - start0);
+        if (off_e >= t_flush + static_cast<int64_t>(t_rsz) - 2) {
+            if (off_s > t_flush) flush_t_to(off_s);
+            grow_t_ring(off_e);
+        }
         Hash128 qh{};
         uint64_t qh64 = 0;
         bool has_qh64 = false;
-        auto ensure_qh64 = [&]() {
-            if (!has_qh64) {
-                const char* qn = bam_get_qname(b);
-                qh = hash_bytes_128(qn, fast_qname_len(b, qn));
-                qh64 = qh.h1 ^ qh.h2;
-                has_qh64 = true;
-            }
-        };
-        if (has_mi) ensure_qh64();
-
-        const bool may_start_ov = is_pp_same && (rstart <= mpos) && (rend > mpos) && (mpos < end0);
-        const bool may_hit_ov = is_pp_same && (!open_t.empty() || !pending_t.empty())
-            && ((rstart == mpos) || (rstart > mpos && (rstart - mpos) < t_ov_max_span));
-
-        if (may_hit_ov) {
-            ensure_qh64();
-            const bool owns = mate_owns_overlap(fl, rstart, mpos, qh64);
-            const bool opp_strand = (((fl & BAM_FREVERSE) != 0) != ((fl & BAM_FMREVERSE) != 0));
-            const bool check_open = (!owns) || (rstart == mpos && !opp_strand);
-            const bool check_pend = owns || (rstart == mpos && !opp_strand);
-            if (check_open && !open_t.empty()) {
-                OpenMate om;
-                if (open_t.take_if_match(qh64, [&](const OpenMate& o) { return o.mpos == rstart && o.rstart == mpos; }, om)) {
-                    prepare_t_ring(rstart, rend);
-                    scan_tumor_bases<true>(b, has_qual, has_mi, mih, mis, mq, rstart, rend, sc_left, sc_right, qh, qh64, has_qh64, om.rstart, om.rend);
-                    return;
-                }
-            }
-            if (check_pend && !pending_t.empty()) {
-                PendingTumorRead p;
-                if (pending_t.take_if_match(qh64, [&](const PendingTumorRead& q) { return q.mpos == rstart && q.rstart == mpos; }, p)) {
-                    if (pending_t.empty()) pending_t_min_rstart = std::numeric_limits<int64_t>::max();
-                    scan_pending_tumor(p, rstart, rend);
-                    release_bam(std::move(p.b));
-                    prepare_t_ring(rstart, rend);
-                    scan_tumor_bases<false>(b, has_qual, has_mi, mih, mis, mq, rstart, rend, sc_left, sc_right, qh, qh64, has_qh64, -1, -1);
-                    return;
-                }
-            }
-        }
-        if (may_start_ov) {
-            ensure_qh64();
-            if (mate_owns_overlap(fl, rstart, mpos, qh64)) {
-                prepare_t_ring(rstart, rend);
-                scan_tumor_bases<false>(b, has_qual, has_mi, mih, mis, mq, rstart, rend, sc_left, sc_right, qh, qh64, has_qh64, -1, -1);
-                if (!open_t.slots.empty() && (open_t.n_used + 1) * 2 > open_t.slots.size()) {
-                    open_t.erase_if([rstart](const OpenMate& o) { return o.mpos < rstart; });
-                }
-                open_t.insert_or_assign(qh64, OpenMate{rstart, rend, mpos});
-                if (rend - rstart > t_ov_max_span) t_ov_max_span = rend - rstart;
-                return;
-            }
-            if (!pending_t.find(qh64)) {
-                if (!pending_t.slots.empty() && (pending_t.n_used + 1) * 2 > pending_t.slots.size()) {
-                    expire_pending_t(rstart);
-                }
-                PendingTumorRead p;
-                p.b = acquire_bam(b);
-                p.has_qual = has_qual;
-                p.has_mi = has_mi;
-                p.mih = mih;
-                p.mis = mis;
-                p.mq = mq;
-                p.rstart = rstart;
-                p.rend = rend;
-                p.mpos = mpos;
-                p.sc_left = sc_left;
-                p.sc_right = sc_right;
-                p.qh = qh;
-                p.qh64 = qh64;
-                pending_t.insert_or_assign(qh64, std::move(p));
-                if (rstart < pending_t_min_rstart) pending_t_min_rstart = rstart;
-                if (rend - rstart > t_ov_max_span) t_ov_max_span = rend - rstart;
-                return;
-            }
-        }
-        prepare_t_ring(rstart, rend);
-        scan_tumor_bases<false>(b, has_qual, has_mi, mih, mis, mq, rstart, rend, sc_left, sc_right, qh, qh64, has_qh64, -1, -1);
-    }
-
-    template <bool MayHaveOv>
-    void scan_tumor_bases(
-        const bam1_t* b, bool has_qual, bool has_mi, const Hash128& mih, uint8_t mis, int mq,
-        int64_t rstart, int64_t rtmp, int64_t sc_left, int64_t sc_right,
-        Hash128 qh, uint64_t qh64, bool has_qh64, int64_t ov_s, int64_t ov_e
-    ) {
-        CalStats& s_out = *st;
-        const int32_t qlen = b->core.l_qseq;
-        const uint8_t* __restrict__ seq = bam_get_seq(b);
-        const uint8_t* __restrict__ qual = bam_get_qual(b);
-        const uint16_t fl = b->core.flag;
-        const uint32_t* __restrict__ cigar = bam_get_cigar(b);
-        const uint32_t nc = b->core.n_cigar;
-        const bool f1r2 = is_f1r2_read(fl);
-        const bool is_rev = (fl & BAM_FREVERSE) != 0;
         const bool is_pp_same = ((fl & BAM_FPROPER_PAIR) != 0) && (b->core.mtid == b->core.tid);
-        const bool has_ov = MayHaveOv && (ov_s >= 0 && rtmp > ov_s && rstart < ov_e);
+        if (has_mi) {
+            const char* qn = bam_get_qname(b);
+            qh = hash_bytes_128(qn, fast_qname_len(b, qn));
+            qh64 = qh.h1 ^ qh.h2;
+            has_qh64 = true;
+        }
+        int64_t ov_s = -1, ov_e = -1;
+        if ((fl & BAM_FREAD2) && (fl & BAM_FPROPER_PAIR) && b->core.mtid == b->core.tid) { ov_s = b->core.mpos; ov_e = ov_s + qlen; }
+        const bool has_ov = (ov_s >= 0 && rtmp > ov_s && rstart < ov_e);
         const bool has_sc = (sc_left >= 0 || sc_right >= 0);
         const uint8_t base_mask = static_cast<uint8_t>((f1r2 ? 1u : 0u) | (mq < 15 ? 8u : 0u));
         const bool mq1 = (mq >= 1), mq20 = (mq >= 20), mq30_fast = has_qual && (mq >= 30) && !has_mi;
@@ -3416,64 +3068,6 @@ struct ChunkCalState {
         }
     }
 
-    void scan_pending_normal(const PendingNormalRead& p, int64_t ov_s, int64_t ov_e) {
-        prepare_n_ring(p.rstart, p.rend);
-        if (ov_s >= 0) scan_normal_bases<true>(p.b.get(), p.nmq, p.rstart, p.rend, ov_s, ov_e);
-        else scan_normal_bases<false>(p.b.get(), p.nmq, p.rstart, p.rend, -1, -1);
-    }
-    void expire_pending_n(int64_t rstart) {
-        if (pending_n.empty()) {
-            pending_n_min_rstart = std::numeric_limits<int64_t>::max();
-            return;
-        }
-        std::vector<PendingNormalRead> expired;
-        int64_t min_r = std::numeric_limits<int64_t>::max();
-        for (std::size_t i = 0; i < pending_n.slots.size(); ) {
-            if (!pending_n.slots[i].used) { ++i; continue; }
-            if (pending_n.slots[i].val.mpos < rstart) {
-                expired.push_back(std::move(pending_n.slots[i].val));
-                pending_n.erase_at(i);
-            } else {
-                ++i;
-            }
-        }
-        for (const auto& s : pending_n.slots) {
-            if (s.used && s.val.rstart < min_r) min_r = s.val.rstart;
-        }
-        pending_n_min_rstart = min_r;
-        if (expired.size() > 1) {
-            std::sort(expired.begin(), expired.end(), [](const PendingNormalRead& a, const PendingNormalRead& b) {
-                return a.rstart < b.rstart;
-            });
-        }
-        for (auto& p : expired) {
-            scan_pending_normal(p, -1, -1);
-            release_bam(std::move(p.b));
-        }
-    }
-    void drain_pending_n() {
-        if (pending_n.empty()) return;
-        std::vector<PendingNormalRead> rem;
-        rem.reserve(pending_n.size());
-        for (auto& s : pending_n.slots) {
-            if (s.used) {
-                rem.push_back(std::move(s.val));
-                s.used = false;
-            }
-        }
-        pending_n.n_used = 0;
-        pending_n_min_rstart = std::numeric_limits<int64_t>::max();
-        if (rem.size() > 1) {
-            std::sort(rem.begin(), rem.end(), [](const PendingNormalRead& a, const PendingNormalRead& b) {
-                return a.rstart < b.rstart;
-            });
-        }
-        for (auto& p : rem) {
-            scan_pending_normal(p, -1, -1);
-            release_bam(std::move(p.b));
-        }
-    }
-
     void add_normal_read(const bam1_t* b, int nmq, int64_t rend) {
         if (!n_init || nmq < 25) return;
         const int64_t rstart = b->core.pos;
@@ -3486,87 +3080,17 @@ struct ChunkCalState {
             && rstart >= start0 && rstart < end0) {
             ++st->n_isize_hist[static_cast<std::size_t>(b->core.isize / CalStats::kIsizeBinWidth)];
         }
-        const int64_t mpos = b->core.mpos;
-        const bool is_pp_same = ((fl & BAM_FPROPER_PAIR) != 0) && (b->core.mtid == b->core.tid);
-        if (!pending_n.empty() && rstart - pending_n_min_rstart >= 1024) expire_pending_n(rstart);
-
-        uint64_t qh64 = 0;
-        bool has_qh64 = false;
-        auto ensure_qh64 = [&]() {
-            if (!has_qh64) {
-                const char* qn = bam_get_qname(b);
-                const Hash128 qh = hash_bytes_128(qn, fast_qname_len(b, qn));
-                qh64 = qh.h1 ^ qh.h2;
-                has_qh64 = true;
-            }
-        };
-
-        const bool may_start_ov = is_pp_same && (rstart <= mpos) && (rend > mpos) && (mpos < end0);
-        const bool may_hit_ov = is_pp_same && (!open_n.empty() || !pending_n.empty())
-            && ((rstart == mpos) || (rstart > mpos && (rstart - mpos) < n_ov_max_span));
-
-        if (may_hit_ov) {
-            ensure_qh64();
-            const bool owns = mate_owns_overlap(fl, rstart, mpos, qh64);
-            const bool opp_strand = (((fl & BAM_FREVERSE) != 0) != ((fl & BAM_FMREVERSE) != 0));
-            const bool check_open = (!owns) || (rstart == mpos && !opp_strand);
-            const bool check_pend = owns || (rstart == mpos && !opp_strand);
-            if (check_open && !open_n.empty()) {
-                OpenMate om;
-                if (open_n.take_if_match(qh64, [&](const OpenMate& o) { return o.mpos == rstart && o.rstart == mpos; }, om)) {
-                    prepare_n_ring(rstart, rend);
-                    scan_normal_bases<true>(b, nmq, rstart, rend, om.rstart, om.rend);
-                    return;
-                }
-            }
-            if (check_pend && !pending_n.empty()) {
-                PendingNormalRead p;
-                if (pending_n.take_if_match(qh64, [&](const PendingNormalRead& q) { return q.mpos == rstart && q.rstart == mpos; }, p)) {
-                    if (pending_n.empty()) pending_n_min_rstart = std::numeric_limits<int64_t>::max();
-                    scan_pending_normal(p, rstart, rend);
-                    release_bam(std::move(p.b));
-                    prepare_n_ring(rstart, rend);
-                    scan_normal_bases<false>(b, nmq, rstart, rend, -1, -1);
-                    return;
-                }
-            }
+        const int64_t off_s = rstart - start0;
+        const int64_t flush_lim = std::min(off_s, t_flush);
+        if (flush_lim - n_flush >= 1024) flush_n_to(flush_lim);
+        const int64_t off_e = std::min(L, rend - start0);
+        if (off_e >= n_flush + static_cast<int64_t>(n_rsz) - 2) {
+            if (flush_lim > n_flush) flush_n_to(flush_lim);
+            grow_n_ring(off_e);
         }
-        if (may_start_ov) {
-            ensure_qh64();
-            if (mate_owns_overlap(fl, rstart, mpos, qh64)) {
-                prepare_n_ring(rstart, rend);
-                scan_normal_bases<false>(b, nmq, rstart, rend, -1, -1);
-                if (!open_n.slots.empty() && (open_n.n_used + 1) * 2 > open_n.slots.size()) {
-                    open_n.erase_if([rstart](const OpenMate& o) { return o.mpos < rstart; });
-                }
-                open_n.insert_or_assign(qh64, OpenMate{rstart, rend, mpos});
-                if (rend - rstart > n_ov_max_span) n_ov_max_span = rend - rstart;
-                return;
-            }
-            if (!pending_n.find(qh64)) {
-                if (!pending_n.slots.empty() && (pending_n.n_used + 1) * 2 > pending_n.slots.size()) {
-                    expire_pending_n(rstart);
-                }
-                PendingNormalRead p;
-                p.b = acquire_bam(b);
-                p.nmq = nmq;
-                p.rstart = rstart;
-                p.rend = rend;
-                p.mpos = mpos;
-                pending_n.insert_or_assign(qh64, std::move(p));
-                if (rstart < pending_n_min_rstart) pending_n_min_rstart = rstart;
-                if (rend - rstart > n_ov_max_span) n_ov_max_span = rend - rstart;
-                return;
-            }
-        }
-        prepare_n_ring(rstart, rend);
-        scan_normal_bases<false>(b, nmq, rstart, rend, -1, -1);
-    }
-
-    template <bool MayHaveOv>
-    void scan_normal_bases(const bam1_t* b, int nmq, int64_t rstart, int64_t rend, int64_t ov_s, int64_t ov_e) {
-        const int32_t qlen = b->core.l_qseq;
-        const bool has_ov = MayHaveOv && (ov_s >= 0 && rend > ov_s && rstart < ov_e);
+        int64_t ov_s = -1, ov_e = -1;
+        if ((fl & BAM_FREAD2) && (fl & BAM_FPROPER_PAIR) && b->core.mtid == b->core.tid) { ov_s = b->core.mpos; ov_e = ov_s + qlen; }
+        const bool has_ov = (ov_s >= 0 && rend > ov_s && rstart < ov_e);
         const uint8_t* __restrict__ seq = bam_get_seq(b);
         const uint8_t* __restrict__ qual = bam_get_qual(b);
         const bool has_qual = bam_has_qual(qual, qlen);
@@ -3689,9 +3213,7 @@ struct ChunkCalState {
     }
 
     void finish() {
-        drain_pending_t();
         flush_t_to(L);
-        drain_pending_n();
         flush_n_to(L);
         CalStats& s_out = *st;
         if (!mi_sample.empty()) {
@@ -3711,7 +3233,6 @@ struct ChunkCalState {
         mi_sample.clear();
         mi_sample.shrink_to_fit();
         t_ov_mm.clear();
-        clear_ov_state();
     }
 };
 
