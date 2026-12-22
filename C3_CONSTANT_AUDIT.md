@@ -1,7 +1,7 @@
-# SOLVUS v0.5.2 — Constant-Cliff Sensitivity Audit (C3)
+# SOLVUS v0.6.0 — Constant-Cliff Sensitivity Audit (C3)
 
-**Package:** `solvus` `0.5.2` (Apache-2.0) · **Source SHA-256:** `42f54e6309026811fd8a07753b61f4637a9bf43e7d9e09bd7ac1eaf1813045a1`
-**Scope:** Empirical `0.5x / 1x / 2x` perturbation audit of key scalar modeling constants in `src/solvus_core/` and `python/solvus/`, paired with automated `gate_constant_inventory.py` scanning (`0 FAIL`, `44` advisory `WARN` documented in Section 3).
+**Package:** `solvus` `0.6.0` (Apache-2.0) · **Source SHA-256:** `0f5f89aecbb5bcd68a24ec38286a3f3d71be7ce62cc7fc33ae11f384347d5ca3`
+**Scope:** Empirical `0.5x / 1x / 2x` perturbation audit of key scalar modeling constants in `src/solvus_core/` and `python/solvus/`, paired with automated `gate_constant_inventory.py` scanning (`0 FAIL`, `40` advisory `WARN` documented in Section 3).
 
 ---
 
@@ -112,11 +112,11 @@ Baseline `v0.3.0` live `0.5x / 1x / 2x` sweep across 5 cached real development p
 
 ## 3. Advisory `gate_constant_inventory.py` Warnings (`0 FAIL`)
 
-Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base and `--base-ref 191ebce8155e92bc9464bd61a2aa38e2af9c3aa8`, with `44` advisory `WARN` findings (`C3_ACCEPTED_CLIFF: 21, C3_EMPIRICAL_CONSTANT: 6, C3_MAGIC_CLAMP: 15, C3_UNDOCUMENTED_NAMED_CONSTANT: 2`; `0` `FAIL` across all base refs):
+Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base and `--base-ref a5f4ca63f6fb06ccde6e08062947d3b6c085f1af`, with `40` advisory `WARN` findings (`C3_ACCEPTED_CLIFF: 21, C3_EMPIRICAL_CONSTANT: 6, C3_MAGIC_CLAMP: 11, C3_UNDOCUMENTED_NAMED_CONSTANT: 2`; `0` `FAIL` across all base refs):
 - `src/solvus_core/bindings.cpp` (1): `:134` `max(..., 0.001)` (switch-error/rate floor).
 - `src/solvus_core/haplotype_realign.hpp` (3): `:22` `clamp(q, 2, 50)` (Phred table bounds); `:284` `max(..., -0.693)` (`-ln 2` log-likelihood bound).
 - `src/solvus_core/models.hpp` (3): `:505` `clamp(rep_bin, 0, 3)` (4-bin array index); `:869` `clamp(..., 0.999999)` (posterior ceiling); `:881` `clamp(..., -1000000)` (finite log-BF floor).
-- `src/solvus_core/ploidy_hmm.cpp` (13): `:65, 67, 125, 192, 261` `0.5` (folded major-allele frequency lower bound); `:192` `12` (max total CN clamp); `:197, 198, 199, 228, 248, 259` `0.001` (denominator/purity floor); `:261` `0.9999` (folded BAF ceiling).
+- `src/solvus_core/ploidy_hmm.cpp` (9): `:50, 52, 110, 177, 246` `0.5` (folded major-allele frequency lower bound); `:177` `12` (max total CN clamp); `:182, 183, 184, 213, 233, 244` `0.001` (denominator/purity floor); `:246` `0.9999` (folded BAF ceiling) — 4 dead `eval_ploidy_grid` clamps removed in v0.6.0.
 
 ## 4. Complete Clamp & Domain-Bound Registry (C3 Gate Inventory)
 
@@ -171,9 +171,9 @@ Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base and `-
 
 ---
 
-## 6. v0.5.2 Complete Constant Audit & Open Cliffs (`21` known open; `411/411` TSV rows classified)
+## 6. v0.6.0 Complete Constant Audit & Open Cliffs (`21` known open; `414/414` TSV rows classified)
 
-**Summary count (`v0.5.2`):** **`21` known open cliffs (`17` call-level, `4` cell-level)**, vs. `20` in `v0.5.1` (`_TAU0_PRIOR_MIN_SD = 0.022` re-opened in `v0.5.2`; `2` of `3` `v0.5.1` closures remain closed, `k_core = 0.40 * C` kept **OPEN** after dilution testing, `+3` newly identified in the active-regime unnamed-literal sweep). All `147` float-literal lines and `244` integer-literal lines (preserved byte-for-byte verbatim with the `line` column), plus `5` trivial `somatic.py` int lines, `2` `ploidy.py` tuple-unpack derived weights, and `12` new `v0.5.1`/`v0.5.2` rows are classified in **`docs/c3_v052_literal_classification.tsv`** (`411` data rows, `0` missing; breakdown: `{'REUSED_V040': 32, 'INFRA/TILE': 328, 'DERIVED': 14, 'RESOLVED_IN_V051': 3, 'HARMLESS_FLAT': 11, 'CLIFF/HEURISTIC': 10, 'UNREACHED_EXTREME_EDGE': 11, 'INFRA/DIAGNOSTIC': 2}`). Every `HARMLESS_FLAT` row cites a verified moving intermediate (VCF SHA or `chr10_bd`); unreached extreme-edge literals are labeled **`UNREACHED_EXTREME_EDGE`** (never `HARMLESS_FLAT`), and warning-only diagnostics are labeled **`INFRA/DIAGNOSTIC`** (zero effect on variant calls).
+**Summary count (`v0.6.0`):** **`21` known open cliffs (`17` call-level [`end_t_max = 4.0` removed from #20; `str_t_max = 4.0` remains], `4` cell-level)**, vs. `21` in `v0.5.2` (`_TAU0_PRIOR_MIN_SD = 0.022` open from `v0.5.2`; `k_core = 0.40 * C` kept **OPEN**). All `147` float-literal lines and `244` integer-literal lines (preserved byte-for-byte verbatim with the `line` column), plus `5` trivial `somatic.py` int lines, `2` `ploidy.py` tuple-unpack derived weights, `13` `v0.5.1`/`v0.5.2` rows, and `3` new `v0.6.0` rows are classified in **`docs/c3_v060_literal_classification.tsv`** (`414` data rows, `0` missing; breakdown: `{'INFRA/TILE': 330, 'REUSED_V040': 32, 'DERIVED': 15, 'HARMLESS_FLAT': 11, 'UNREACHED_EXTREME_EDGE': 11, 'CLIFF/HEURISTIC': 10, 'RESOLVED_IN_V051': 3, 'INFRA/DIAGNOSTIC': 2}`). Every `HARMLESS_FLAT` row cites a verified moving intermediate (VCF SHA or `chr10_bd`); unreached extreme-edge literals are labeled **`UNREACHED_EXTREME_EDGE`** (never `HARMLESS_FLAT`), and warning-only diagnostics are labeled **`INFRA/DIAGNOSTIC`** (zero effect on variant calls).
 
 **Resolved in `v0.5.1` (`3` of `20` prior open cliffs closed; `str_t_max/end_t_max = 4.0` and `k_core = 0.40 * C` stay OPEN):**
 - `#4 _TAU0_PRIOR_SD` (`0.022`, `sccnv.py`): replaced with Gelman's scale-free unit-SE Half-Normal prior `tau0 ~ N_+(0, median(sqrt(vs))^2)` (`0/38` nulls, `DCIS1 0.9982`, `TNBC1 0.9969`, `ATC1 0.9818`).
@@ -203,7 +203,7 @@ Running `gate_constant_inventory.py` returns **`fail: 0`** across no-base and `-
 | 17 | `log_pg_t = -25.0` | `src/solvus_core/bam_scanner.hpp` | `-12.5 / -25.0 / -50.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.1; open in `KEPT_CLIFFS.md`, queued `v0.6.0`) | Call-level (newly swept `c3_sweep_all`): `-12.5` moves `b2_10_c21` `146/2->150/2`; `-50.0` SHA-only (`0` call changes). |
 | 18 | `to_max_nom_dp` (`25.0 / 2.5x / 30.0`) | `src/solvus_core/bam_scanner.hpp` | `0.5x / 1x / 2x` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.1; open in `KEPT_CLIFFS.md`, queued `v0.6.0`) | Call-level (tumor-only, newly swept): `amp_to 115/7->96/5 (0.5x) / 123/7 (2x)`, `fd30_to 126/18->115/10 / 131/18`, `ff24_to 1/0->0/0`. |
 | 19 | `sccnv` `|mu| >= 0.08` | `python/solvus/sccnv.py` | `0.04 / 0.08 / 0.16` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.1; open in `KEPT_CLIFFS.md`, queued `v0.6.0`) | Call-level (newly swept): `DCIS1 17/15/13`, `TNBC1 19/14/13`, `ATC1 8/8/7` (`0/11` nulls at all three; `max null post = 0.0044`). |
-| 20 | `str_t_max`, `end_t_max` | `src/solvus_core/bam_scanner.hpp` | `2.0 / 4.0 / 8.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.1; open in `KEPT_CLIFFS.md`) | Uncapping to `1e6` creates a `Beta(5e5, 5e5)` `p = 0.5` spike at `rho -> 0`, dropping `giab_05` pre-first-FP `24 -> 3` and lifting unmarked `COLO829BL` `25 -> 46`; non-spike hierarchical prior queued for `v0.6.0` |
+| 20 | `str_t_max` (`end_t_max` removed in v0.6.0) | `src/solvus_core/bam_scanner.hpp` | `2.0 / 4.0 / 8.0` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.6.0; open in `KEPT_CLIFFS.md`) | `end_prior_t` was uncapped in v0.6.0 (-705 FPs on 3.09-Gb WGS); uncapping `str_prior_t` drains EM `pi_art_strand` 3.85x on dilute `giab_05` (`before_first_fp 24 -> 2`); hierarchical non-draining strand prior queued for `v0.7.0` |
 | 21 | `_TAU0_PRIOR_MIN_SD` | `python/solvus/sccnv.py:17` | `0.011 / 0.022 / 0.044` | `CLIFF/HEURISTIC` (`ACCEPTED` for v0.5.2; open in `KEPT_CLIFFS.md`, queued `v0.6.0`) | Cell-level: `0.011/0.022/0.044` sweep gives `19/100 -> 1/100 -> 0/100` high-depth drift FPs while preserving `DCIS1`/`TNBC1`/`ATC1` & `0/30` heavily altered tumors. |
 
 **`v0.5.1` active-regime `HARMLESS_FLAT` (verified moving intermediate, `0` call changes), `DERIVED`, `UNREACHED_EXTREME_EDGE`, & `INFRA/DIAGNOSTIC`:**
@@ -263,3 +263,9 @@ In `v0.5.0`, `python/solvus/sccnv.py:586-594` changed the chromosome-level call 
   - **`0.5x / 1x / 2x` sensitivity sweep (`0.011 / 0.022 / 0.044`):** 40-cell 5-config high-depth drift false-call runs **`19/100 -> 1/100 -> 0/100`** (real `GSE148673` `DCIS1=15, TNBC1=14, ATC1=8` unchanged across all three).
   - **Known extreme-drift limit:** At `C=22, nc=100, lam=100, sd=0.10` log2 (beyond typical biological drift), `v0.5.2` emits `15/100 (15.0%)` false-call runs over 100 seeds (down from `100/100` in `v0.5.1`), and `4`-chr `sd=0.05/0.08` gives `12/200 (6.0%)` / `70/200 (35.0%)` (down from `54.5% / 80.5%`). A stoichiometry-truncated `Half-Cauchy(median(SE))` on `[0, 0.25 * log2(1.5)]` (`0/100` 40c, `0/30` up to `sd=0.08`, `0/30` Finding-1 lost) is queued for `v0.6.0` sealed-tier testing.
   - **Complete classification:** `docs/c3_v052_literal_classification.tsv` (`411` rows: `410` verbatim `v0.5.1` rows + `1` `v052_new` row).
+
+## 8. v0.6.0 Constant & Dead-Code Audit (`source_sha256 0f5f89aecbb5`)
+
+- **Eliminated half of cliff #20 (`end_t_max = 4.0`):** `ch.end_prior_t` uncapped at `bam_scanner.hpp:3649` (`rho_e > 1e-6`, `1e6` guard), slashing `-705` FPs on 3.09-Gb 50x WGS (`0.92828 -> 0.93714` SNV F1) and lifting 5 broad WGS/WES/FFPE open datasets with zero accuracy regressions; `str_t_max = 4.0` remains open (#20).
+- **Dead-code & clamp reduction (`44 -> 40 WARN`):** Removing dead `eval_ploidy_grid`/`interp_baf` (`ploidy_hmm.cpp`), obsolete read-level diagnostic EM (`bam_scanner.hpp`), and discrete 11-point shared-timing `alpha` grid (replaced by continuous 1D golden-section + SQUAREM-1 in `ploidy.py`) eliminated 4 `C3_MAGIC_CLAMP` warnings cleanly (`0 FAIL / 40 WARN: C3_ACCEPTED_CLIFF: 21, C3_MAGIC_CLAMP: 11, C3_EMPIRICAL_CONSTANT: 6, C3_UNDOCUMENTED_NAMED_CONSTANT: 2`).
+- **Complete classification:** `docs/c3_v060_literal_classification.tsv` (`414` rows: `411` verbatim `v0.5.2` rows + `3` new `v0.6.0` rows).

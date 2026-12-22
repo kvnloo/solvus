@@ -25,29 +25,6 @@ inline double emit_ll(int k, int n, double p, double conc) {
     return log_betabinom(k, n, p * conc, (1.0 - p) * conc);
 }
 
-inline double interp_baf(const double* row, const double* p_grid, size_t n_grid, double p) {
-    if (n_grid == 0) return 0.0;
-    if (p <= p_grid[0] || n_grid == 1) return row[0];
-    if (p >= p_grid[n_grid - 1]) return row[n_grid - 1];
-    // Assume uniform grid for O(1) lookup, fallback to binary search if needed
-    double p0 = p_grid[0];
-    double p1 = p_grid[n_grid - 1];
-    double pos = (p - p0) / (p1 - p0) * static_cast<double>(n_grid - 1);
-    size_t idx = static_cast<size_t>(pos);
-    if (idx >= n_grid - 1) return row[n_grid - 1];
-    if (p >= p_grid[idx] && p <= p_grid[idx + 1]) {
-        double denom = p_grid[idx + 1] - p_grid[idx];
-        double t = (denom > 0.0) ? (p - p_grid[idx]) / denom : 0.0;
-        return row[idx] * (1.0 - t) + row[idx + 1] * t;
-    }
-    auto it = std::upper_bound(p_grid, p_grid + n_grid, p);
-    size_t hi = static_cast<size_t>(it - p_grid);
-    if (hi == 0) return row[0];
-    size_t lo = hi - 1;
-    double denom = p_grid[hi] - p_grid[lo];
-    double t = (denom > 0.0) ? (p - p_grid[lo]) / denom : 0.0;
-    return row[lo] * (1.0 - t) + row[hi] * t;
-}
 
 } // namespace
 
@@ -374,97 +351,6 @@ double ploidy_segment_loglik(
     double p_maj = (r * static_cast<double>(na) + (1.0 - r)) / denom_s;
     double ll_baf = unphased_baf_loglik(alt, dp, n_snps, p_maj, conc);
     return ll_lrr + ll_baf;
-}
-
-std::vector<double> eval_ploidy_grid(
-    const double* seg_lrr,
-    const double* seg_w,
-    const double* baf_table,
-    size_t n_segs,
-    const double* p_grid,
-    size_t n_grid,
-    const int32_t* states_a,
-    const int32_t* states_b,
-    size_t n_states,
-    const double* rho_grid,
-    size_t n_rho,
-    const double* psi_grid,
-    size_t n_psi,
-    double sigma_lrr,
-    double t_df,
-    int threads
-) {
-    std::vector<double> scores(n_rho * n_psi, kNegInf);
-    if (n_segs == 0 || n_states == 0 || n_rho == 0 || n_psi == 0) return scores;
-    double sig2 = std::max(sigma_lrr, 1.0e-3);
-    sig2 *= sig2;
-    double df = std::max(t_df, 1.0);
-    double inv_df_sig2 = 1.0 / (df * sig2);
-    double half_df1 = 0.5 * (df + 1.0);
-    double sum_w = 0.0;
-    for (size_t s = 0; s < n_segs; ++s) sum_w += seg_w[s];
-    if (sum_w <= 0.0) sum_w = 1.0;
-
-    (void)threads;
-    size_t total = n_rho * n_psi;
-#ifdef _OPENMP
-    int nt = solvus::effective_threads(threads);
-#pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-    for (size_t idx = 0; idx < total; ++idx) {
-        size_t ir = idx / n_psi;
-        size_t ip = idx % n_psi;
-        double rho = rho_grid[ir];
-        double psi = psi_grid[ip];
-        double denom_g = std::max(rho * psi + 2.0 * (1.0 - rho), 1.0e-3);
-        double log2_dg = std::log2(denom_g);
-
-        double mu_lrr[64];
-        double p_maj[64];
-        double prior[64];
-        size_t ns = std::min(n_states, size_t{64});
-        for (size_t k = 0; k < ns; ++k) {
-            int na = states_a[k];
-            int nb = states_b[k];
-            double ct = static_cast<double>(na + nb);
-            double ds = std::max(rho * ct + 2.0 * (1.0 - rho), 1.0e-3);
-            mu_lrr[k] = std::log2(ds) - log2_dg;
-            p_maj[k] = std::clamp((rho * static_cast<double>(na) + (1.0 - rho)) / ds, 0.5, 0.9999);
-            // Gentle parsimony prior favoring moderate total copy number
-            double dev = ct - psi;
-            prior[k] = -0.05 * dev * dev;
-            if (na == 0 && nb == 0) prior[k] -= 0.5;
-        }
-
-        double tot_ll = 0.0;
-        double w_cn = 0.0;
-        // Scale LRR weight by segment relative weight (10-bin effective weight per segment)
-        for (size_t s = 0; s < n_segs; ++s) {
-            double best = kNegInf;
-            size_t best_k = 0;
-            const double* row = baf_table + s * n_grid;
-            double lrr_s = seg_lrr[s];
-            double ws = seg_w[s];
-            for (size_t k = 0; k < ns; ++k) {
-                double d = lrr_s - mu_lrr[k];
-                double ll_l = -ws * half_df1 * std::log1p(d * d * inv_df_sig2);
-                double ll_b = interp_baf(row, p_grid, n_grid, p_maj[k]);
-                double sc = ll_l + ll_b + prior[k];
-                if (sc > best) {
-                    best = sc;
-                    best_k = k;
-                }
-            }
-            tot_ll += best;
-            w_cn += ws * static_cast<double>(states_a[best_k] + states_b[best_k]);
-        }
-        // Self-consistency between candidate psi and inferred segment-weighted ploidy
-        double psi_hat = w_cn / sum_w;
-        double pd = (psi_hat - psi) / 0.12;
-        tot_ll -= 0.5 * std::min(sum_w, 200.0) * pd * pd;
-        scores[idx] = tot_ll;
-    }
-    return scores;
 }
 
 } // namespace solvus

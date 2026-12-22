@@ -56,25 +56,4 @@ double ploidy_segment_loglik(
     double conc = 0.0
 );
 
-// Evaluate 2D (rho, psi) grid using precomputed BAF table and Student-t LRR likelihood.
-// Returns flattened score matrix of shape (n_rho, n_psi).
-std::vector<double> eval_ploidy_grid(
-    const double* seg_lrr,
-    const double* seg_w,
-    const double* baf_table,
-    std::size_t n_segs,
-    const double* p_grid,
-    std::size_t n_grid,
-    const int32_t* states_a,
-    const int32_t* states_b,
-    std::size_t n_states,
-    const double* rho_grid,
-    std::size_t n_rho,
-    const double* psi_grid,
-    std::size_t n_psi,
-    double sigma_lrr,
-    double t_df,
-    int threads
-);
-
 } // namespace solvus

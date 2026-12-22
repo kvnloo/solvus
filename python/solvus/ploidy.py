@@ -41,7 +41,6 @@ _BAF_P_LOG_W = np.log(np.maximum(_BAF_P_WEIGHTS / float(_BAF_P_GRID[-1] - _BAF_P
 _SIGMA_P_HI_MULT = 2.0  # Data-driven upper-bound multiplier on sample BAF H0 profile MLE (0.5x covers MLE)
 _SIGMA_P_LOG_STEP = math.log(0.5 * (1.0 + math.sqrt(5.0)))  # Golden-ratio log spacing (~1.618x) across [s_floor, s_hi]
 _SIGMA_SEG_GRID = np.concatenate([[0.0], np.geomspace(0.002, 0.35, 36)])  # Shared 37-point LRR excess-SD grid (H0 and H1)
-_LRR_SIG_SEG_GRID = _SIGMA_SEG_GRID
 _PROFILE_SEG_CHUNK = 64  # Segment chunk cap for _profile_sigma_seg_alphas (was 256)
 _LRR_BOX_ALPHAS = (0.0, 2.5, 5.0, 10.0, 25.0)  # Dimensionless boxcar-to-t4 width ratios spanning t4 -> Beta(2,2) -> Uniform
 _LRR_BOX_LOG_W = (
@@ -59,11 +58,9 @@ _CONC_MIN = 15.0  # Lower bound on Beta-Binomial concentration so high-imbalance
 _CONC_MAX = 5000.0
 _SIGMA_DELTA_LRR = 0.12  # Weakly informative Gaussian prior SD on global log2-ratio offset delta_lrr (~8.7% depth shift)
 _DELTA_LRR_BOUND = 0.5  # Search-window half-width for global log2-ratio offset optimization (> 4 * _SIGMA_DELTA_LRR)
-_DELTA_COARSE_OFFSETS = (-0.16, -0.08, 0.0, 0.08, 0.16)  # Coarse offset search grid around sample depth-ratio center
 _LOG_W0X = -math.log(3.0)  # Uninformative equal prior over {0x undoubled, 2x pure WGD, 2x evolved post-WGD}
 _LOG_W2X_PURE = -math.log(3.0)
 _LOG_W2X_POST = -math.log(3.0)
-_LOG_W2X = math.log(2.0 / 3.0)
 _LOG_HALF = -math.log(2.0)  # Exact equal prior when 2 classes are active at psi in (2.0, 2*_PSI_GRID_MIN]
 
 
@@ -207,11 +204,6 @@ def _convolve_baf_table(
     if np.any(flat):
         out[flat] = m[flat]
     return out
-
-
-def _log_binom_vec(k: np.ndarray, n: np.ndarray, p: np.ndarray, k_min: int = 0, conc: float = 0.0) -> np.ndarray:
-    llu, lpd, _, _ = _log_binom_and_trunc(k, n, p, k_min=k_min, conc=conc)
-    return llu - lpd
 
 
 def _log_binom_and_trunc(
@@ -402,10 +394,6 @@ def _estimate_baf_conc_pair(
     c_val = float(np.clip(conc, _CONC_MIN, 1.0e5))
     return c_val, c_val
 
-
-def _estimate_baf_conc(alt: np.ndarray, dp: np.ndarray, seg_offsets: np.ndarray, threads: int = 1) -> float:
-    """Empirical-Bayes Beta-Binomial concentration estimate across informative segments."""
-    return _estimate_baf_conc_pair(alt, dp, seg_offsets, threads=threads)[0]
 
 
 def _estimate_switch_error(
@@ -1150,6 +1138,35 @@ def _fit_snv_clones_bic(
     unit_f = rho / denom_v
     dp_f = snv_dp.astype(np.float64)
     alt_f = snv_alt.astype(np.float64)
+    is_bb = 0.0 < conc < 1.0e5
+    log_n1 = gammaln(dp_f + 1.0)
+    lcomb_k = log_n1 - gammaln(alt_f + 1.0) - gammaln(dp_f - alt_f + 1.0)
+    lcomb_j = (
+        np.stack([log_n1 - gammaln(j + 1.0) - gammaln(np.maximum(dp_f - j, 0.0) + 1.0) for j in range(k_min_trunc)], axis=0)
+        if (not is_bb and 2 <= k_min_trunc <= 64)
+        else None
+    )
+
+    def _fast_binom_trunc(p_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if is_bb or k_min_trunc > 64:
+            return _log_binom_and_trunc(alt_f, dp_f, p_arr, k_min_trunc, conc)
+        pc = np.clip(p_arr, 1.0e-12, 1.0 - 1.0e-12)
+        lpc = np.log(pc)
+        l1m = np.log1p(-pc)
+        llu = lcomb_k + alt_f * lpc + (dp_f - alt_f) * l1m
+        if k_min_trunc < 2:
+            z = np.zeros_like(pc, dtype=np.float64)
+            return llu, z, z, z
+        p_lt = np.zeros_like(pc, dtype=np.float64)
+        ek_lt = np.zeros_like(pc, dtype=np.float64)
+        assert lcomb_j is not None
+        for j in range(k_min_trunc):
+            lp = lcomb_j[j] + float(j) * lpc + np.maximum(dp_f - j, 0.0) * l1m
+            pj = np.where(dp_f >= j, np.exp(np.clip(lp, -700.0, 0.0)), 0.0)
+            p_lt += pj
+            ek_lt += pj * float(j)
+        p_det = np.clip(1.0 - p_lt, 1.0e-12, 1.0)
+        return llu, np.log(p_det), p_lt, ek_lt
 
     states_present = sorted(set(zip(na_v.tolist(), nb_v.tolist())))
     n_st = len(states_present)
@@ -1157,39 +1174,32 @@ def _fit_snv_clones_bic(
     st_id_v = np.array([st_to_id[(int(a), int(b))] for a, b in zip(na_v.tolist(), nb_v.tolist())], dtype=np.int32)
     st_mults = [_clonal_mult_set(a, b) for a, b in states_present]
     max_m = max(max(ms) for ms in st_mults)
-
     valid_m_st = np.zeros((n_st, max_m), dtype=bool)
     for sid, ms in enumerate(st_mults):
         for m in ms:
             valid_m_st[sid, m - 1] = True
+    any_amp = any(len(ms) > 1 for ms in st_mults)
+    amp_v = np.array([len(st_mults[int(sid)]) > 1 for sid in st_id_v], dtype=bool)
+    n_amp_states = sum(1 for ms in st_mults if len(ms) > 1)
+
     llu_cm = np.full((V, max_m), -1.0e12, dtype=np.float64)
-    lpd_cm = np.full((V, max_m), -1.0e12, dtype=np.float64)
+    lpd_cm = np.zeros((V, max_m), dtype=np.float64)
     plt_cm = np.zeros((V, max_m), dtype=np.float64)
     for m in range(1, max_m + 1):
-        valid = valid_m_st[st_id_v, m - 1]
-        if valid.any():
-            llu, lpd, plt, _ = _log_binom_and_trunc(
-                alt_f[valid], dp_f[valid], np.clip(unit_f[valid] * m, 1.0e-6, 0.999), k_min_trunc, conc,
-            )
-            llu_cm[valid, m - 1] = llu
-            lpd_cm[valid, m - 1] = lpd
-            plt_cm[valid, m - 1] = plt
+        llu_m, lpd_m, plt_m, _ = _fast_binom_trunc(np.clip(unit_f * float(m), 1.0e-6, 0.999))
+        llu_cm[:, m - 1] = llu_m
+        lpd_cm[:, m - 1] = lpd_m
+        plt_cm[:, m - 1] = plt_m
 
     phi_grid = np.linspace(0.08, 0.88, 25, dtype=np.float64)
     llu_sg = np.empty((V, phi_grid.size), dtype=np.float64)
     lpd_sg = np.empty((V, phi_grid.size), dtype=np.float64)
-    for gi, g in enumerate(phi_grid):
-        llu, lpd, _, _ = _log_binom_and_trunc(alt_f, dp_f, np.clip(unit_f * float(g), 1.0e-6, 0.999), k_min_trunc, conc)
-        llu_sg[:, gi] = llu
-        lpd_sg[:, gi] = lpd
-
-    has_amp_st = np.array([len(ms) > 1 for ms in st_mults], dtype=bool)
-    any_amp = bool(has_amp_st.any())
-    amp_v = has_amp_st[st_id_v]
-    n_amp_states = int(np.sum(has_amp_st))
+    for gi, gc in enumerate(phi_grid):
+        llu_g, lpd_g, _, _ = _fast_binom_trunc(np.clip(unit_f * float(gc), 1.0e-6, 0.999))
+        llu_sg[:, gi] = llu_g
+        lpd_sg[:, gi] = lpd_g
 
     def _make_shared_gamma(tau_val: float) -> np.ndarray:
-        """Exact molecular-clock clonal multiplicity distribution at shared gain time tau in [0, 1]."""
         g = np.zeros((n_st, max_m), dtype=np.float64)
         for sid, ((na_s, nb_s), ms) in enumerate(zip(states_present, st_mults)):
             if len(ms) == 1:
@@ -1209,104 +1219,165 @@ def _fit_snv_clones_bic(
                 g[sid, 0] = 1.0
         return g
 
+    def _opt_alpha_gs(st_rc: np.ndarray) -> float:
+        a_lo, b_hi = 0.01, 0.99
+        phi = 0.6180339887498949
+        def _q(tv: float) -> float:
+            return float(np.sum(st_rc * np.log(np.maximum(_make_shared_gamma(tv), 1.0e-12))))
+        c_pt = b_hi - phi * (b_hi - a_lo)
+        d_pt = a_lo + phi * (b_hi - a_lo)
+        fc, fd = _q(c_pt), _q(d_pt)
+        for _ in range(18):
+            if fc > fd:
+                b_hi = d_pt; d_pt = c_pt; fd = fc; c_pt = b_hi - phi * (b_hi - a_lo); fc = _q(c_pt)
+            else:
+                a_lo = c_pt; c_pt = d_pt; fc = fd; d_pt = a_lo + phi * (b_hi - a_lo); fd = _q(d_pt)
+        return 0.5 * (a_lo + b_hi)
+
     def _fit_k_mode(sub_inits: list[float], shared_mult: bool) -> dict[str, Any]:
-        ccfs = [1.0] + list(sub_inits)
-        K = len(ccfs)
+        K = 1 + len(sub_inits)
         pi_k = np.full(K, 1.0 / K, dtype=np.float64)
+        ccfs = np.array([1.0] + list(sub_inits), dtype=np.float64)
         alpha = 0.5
         gamma = np.where(valid_m_st, 1.0, 0.0)
         gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1.0)
-        prev_ll = -1.0e300
-        best_ll = -1.0e300
-        best_snap: tuple[list[float], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-        conv = False
-        em_it = 0
         zeros_v = np.zeros(V, dtype=np.float64)
-        for em_it in range(1, max_iter + 1):
+
+        def _pack(pk: np.ndarray, cc: np.ndarray, al: float, gm: np.ndarray) -> np.ndarray:
+            parts = [pk, cc[1:]]
+            if any_amp:
+                parts.append(np.array([al], dtype=np.float64) if shared_mult else gm[valid_m_st])
+            return np.concatenate(parts)
+
+        def _unpack(th: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+            pk = np.clip(th[:K], 1.0e-6, None)
+            pk /= pk.sum()
+            cc = np.empty(K, dtype=np.float64)
+            cc[0] = 1.0
+            if K > 1:
+                cc[1:] = np.clip(th[K : 2 * K - 1], 0.04, 0.95)
+            al = alpha
+            gm = gamma
+            if any_amp:
+                off = 2 * K - 1
+                if shared_mult:
+                    al = float(np.clip(th[off], 0.01, 0.99))
+                    gm = _make_shared_gamma(al)
+                else:
+                    gm = np.zeros((n_st, max_m), dtype=np.float64)
+                    gm[valid_m_st] = np.clip(th[off:], 1.0e-6, None)
+                    gm /= np.maximum(gm.sum(axis=1, keepdims=True), 1.0e-12)
+            return pk, cc, al, gm
+
+        def _em_step(pk: np.ndarray, cc: np.ndarray, al: float, gm: np.ndarray):
             if shared_mult:
-                gamma = _make_shared_gamma(alpha)
-            g_v = gamma[st_id_v]
+                gm = _make_shared_gamma(al)
+            g_v = gm[st_id_v]
             lg_v = np.where(g_v > 1.0e-12, np.log(np.maximum(g_v, 1.0e-12)), -1.0e12)
             lc_mat = llu_cm + lg_v
             lpd_cmat = lpd_cm + lg_v
             ll_c = _logsumexp(lc_mat, axis=1)
             lpd_c = _logsumexp(lpd_cmat, axis=1)
-
             ll_k = np.empty((V, K), dtype=np.float64)
             lpd_k = np.empty((V, K), dtype=np.float64)
             plt_k = np.zeros((V, K), dtype=np.float64)
             ek_k = np.zeros((V, K), dtype=np.float64)
-            lp0 = math.log(max(pi_k[0], 1.0e-9))
+            lp0 = math.log(max(pk[0], 1.0e-9))
             ll_k[:, 0] = ll_c + lp0
             lpd_k[:, 0] = lpd_c + lp0
             for k in range(1, K):
-                llu_s, lpd_s, plt_s, ek_s = _log_binom_and_trunc(
-                    alt_f, dp_f, np.clip(unit_f * ccfs[k], 1.0e-6, 0.999), k_min_trunc, conc,
-                )
-                lpk = math.log(max(pi_k[k], 1.0e-9))
+                llu_s, lpd_s, plt_s, ek_s = _fast_binom_trunc(np.clip(unit_f * cc[k], 1.0e-6, 0.999))
+                lpk = math.log(max(pk[k], 1.0e-9))
                 ll_k[:, k] = llu_s + lpk
                 lpd_k[:, k] = lpd_s + lpk
                 plt_k[:, k] = plt_s
                 ek_k[:, k] = ek_s
-
             log_num = _logsumexp(ll_k, axis=1)
             log_den = _logsumexp(lpd_k, axis=1) if k_min_trunc >= 2 else zeros_v
             ll_tot = float(np.sum(log_num - log_den))
             resp = np.exp(np.clip(ll_k - log_num[:, None], -700.0, 0.0))
-            if ll_tot >= best_ll:
-                best_ll = ll_tot
-                best_snap = (list(ccfs), pi_k.copy(), resp.copy(), lc_mat.copy(), ll_c.copy(), log_num.copy(), log_den.copy())
-            if abs(ll_tot - prev_ll) < 1.0e-4:
-                conv = True
-                break
-            prev_ll = ll_tot
-
-            pi_old = pi_k.copy()
             if k_min_trunc >= 2:
                 inv_pdet = np.exp(np.clip(-log_den, 0.0, 12.0))
-                r_miss_cm = pi_old[0] * g_v * plt_cm * inv_pdet[:, None]
+                r_miss_cm = pk[0] * g_v * plt_cm * inv_pdet[:, None]
                 r_tot = resp.copy()
                 r_tot[:, 0] += r_miss_cm.sum(axis=1)
                 for k in range(1, K):
-                    r_tot[:, k] += pi_old[k] * plt_k[:, k] * inv_pdet
+                    r_tot[:, k] += pk[k] * plt_k[:, k] * inv_pdet
             else:
                 inv_pdet = zeros_v
                 r_miss_cm = None
                 r_tot = resp
-            pi_new = np.clip(r_tot.sum(axis=0), 1.0e-6, None)
-            pi_k = pi_new / pi_new.sum()
-
+            pk_n = np.clip(r_tot.sum(axis=0), 1.0e-6, None)
+            pk_n /= pk_n.sum()
+            al_n, gm_n = al, gm
             if any_amp:
                 rc_m = resp[:, 0:1] * np.exp(np.clip(lc_mat - ll_c[:, None], -700.0, 0.0))
                 if r_miss_cm is not None:
                     rc_m = rc_m + r_miss_cm
+                st_rc = np.zeros((n_st, max_m), dtype=np.float64)
+                np.add.at(st_rc, st_id_v, rc_m)
                 if shared_mult:
-                    st_rc = np.zeros((n_st, max_m), dtype=np.float64)
-                    np.add.at(st_rc, st_id_v, rc_m)
-                    best_q = -1.0e300
-                    best_tau = alpha
-                    for tc in np.linspace(0.05, 0.95, 11):
-                        gt = _make_shared_gamma(tc)
-                        q_v = float(np.sum(st_rc * np.log(np.maximum(gt, 1.0e-12))))
-                        if q_v > best_q:
-                            best_q = q_v
-                            best_tau = tc
-                    alpha = best_tau
+                    al_n = _opt_alpha_gs(st_rc)
+                    gm_n = _make_shared_gamma(al_n)
                 else:
-                    st_rc = np.zeros((n_st, max_m), dtype=np.float64)
-                    np.add.at(st_rc, st_id_v, rc_m)
                     st_rc_p = np.where(valid_m_st, st_rc + 0.5, 0.0)
-                    gamma = st_rc_p / np.maximum(st_rc_p.sum(axis=1, keepdims=True), 1.0e-12)
-
+                    gm_n = st_rc_p / np.maximum(st_rc_p.sum(axis=1, keepdims=True), 1.0e-12)
+            cc_n = cc.copy()
             for k in range(1, K):
-                rk = resp[:, k]
-                num = float(np.sum(rk * alt_f + (pi_old[k] * ek_k[:, k] * inv_pdet if k_min_trunc >= 2 else 0.0)))
+                num = float(np.sum(resp[:, k] * alt_f + (pk[k] * ek_k[:, k] * inv_pdet if k_min_trunc >= 2 else 0.0)))
                 den = float(np.sum(r_tot[:, k] * dp_f * unit_f))
                 if den > 1.0e-6:
-                    ccfs[k] = float(np.clip(num / den, 0.04, 0.95))
+                    cc_n[k] = float(np.clip(num / den, 0.04, 0.95))
+            snap = (cc.tolist(), pk.copy(), resp.copy(), lc_mat.copy(), ll_c.copy(), log_num.copy(), log_den.copy())
+            return ll_tot, pk_n, cc_n, al_n, gm_n, snap
+
+        best_ll = -1.0e300
+        best_snap: tuple[list[float], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        conv = False
+        em_it = 0
+        th0 = _pack(pi_k, ccfs, alpha, gamma)
+        while em_it < max_iter:
+            ll0, pk1, cc1, al1, gm1, sn0 = _em_step(*_unpack(th0))
+            em_it += 1
+            if ll0 >= best_ll:
+                best_ll = ll0
+                best_snap = sn0
+            if em_it >= max_iter:
+                break
+            th1 = _pack(pk1, cc1, al1, gm1)
+            ll1, pk2, cc2, al2, gm2, sn1 = _em_step(pk1, cc1, al1, gm1)
+            em_it += 1
+            if ll1 >= best_ll:
+                best_ll = ll1
+                best_snap = sn1
+            if abs(ll1 - ll0) < 1.0e-4:
+                conv = True
+                break
+            th2 = _pack(pk2, cc2, al2, gm2)
+            r_vec = th1 - th0
+            v_vec = (th2 - th1) - r_vec
+            r2 = float(np.dot(r_vec, r_vec))
+            v2 = float(np.dot(v_vec, v_vec))
+            if v2 > 1.0e-16 and r2 > 1.0e-16 and em_it < max_iter:
+                step = -math.sqrt(r2 / v2)
+                if step > -1.0:
+                    step = -1.0
+                th_s = th0 - 2.0 * step * r_vec + (step * step) * v_vec
+                lls, pks1, ccs1, als1, gms1, sns = _em_step(*_unpack(th_s))
+                em_it += 1
+                if lls >= ll1:
+                    if lls >= best_ll:
+                        best_ll = lls
+                        best_snap = sns
+                    th0 = _pack(pks1, ccs1, als1, gms1)
+                    if abs(lls - ll1) < 1.0e-4 and abs(lls - ll0) < 1.0e-4:
+                        conv = True
+                        break
+                    continue
+            th0 = th2
 
         assert best_snap is not None
-        ccfs, pi_k, resp, lc_mat, ll_c, log_num, log_den = best_snap
+        ccfs_b, pi_k_b, resp, lc_mat, ll_c, log_num, log_den = best_snap
         occam_mult = 0.0
         n_mp = 0
         if any_amp:
@@ -1339,11 +1410,11 @@ def _fit_snv_clones_bic(
                     occam_mult += max(0.0, log_mle - log_dm)
         bic = -2.0 * best_ll + 2 * (K - 1) * math.log(max(V, 2)) + 2.0 * occam_mult
         best_k = np.argmax(resp, axis=1)
-        snv_ccf = np.array([ccfs[int(k)] for k in best_k], dtype=np.float64)
+        snv_ccf = np.array([ccfs_b[int(k)] for k in best_k], dtype=np.float64)
         snv_mult = np.where(best_k == 0, np.argmax(lc_mat, axis=1) + 1, 1).astype(np.int32)
         return {
-            "n_clones": K, "clone_ccfs": [float(c) for c in ccfs],
-            "clone_weights": [float(w) for w in pi_k],
+            "n_clones": K, "clone_ccfs": [float(c) for c in ccfs_b],
+            "clone_weights": [float(w) for w in pi_k_b],
             "snv_ccf": snv_ccf, "snv_mult": snv_mult,
             "bic": float(bic), "ll": float(best_ll), "n_mult_params": int(n_mp),
             "converged": conv, "n_iter": int(em_it),

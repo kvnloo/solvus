@@ -6,3 +6,4 @@ include benchmarks/check_bidirectional_nulls.py
 include docs/c3_v050_float_literals.tsv docs/c3_v050_int_literals.tsv
 include docs/c3_v051_literal_classification.tsv
 include docs/c3_v052_literal_classification.tsv
+include docs/c3_v060_literal_classification.tsv

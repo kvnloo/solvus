@@ -392,7 +392,6 @@ struct ChannelModel {
 
     // 7-component read-level EM mixture weights:
     // [true_mol, seq_err, orient_F1R2, orient_F2R1, end_err, map_err, clip_err]
-    std::array<double, 7> em_pi{};
 
     // Genomic locus priors (log scale handled during scoring)
     double pi_som = 1.5e-6;
@@ -429,7 +428,6 @@ struct ChannelModel {
         eps_del_n = eps_del;
         eps_ins_long = eps_ins;
         eps_del_long = eps_del;
-        em_pi = {0.02, 0.50, 0.08, 0.08, 0.12, 0.12, 0.08};
         lw_som = make_vaf_logw(vaf_alpha, vaf_beta);
     }
 };

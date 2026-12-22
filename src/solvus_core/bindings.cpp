@@ -140,6 +140,13 @@ solvus::ChannelModel channel_from_dict(const py::dict& d) {
     ch.pi_art_end = get_f64(d, "pi_art_end", ch.pi_art_base);
     ch.pi_art_shared = get_f64(d, "pi_art_shared", ch.pi_art_shared);
     ch.pi_art_shared_indel = get_f64(d, "pi_art_shared_indel", ch.pi_art_shared);
+    ch.pi_art_shared_abs = get_f64(d, "pi_art_shared_abs", ch.pi_art_shared_abs);
+    ch.pi_art_shared_abs_indel = get_f64(d, "pi_art_shared_abs_indel", ch.pi_art_shared_abs);
+    get_arr_f64(d, "kappa_sub_tumor", ch.kappa_sub_tumor);
+    ch.str_prior_p = get_f64(d, "str_prior_p", ch.str_prior_p);
+    ch.str_prior_t = get_f64(d, "str_prior_t", ch.str_prior_t);
+    get_arr_f64(d, "end_prior_p", ch.end_prior_p);
+    ch.end_prior_t = get_f64(d, "end_prior_t", ch.end_prior_t);
     return ch;
 }
 
@@ -162,6 +169,13 @@ py::dict channel_to_dict(const solvus::ChannelModel& ch) {
     d["pi_art_end"] = ch.pi_art_end;
     d["pi_art_shared"] = ch.pi_art_shared;
     d["pi_art_shared_indel"] = ch.pi_art_shared_indel;
+    d["pi_art_shared_abs"] = ch.pi_art_shared_abs;
+    d["pi_art_shared_abs_indel"] = ch.pi_art_shared_abs_indel;
+    d["kappa_sub_tumor"] = std::vector<double>(ch.kappa_sub_tumor.begin(), ch.kappa_sub_tumor.end());
+    d["str_prior_p"] = ch.str_prior_p;
+    d["str_prior_t"] = ch.str_prior_t;
+    d["end_prior_p"] = std::vector<double>(ch.end_prior_p.begin(), ch.end_prior_p.end());
+    d["end_prior_t"] = ch.end_prior_t;
     d["rep_snv_kappa"] = std::vector<double>(ch.rep_snv_kappa.begin(), ch.rep_snv_kappa.end());
     d["eps_ins"] = std::vector<double>(ch.eps_ins.begin(), ch.eps_ins.end());
     d["eps_del"] = std::vector<double>(ch.eps_del.begin(), ch.eps_del.end());
@@ -187,7 +201,6 @@ py::dict channel_to_dict(const solvus::ChannelModel& ch) {
     d["end_err_mult"] = std::vector<double>(ch.end_err_mult.begin(), ch.end_err_mult.end());
     d["bq_err_mult"] = std::vector<double>(ch.bq_err_mult.begin(), ch.bq_err_mult.end());
     d["eps_q20"] = ch.eps_q20;
-    d["em_pi"] = std::vector<double>(ch.em_pi.begin(), ch.em_pi.end());
     return d;
 }
 #endif
@@ -623,51 +636,6 @@ PYBIND11_MODULE(_core, m) {
         return out;
     }, py::arg("alt"), py::arg("dp"), py::arg("ps"), py::arg("phase"),
        py::arg("seg_offsets"), py::arg("p_grid"), py::arg("switch_err"), py::arg("conc") = 0.0, py::arg("threads") = 1);
-    m.def("eval_ploidy_grid", [](
-        py::array_t<double, py::array::c_style | py::array::forcecast> seg_lrr,
-        py::array_t<double, py::array::c_style | py::array::forcecast> seg_w,
-        py::array_t<double, py::array::c_style | py::array::forcecast> baf_table,
-        py::array_t<double, py::array::c_style | py::array::forcecast> p_grid,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> states_a,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> states_b,
-        py::array_t<double, py::array::c_style | py::array::forcecast> rho_grid,
-        py::array_t<double, py::array::c_style | py::array::forcecast> psi_grid,
-        double sigma_lrr, double t_df, int threads
-    ) {
-        size_t n_segs = static_cast<size_t>(seg_lrr.size());
-        size_t n_grid = static_cast<size_t>(p_grid.size());
-        size_t n_st = static_cast<size_t>(states_a.size());
-        size_t n_r = static_cast<size_t>(rho_grid.size());
-        size_t n_p = static_cast<size_t>(psi_grid.size());
-        if (static_cast<size_t>(seg_w.size()) != n_segs) {
-            throw py::value_error("seg_w must have the same length as seg_lrr");
-        }
-        if (static_cast<size_t>(states_b.size()) != n_st) {
-            throw py::value_error("states_a and states_b must have equal length");
-        }
-        if (n_segs > 0 && n_st > 0 && n_grid == 0) {
-            throw py::value_error("p_grid must be non-empty");
-        }
-        if (baf_table.ndim() == 2 && (static_cast<size_t>(baf_table.shape(0)) != n_segs || static_cast<size_t>(baf_table.shape(1)) != n_grid)) {
-            throw py::value_error("baf_table shape must equal (len(seg_lrr), len(p_grid))");
-        }
-        if (n_grid > 0 && n_segs > std::numeric_limits<size_t>::max() / n_grid) {
-            throw py::value_error("baf_table dimensions overflow");
-        }
-        if (static_cast<size_t>(baf_table.size()) != n_segs * n_grid) {
-            throw py::value_error("baf_table size must equal len(seg_lrr) * len(p_grid)");
-        }
-        std::vector<double> sc;
-        {
-            py::gil_scoped_release rel;
-            sc = solvus::hmm::eval_ploidy_grid(seg_lrr.data(), seg_w.data(), baf_table.data(), n_segs,
-                                               p_grid.data(), n_grid, states_a.data(), states_b.data(), n_st,
-                                               rho_grid.data(), n_r, psi_grid.data(), n_p, sigma_lrr, t_df, threads);
-        }
-        py::array_t<double> out({static_cast<py::ssize_t>(n_r), static_cast<py::ssize_t>(n_p)});
-        if (!sc.empty()) std::memcpy(out.mutable_data(), sc.data(), sc.size() * sizeof(double));
-        return out;
-    });
     m.def("phased_baf_segments_grid", &py_phased_baf_segments_grid,
           py::arg("seg_offsets"), py::arg("alt"), py::arg("dp"), py::arg("ps"),
           py::arg("phase"), py::arg("p_grid"), py::arg("switch_err"),

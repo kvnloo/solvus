@@ -270,7 +270,7 @@ def _scan_somatic_pysam(
         "eps_f1r2": [5e-4] * 12, "eps_f2r1": [5e-4] * 12, "kappa_sub": [800.0] * 12,
         "eps_n": [5e-4] * 12, "kappa_n": [800.0] * 12, "eps_ss": 0.002, "eps_dup": 1e-6,
         "tin_fraction": 0.0, "pi_som": 1.5e-6, "pi_som_indel": 1.5e-6, "has_umi": False, "duplex_detected": False,
-        "bg_f1r2": 0.5, "bg_fwd": 0.5, "em_pi": [0.02, 0.50, 0.08, 0.08, 0.12, 0.12, 0.08],
+        "bg_f1r2": 0.5, "bg_fwd": 0.5,
     }
     calls: list[tuple] = []
     het_seg: list[int] = []
@@ -926,8 +926,6 @@ def call_somatic(
     atomic_write_bytes(out_p / "segments.tsv", ("\n".join(seg_lines) + "\n").encode("utf-8"))
 
     # summary.json (strict RFC 8259)
-    ch_names = ["true_mol", "seq_err", "orient_f1r2", "orient_f2r1", "end_err", "map_err", "clip_err"]
-    em_pi = ch_info.get("em_pi", [0.0] * 7)
     channel_summary = {
         "mean_eps_f1r2": round(float(np.mean(ch_info.get("eps_f1r2", [5e-4]))), 6),
         "mean_eps_f2r1": round(float(np.mean(ch_info.get("eps_f2r1", [5e-4]))), 6),
@@ -958,7 +956,6 @@ def call_somatic(
         "bq_err_mult": [round(float(x), 3) for x in ch_info.get("bq_err_mult", [1.0, 1.0, 1.0])],
         "eps_q20": float(f"{float(ch_info.get('eps_q20', 0.004)):.3e}"),
         "callable_bp": int(scan.get("callable_bp", 0)),
-        "em_channel_weights": {nm: round(float(em_pi[i]), 5) for i, nm in enumerate(ch_names) if i < len(em_pi)},
     }
     from . import __version__
     summary: dict[str, Any] = {

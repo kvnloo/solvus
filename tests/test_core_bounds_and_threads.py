@@ -77,24 +77,6 @@ def test_precompute_baf_table_and_eval_ploidy_grid_bounds():
     with pytest.raises(ValueError, match="both be provided"):
         _core.precompute_baf_table(alt, dp, ps, None, np.array([0, 3], dtype=np.int64), pgrid, 0.01, 0.0, 1)
 
-    lrr = np.array([0.0, 0.2], dtype=np.float64)
-    w = np.array([10.0, 10.0], dtype=np.float64)
-    st_a = np.array([1, 2], dtype=np.int32)
-    st_b = np.array([1, 1], dtype=np.int32)
-    rgrid = np.array([0.5], dtype=np.float64)
-    psigrid = np.array([2.0], dtype=np.float64)
-    tab = np.zeros((2, 3), dtype=np.float64)
-
-    with pytest.raises(ValueError, match="seg_w"):
-        _core.eval_ploidy_grid(lrr, np.array([10.0]), tab, pgrid, st_a, st_b, rgrid, psigrid, 0.1, 4.0, 1)
-    with pytest.raises(ValueError, match="states_a and states_b"):
-        _core.eval_ploidy_grid(lrr, w, tab, pgrid, st_a, np.array([1], dtype=np.int32), rgrid, psigrid, 0.1, 4.0, 1)
-    with pytest.raises(ValueError, match="p_grid must be non-empty"):
-        _core.eval_ploidy_grid(lrr, w, np.zeros((2, 0)), np.array([], dtype=np.float64), st_a, st_b, rgrid, psigrid, 0.1, 4.0, 1)
-    with pytest.raises(ValueError, match="baf_table shape"):
-        _core.eval_ploidy_grid(lrr, w, np.zeros((3, 2)), pgrid, st_a, st_b, rgrid, psigrid, 0.1, 4.0, 1)
-    with pytest.raises(ValueError, match="baf_table size"):
-        _core.eval_ploidy_grid(lrr, w, np.zeros(5, dtype=np.float64), pgrid, st_a, st_b, rgrid, psigrid, 0.1, 4.0, 1)
 
 
 def test_ploidy_segment_loglik_rejects_mismatched_baf_counts():
@@ -116,9 +98,6 @@ def test_ploidy_hmm_thread_clamping_parity_smoke():
     psigrid = np.array([2.0, 3.0], dtype=np.float64)
 
     t1 = _core.precompute_baf_table(alt, dp, None, None, offs, pgrid, 0.01, 0.0, 1)
-    s1 = _core.eval_ploidy_grid(lrr, w, t1, pgrid, st_a, st_b, rgrid, psigrid, 0.1, 4.0, 1)
     for th in (0, -4, 4, 10000):
         tx = _core.precompute_baf_table(alt, dp, None, None, offs, pgrid, 0.01, 0.0, th)
-        sx = _core.eval_ploidy_grid(lrr, w, tx, pgrid, st_a, st_b, rgrid, psigrid, 0.1, 4.0, th)
         assert np.allclose(tx, t1, rtol=1e-12, atol=1e-12)
-        assert np.allclose(sx, s1, rtol=1e-12, atol=1e-12)

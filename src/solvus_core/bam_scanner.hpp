@@ -3646,7 +3646,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         const double rho_raw = (s_obs - dm * one_m_p2) / std::max(1.0, one_m_p2 * (dn - dm));
         const double w_site = dm / (dm + 5.0);
         const double rho_e = w_site * std::max(0.0, rho_raw) + (1.0 - w_site) * 0.2;
-        ch.end_prior_t = (rho_e > 0.2) ? std::max(0.05, (1.0 - rho_e) / rho_e) : 4.0;
+        ch.end_prior_t = (rho_e > 1e-6) ? std::max(0.05, (1.0 - rho_e) / rho_e) : 1e6;
     }
 
     // Exact 2-component (Right-Truncated Beta-Binomial + pi_germ * Bin(n, 0.5)) MAP on k=0..3
@@ -4498,59 +4498,6 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         ch.eps_dup = std::clamp((ch.eps_ss * ch.eps_ss) / 3.0, 1e-7, 1e-3);
     }
 
-    // Closed-form Dirichlet-Multinomial EM over the 7 read-level latent mismatch channels
-    // [true_mol, seq_err, orient_F1R2, orient_F2R1, end_err, map_err, clip_err]
-    // Feature bits: 0:f1r2, 1:end_near, 2:clip_near, 3:mq_low, 4:bq_low, 5:nm_high
-    double ref_tot = 1.0;
-    double ref_p[6] = {0.5, 0.08, 0.03, 0.02, 0.02, 0.01};
-    {
-        uint64_t rt = 0;
-        uint64_t rc[6] = {0};
-        for (int m = 0; m < 64; ++m) {
-            rt += st.ref_feat_hist[m];
-            for (int f = 0; f < 6; ++f) if (m & (1 << f)) rc[f] += st.ref_feat_hist[m];
-        }
-        if (rt > 0) {
-            ref_tot = static_cast<double>(rt);
-            for (int f = 0; f < 6; ++f) {
-                ref_p[f] = std::clamp((static_cast<double>(rc[f]) + 1.0) / (ref_tot + 2.0), 0.005, 0.995);
-            }
-        }
-    }
-    // Emission probabilities P(bit_f = 1 | z = k) for k=0..6
-    double em_p[7][6] = {
-        {ref_p[0], ref_p[1], ref_p[2], ref_p[3], ref_p[4], ref_p[5]}, // true_mol
-        {ref_p[0], ref_p[1], ref_p[2], ref_p[3], std::max(0.50, ref_p[4]), ref_p[5]}, // seq_err
-        {0.94,     ref_p[1], ref_p[2], ref_p[3], ref_p[4], ref_p[5]}, // orient_F1R2
-        {0.06,     ref_p[1], ref_p[2], ref_p[3], ref_p[4], ref_p[5]}, // orient_F2R1
-        {ref_p[0], 0.88,     ref_p[2], ref_p[3], ref_p[4], ref_p[5]}, // end_err
-        {ref_p[0], ref_p[1], ref_p[2], 0.70,     ref_p[4], 0.65},     // map_err (MQ + NM)
-        {ref_p[0], ref_p[1], 0.88,     ref_p[3], ref_p[4], ref_p[5]}, // clip_err
-    };
-    const double dir_alpha[7] = {1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    std::array<double, 7> pi = {0.05, 0.35, 0.12, 0.12, 0.12, 0.14, 0.10};
-    for (int it = 0; it < 20; ++it) {
-        std::array<double, 7> acc{};
-        for (int k = 0; k < 7; ++k) acc[k] = dir_alpha[k];
-        for (int m = 0; m < 64; ++m) {
-            if (st.mm_feat_hist[m] == 0) continue;
-            double cnt = static_cast<double>(st.mm_feat_hist[m]);
-            double lp[7];
-            for (int k = 0; k < 7; ++k) {
-                double s = std::log(std::max(1e-9, pi[k]));
-                for (int f = 0; f < 6; ++f) {
-                    s += (m & (1 << f)) ? std::log(em_p[k][f]) : std::log1p(-em_p[k][f]);
-                }
-                lp[k] = s;
-            }
-            double lz = logsumexp_arr(lp, 7);
-            for (int k = 0; k < 7; ++k) acc[k] += cnt * std::exp(lp[k] - lz);
-        }
-        double tot = 0.0;
-        for (int k = 0; k < 7; ++k) tot += acc[k];
-        for (int k = 0; k < 7; ++k) pi[k] = acc[k] / tot;
-    }
-    ch.em_pi = pi;
     return ch;
 }
 
