@@ -2243,6 +2243,23 @@ struct ThreadHandles {
     }
 };
 
+// Reference span [first, second) of a proper pair that calibration counts from the mate instead of from this read.
+// Overlapping mates split the template at its midpoint, so each base is counted once, from the mate whose 5' end is
+// nearer; the centre base of an odd-length template is equidistant and is left out. Uses strand and template geometry only.
+inline std::pair<int64_t, int64_t> mate_owned_span(const bam1_t* b) noexcept {
+    const auto& c = b->core;
+    if (!(c.flag & BAM_FPROPER_PAIR) || c.mtid != c.tid) return {-1, -1};
+    const bool rev = (c.flag & BAM_FREVERSE) != 0, mate_rev = (c.flag & BAM_FMREVERSE) != 0;
+    const bool lower_half = (rev != mate_rev) ? !rev : (c.pos < c.mpos);
+    const int64_t tlen = c.isize != 0 ? std::abs(static_cast<int64_t>(c.isize))
+                                      : (std::abs(c.pos - c.mpos) + c.l_qseq);
+    const int64_t start = lower_half ? c.pos : c.mpos;
+    const int64_t mate_e = c.mpos + c.l_qseq;
+    const int64_t ov_s = lower_half ? std::max<int64_t>(c.mpos, start + tlen / 2) : c.mpos;
+    const int64_t ov_e = lower_half ? mate_e : std::min(mate_e, start + (tlen + 1) / 2);
+    return (ov_s < ov_e) ? std::pair<int64_t, int64_t>{ov_s, ov_e} : std::pair<int64_t, int64_t>{-1, -1};
+}
+
 // Streaming single-pass calibration accumulator shared by calibrate_chunk and fused process_chunk.
 struct ChunkCalState {
     ThreadScratch* sc = nullptr;
@@ -2614,8 +2631,7 @@ struct ChunkCalState {
             qh64 = qh.h1 ^ qh.h2;
             has_qh64 = true;
         }
-        int64_t ov_s = -1, ov_e = -1;
-        if ((fl & BAM_FREAD2) && (fl & BAM_FPROPER_PAIR) && b->core.mtid == b->core.tid) { ov_s = b->core.mpos; ov_e = ov_s + qlen; }
+        const auto [ov_s, ov_e] = mate_owned_span(b);
         const bool has_ov = (ov_s >= 0 && rtmp > ov_s && rstart < ov_e);
         const bool has_sc = (sc_left >= 0 || sc_right >= 0);
         const uint8_t base_mask = static_cast<uint8_t>((f1r2 ? 1u : 0u) | (mq < 15 ? 8u : 0u));
@@ -2638,9 +2654,9 @@ struct ChunkCalState {
             const int bq = has_qual ? ((qual[qidx] == 0xff) ? 0 : static_cast<int>(qual[qidx])) : 0;
             CalTumorSlot& s = ring[static_cast<std::size_t>(off) & t_rmask];
             if (s.cnt[qb] < 65535) ++s.cnt[qb];
-            const bool is_r2_ov = has_ov && (g >= ov_s && g < ov_e);
+            const bool mate_owned = has_ov && (g >= ov_s && g < ov_e);
             const int ed = (qidx < qm1 - qidx) ? qidx : (qm1 - qidx);
-            if (!is_r2_ov) {
+            if (!mate_owned) {
                 if (bq >= 8 && mq1) s_out.t_cov_dpsum += 1;
                 const int qeff = (bq < mq) ? bq : mq;
                 if (qeff >= 30) {
@@ -2783,6 +2799,15 @@ struct ChunkCalState {
                                     k += 4; continue;
                                 }
                             }
+                            if (k + 4 <= k_lim_end && has_ov && g >= ov_s && g + 4 <= ov_e && qual4_ge<20>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                const int64_t o = g - start0;
+                                ++ring[static_cast<std::size_t>(o) & t_rmask].d_ov_cnt;
+                                --ring[static_cast<std::size_t>(o + 4) & t_rmask].d_ov_cnt;
+                                fast_ov_bases += 4;
+                                const int64_t g64 = (g + 63) & ~int64_t(63);
+                                if (g64 < g + 4) { const int32_t q64 = qidx + static_cast<int32_t>(g64 - g); emit_g64(g64, g64 + 1, (std::min(q64, qm1 - q64) <= 5) ? 2u : 0u); }
+                                k += 4; continue;
+                            }
                             do_scalar(g, qidx); ++k;
                         }
                     };
@@ -2827,46 +2852,66 @@ struct ChunkCalState {
                                 }
                             }
                         };
-                        auto try8 = [&](int64_t g, int32_t qidx, uint64_t qw) -> bool {
-                            if ((!has_ov || g + 8 <= ov_s || g >= ov_e) && qual8_ge<30>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                                close_ov(g - start0); handle_q8(g, qidx, qw); fast_bases += 8; emit_g64(g, g + 8, 0u); return true;
-                            }
-                            if (has_ov && g >= ov_s && g + 8 <= ov_e && qual8_ge<20>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                                close_run(g - start0); if (ov_run_s < 0) { ov_run_s = g - start0; } fast_ov_bases += 8; emit_g64(g, g + 8, 0u); return true;
-                            }
-                            return false;
-                        };
-                        while (k + 16 <= k_int_e) {
-                            const int32_t qidx = qp + static_cast<int32_t>(k);
-                            const int64_t g = rp + k;
-                            const uint64_t qw0 = load_u64_unaligned(qual + qidx);
-                            const uint64_t qw1 = load_u64_unaligned(qual + qidx + 8);
-                            if ((!has_ov || g + 16 <= ov_s || g >= ov_e) && qual8_ge<30>(qw0) && qual8_ge<30>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                                close_ov(g - start0); handle_q8(g, qidx, qw0); handle_q8(g + 8, qidx + 8, qw1); fast_bases += 16; emit_g64(g, g + 16, 0u); k += 16; continue;
-                            }
-                            if (has_ov && g >= ov_s && g + 16 <= ov_e && qual8_ge<20>(qw0) && qual8_ge<20>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                                close_run(g - start0); if (ov_run_s < 0) { ov_run_s = g - start0; } fast_ov_bases += 16; emit_g64(g, g + 16, 0u); k += 16; continue;
-                            }
-                            if (!try8(g, qidx, qw0)) { close_run(g - start0); close_ov(g - start0); for (int j = 0; j < 8; ++j) do_scalar(g + j, qidx + j); }
-                            if (!try8(g + 8, qidx + 8, qw1)) { close_run(g + 8 - start0); close_ov(g + 8 - start0); for (int j = 8; j < 16; ++j) do_scalar(g + j, qidx + j); }
-                            k += 16;
-                        }
-                        if (k + 8 <= k_int_e) { const int32_t qidx = qp + static_cast<int32_t>(k); if (try8(rp + k, qidx, load_u64_unaligned(qual + qidx))) k += 8; }
-                        if (k + 4 <= k_int_e) {
-                            const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
-                            if ((!has_ov || g + 4 <= ov_s || g >= ov_e) && qual4_ge<30>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                                close_ov(g - start0);
-                                const int64_t off = g - start0;
-                                for (int j = 0; j < 4; ++j) {
-                                    const uint8_t q = qual[qidx + j];
-                                    int bj = (q >= 40) ? 2 : ((q >= 35) ? 1 : 0);
-                                    if (bj > max_bt_idx) bj = max_bt_idx;
-                                    if (bj != run_bt) { close_run(off + j); run_bt = bj; run_off_s = off + j; }
+                        auto scan_int_sub = [&]<bool IsOv>(int64_t lim) {
+                            while (k < lim && ((qp + k) & 1)) { do_scalar(rp + k, qp + static_cast<int32_t>(k)); ++k; }
+                            auto try8 = [&](int64_t g, int32_t qidx, uint64_t qw) -> bool {
+                                if constexpr (!IsOv) {
+                                    if (qual8_ge<30>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                        handle_q8(g, qidx, qw); fast_bases += 8; emit_g64(g, g + 8, 0u); return true;
+                                    }
+                                } else if (qual8_ge<20>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                    if (ov_run_s < 0) ov_run_s = g - start0;
+                                    fast_ov_bases += 8; emit_g64(g, g + 8, 0u); return true;
                                 }
-                                fast_bases += 4; emit_g64(g, g + 4, 0u); k += 4;
+                                return false;
+                            };
+                            while (k + 16 <= lim) {
+                                const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
+                                const uint64_t qw0 = load_u64_unaligned(qual + qidx);
+                                const uint64_t qw1 = load_u64_unaligned(qual + qidx + 8);
+                                if constexpr (!IsOv) {
+                                    if (qual8_ge<30>(qw0) && qual8_ge<30>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                        handle_q8(g, qidx, qw0); handle_q8(g + 8, qidx + 8, qw1); fast_bases += 16; emit_g64(g, g + 16, 0u); k += 16; continue;
+                                    }
+                                } else if (qual8_ge<20>(qw0) && qual8_ge<20>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                    if (ov_run_s < 0) ov_run_s = g - start0;
+                                    fast_ov_bases += 16; emit_g64(g, g + 16, 0u); k += 16; continue;
+                                }
+                                if (!try8(g, qidx, qw0)) { if constexpr (!IsOv) close_run(g - start0); else close_ov(g - start0); for (int j = 0; j < 8; ++j) do_scalar(g + j, qidx + j); }
+                                if (!try8(g + 8, qidx + 8, qw1)) { if constexpr (!IsOv) close_run(g + 8 - start0); else close_ov(g + 8 - start0); for (int j = 8; j < 16; ++j) do_scalar(g + j, qidx + j); }
+                                k += 16;
                             }
+                            if (k + 8 <= lim) { const int32_t qidx = qp + static_cast<int32_t>(k); if (try8(rp + k, qidx, load_u64_unaligned(qual + qidx))) k += 8; }
+                            if (k + 4 <= lim) {
+                                const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
+                                if constexpr (!IsOv) {
+                                    if (qual4_ge<30>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                        const int64_t off = g - start0;
+                                        for (int j = 0; j < 4; ++j) {
+                                            const uint8_t q = qual[qidx + j];
+                                            int bj = (q >= 40) ? 2 : ((q >= 35) ? 1 : 0);
+                                            if (bj > max_bt_idx) bj = max_bt_idx;
+                                            if (bj != run_bt) { close_run(off + j); run_bt = bj; run_off_s = off + j; }
+                                        }
+                                        fast_bases += 4; emit_g64(g, g + 4, 0u); k += 4;
+                                    }
+                                } else if (qual4_ge<20>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                    if (ov_run_s < 0) ov_run_s = g - start0;
+                                    fast_ov_bases += 4; emit_g64(g, g + 4, 0u); k += 4;
+                                }
+                            }
+                            if constexpr (!IsOv) close_run(rp + k - start0); else close_ov(rp + k - start0);
+                            while (k < lim) { do_scalar(rp + k, qp + static_cast<int32_t>(k)); ++k; }
+                        };
+                        if (!has_ov) {
+                            scan_int_sub.template operator()<false>(k_int_e);
+                        } else {
+                            const int64_t k_ov_s = std::clamp<int64_t>(ov_s - rp, k, k_int_e);
+                            const int64_t k_ov_e = std::clamp<int64_t>(ov_e - rp, k_ov_s, k_int_e);
+                            if (k < k_ov_s) scan_int_sub.template operator()<false>(k_ov_s);
+                            if (k < k_ov_e) scan_int_sub.template operator()<true>(k_ov_e);
+                            if (k < k_int_e) scan_int_sub.template operator()<false>(k_int_e);
                         }
-                        close_run(rp + k - start0); close_ov(rp + k - start0);
                     }
                     if (qlen >= 24 && k < k_e) {
                         const int64_t k_t0 = std::min(k_e, static_cast<int64_t>(qlen - 12 - qp));
@@ -3074,8 +3119,7 @@ struct ChunkCalState {
             if (flush_lim > n_flush) flush_n_to(flush_lim);
             grow_n_ring(off_e);
         }
-        int64_t ov_s = -1, ov_e = -1;
-        if ((fl & BAM_FREAD2) && (fl & BAM_FPROPER_PAIR) && b->core.mtid == b->core.tid) { ov_s = b->core.mpos; ov_e = ov_s + qlen; }
+        const auto [ov_s, ov_e] = mate_owned_span(b);
         const bool has_ov = (ov_s >= 0 && rend > ov_s && rstart < ov_e);
         const uint8_t* __restrict__ seq = bam_get_seq(b);
         const uint8_t* __restrict__ qual = bam_get_qual(b);
@@ -3121,38 +3165,62 @@ struct ChunkCalState {
                     auto close_no = [&](int64_t oe) {
                         if (ov_s_run >= 0) { ++ring[static_cast<std::size_t>(ov_s_run) & n_rmask].d_ov_cnt; --ring[static_cast<std::size_t>(oe) & n_rmask].d_ov_cnt; ov_s_run = -1; }
                     };
-                    auto try_n8 = [&](int64_t g, int32_t qidx, uint64_t qw) -> bool {
-                        if ((!has_ov || g + 8 <= ov_s || g >= ov_e) && qual8_ge<30>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                            close_no(g - start0); if (run_s < 0) { run_s = g - start0; } return true;
+                    auto scan_n_sub = [&]<bool IsOv>(int64_t lim) {
+                        while (k < lim && ((qp + k) & 1)) { do_n_scalar(rp + k, qp + static_cast<int32_t>(k)); ++k; }
+                        auto try_n8 = [&](int64_t g, int32_t qidx, uint64_t qw) -> bool {
+                            if constexpr (!IsOv) {
+                                if (qual8_ge<30>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                    if (run_s < 0) run_s = g - start0;
+                                    return true;
+                                }
+                            } else if (qual8_ge<20>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                if (ov_s_run < 0) ov_s_run = g - start0;
+                                return true;
+                            }
+                            return false;
+                        };
+                        while (k + 16 <= lim) {
+                            const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
+                            const uint64_t qw0 = load_u64_unaligned(qual + qidx);
+                            const uint64_t qw1 = load_u64_unaligned(qual + qidx + 8);
+                            if constexpr (!IsOv) {
+                                if (qual8_ge<30>(qw0) && qual8_ge<30>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                    if (run_s < 0) run_s = g - start0;
+                                    k += 16; continue;
+                                }
+                            } else if (qual8_ge<20>(qw0) && qual8_ge<20>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                if (ov_s_run < 0) ov_s_run = g - start0;
+                                k += 16; continue;
+                            }
+                            if (!try_n8(g, qidx, qw0)) { if constexpr (!IsOv) close_nr(g - start0); else close_no(g - start0); for (int j = 0; j < 8; ++j) do_n_scalar(g + j, qidx + j); }
+                            if (!try_n8(g + 8, qidx + 8, qw1)) { if constexpr (!IsOv) close_nr(g + 8 - start0); else close_no(g + 8 - start0); for (int j = 8; j < 16; ++j) do_n_scalar(g + j, qidx + j); }
+                            k += 16;
                         }
-                        if (has_ov && g >= ov_s && g + 8 <= ov_e && qual8_ge<20>(qw) && match8_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                            close_nr(g - start0); if (ov_s_run < 0) { ov_s_run = g - start0; } return true;
+                        if (k + 8 <= lim) { const int32_t qidx = qp + static_cast<int32_t>(k); if (try_n8(rp + k, qidx, load_u64_unaligned(qual + qidx))) k += 8; }
+                        if (k + 4 <= lim) {
+                            const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
+                            if constexpr (!IsOv) {
+                                if (qual4_ge<30>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                    if (run_s < 0) run_s = g - start0;
+                                    k += 4;
+                                }
+                            } else if (qual4_ge<20>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
+                                if (ov_s_run < 0) ov_s_run = g - start0;
+                                k += 4;
+                            }
                         }
-                        return false;
+                        if constexpr (!IsOv) close_nr(rp + k - start0); else close_no(rp + k - start0);
+                        while (k < lim) { do_n_scalar(rp + k, qp + static_cast<int32_t>(k)); ++k; }
                     };
-                    while (k + 16 <= k_lim_s) {
-                        const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
-                        const uint64_t qw0 = load_u64_unaligned(qual + qidx);
-                        const uint64_t qw1 = load_u64_unaligned(qual + qidx + 8);
-                        if ((!has_ov || g + 16 <= ov_s || g >= ov_e) && qual8_ge<30>(qw0) && qual8_ge<30>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                            close_no(g - start0); if (run_s < 0) { run_s = g - start0; } k += 16; continue;
-                        }
-                        if (has_ov && g >= ov_s && g + 16 <= ov_e && qual8_ge<20>(qw0) && qual8_ge<20>(qw1) && match16_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                            close_nr(g - start0); if (ov_s_run < 0) { ov_s_run = g - start0; } k += 16; continue;
-                        }
-                        if (!try_n8(g, qidx, qw0)) { close_nr(g - start0); close_no(g - start0); for (int j = 0; j < 8; ++j) do_n_scalar(g + j, qidx + j); }
-                        if (!try_n8(g + 8, qidx + 8, qw1)) { close_nr(g + 8 - start0); close_no(g + 8 - start0); for (int j = 8; j < 16; ++j) do_n_scalar(g + j, qidx + j); }
-                        k += 16;
+                    if (!has_ov) {
+                        scan_n_sub.template operator()<false>(k_lim_s);
+                    } else {
+                        const int64_t k_ov_s = std::clamp<int64_t>(ov_s - rp, k, k_lim_s);
+                        const int64_t k_ov_e = std::clamp<int64_t>(ov_e - rp, k_ov_s, k_lim_s);
+                        if (k < k_ov_s) scan_n_sub.template operator()<false>(k_ov_s);
+                        if (k < k_ov_e) scan_n_sub.template operator()<true>(k_ov_e);
+                        if (k < k_lim_s) scan_n_sub.template operator()<false>(k_lim_s);
                     }
-                    if (k + 8 <= k_lim_s) { const int32_t qidx = qp + static_cast<int32_t>(k); if (try_n8(rp + k, qidx, load_u64_unaligned(qual + qidx))) k += 8; }
-                    if (k + 4 <= k_lim_s) {
-                        const int32_t qidx = qp + static_cast<int32_t>(k); const int64_t g = rp + k;
-                        if ((!has_ov || g + 4 <= ov_s || g >= ov_e) && qual4_ge<30>(qual + qidx) && match4_exact_acgt(seq, qidx, ref_p0, ref_p1, g - rs0)) {
-                            close_no(g - start0); if (run_s < 0) { run_s = g - start0; } k += 4;
-                        }
-                    }
-                    close_nr(rp + k - start0); close_no(rp + k - start0);
-                    while (k < k_lim_s) { do_n_scalar(rp + k, qp + static_cast<int32_t>(k)); ++k; }
                 };
                 if (nmq30_q && k_e - k_s >= 4) {
                     const int64_t k_int_s = std::clamp<int64_t>(12 - qp, k_s, k_e);
