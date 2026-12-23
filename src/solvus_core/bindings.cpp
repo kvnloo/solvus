@@ -94,6 +94,8 @@ solvus::LocusCounts counts_from_dict(const py::dict& d) {
     c.n_dp = get_i32(d, "n_dp", 0);
     c.n_alt = get_i32(d, "n_alt", 0);
     c.n_nearby_indel = get_i32(d, "n_nearby_indel", 0);
+    c.n_ref_fwd = get_i32(d, "n_ref_fwd", 0);
+    c.n_ref_rev = get_i32(d, "n_ref_rev", 0);
     return c;
 }
 

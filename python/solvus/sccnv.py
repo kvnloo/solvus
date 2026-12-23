@@ -367,7 +367,7 @@ def call_sc_cnv(
     vr = Xr_n.var(axis=0)
     vq = Xq_n.var(axis=0)
 
-    keep = (mr > 0.1) & (mq_bulk > 0.1) & np.isfinite(mr) & np.isfinite(mq_bulk)
+    keep = ((mr > 0.1) | (mq_bulk > 0.1)) & np.isfinite(mr) & np.isfinite(mq_bulk)
     if int(keep.sum()) < 200:
         keep = ((mr > 0.02) | (mq_bulk > 0.02)) & np.isfinite(mr) & np.isfinite(mq_bulk)
 
@@ -523,7 +523,17 @@ def call_sc_cnv(
     if len(expr_chroms) >= 4:
         mus = np.array([mu_map[c] for c in expr_chroms], dtype=np.float64)
         vs = np.array([var_map[c] for c in expr_chroms], dtype=np.float64)
-        log_bf_expr, p_h1_expr, p_chr, mc_bma, tau_bma = _fit_bayesian_ard(mus, vs, tau0_prior_sd=max(float(np.median(np.sqrt(vs))), _TAU0_PRIOR_MIN_SD))
+        lfc_bulk = np.log2((mq_bulk + pseudo) / (mr + pseudo))
+        bulk_ses = []
+        for ch in expr_chroms:
+            idx = chr_gene_idx[ch]
+            if idx.size >= 15:
+                vb = lfc_bulk[idx]
+                mb_ = float(np.median(vb))
+                mad_b = max(float(np.median(np.abs(vb - mb_))) * 1.4826022185076024, 0.05)
+                bulk_ses.append(mad_b / math.sqrt(float(idx.size)))
+        se_bulk_med = float(np.median(bulk_ses)) if bulk_ses else float(np.median(np.sqrt(vs)))
+        log_bf_expr, p_h1_expr, p_chr, mc_bma, tau_bma = _fit_bayesian_ard(mus, vs, tau0_prior_sd=max(se_bulk_med, _TAU0_PRIOR_MIN_SD))
         se_final = np.sqrt(vs + tau_bma ** 2)
         for i, ch in enumerate(expr_chroms):
             mu_map[ch] = float(mc_bma[i])

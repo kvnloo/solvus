@@ -1149,15 +1149,16 @@ struct CalStats {
     std::array<uint64_t, 12> n_err_tot{};
     // Log-spaced depth histogram bins over [25, 1000] for right-truncated Beta-Binomial fitting.
     static constexpr int kRtbbBins = 24;
-    std::array<std::array<uint64_t, 4>, kRtbbBins> n_rtbb_hist{};
-    std::array<uint64_t, kRtbbBins> n_rtbb_dpsum{};
-    std::array<uint64_t, kRtbbBins> n_rtbb_sites{};
+    static constexpr int kRtbbSnvBins = 30;
+    std::array<std::array<uint64_t, 4>, kRtbbSnvBins> n_rtbb_hist{};
+    std::array<uint64_t, kRtbbSnvBins> n_rtbb_dpsum{};
+    std::array<uint64_t, kRtbbSnvBins> n_rtbb_sites{};
     // Normal-only RT-BB histograms for repeat-bin SNVs (bins 1..3) and indels (bins 0..3).
     std::array<std::array<std::array<uint64_t, 4>, kRtbbBins>, 3> n_rtbb_rsnv_hist{};
     std::array<std::array<uint64_t, kRtbbBins>, 3> n_rtbb_rsnv_dpsum{};
     std::array<std::array<uint64_t, kRtbbBins>, 3> n_rtbb_rsnv_sites{};
     static constexpr int kRtbbIndK = 6;
-    std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins> t_rtbb_snv_hist{};
+    std::array<std::array<uint64_t, kRtbbIndK>, kRtbbSnvBins> t_rtbb_snv_hist{};
     std::array<std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins>, 3> t_rtbb_rsnv_hist{};
     std::array<std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins>, 4> n_rtbb_ins_hist{};
     std::array<std::array<std::array<uint64_t, kRtbbIndK>, kRtbbBins>, 4> n_rtbb_del_hist{};
@@ -1232,11 +1233,13 @@ struct CalStats {
             ed_tot[i] += o.ed_tot[i];
             ed_err[i] += o.ed_err[i];
         }
-        for (int bi = 0; bi < kRtbbBins; ++bi) {
+        for (int bi = 0; bi < kRtbbSnvBins; ++bi) {
             n_rtbb_dpsum[bi] += o.n_rtbb_dpsum[bi];
             n_rtbb_sites[bi] += o.n_rtbb_sites[bi];
             for (int k = 0; k < 4; ++k) n_rtbb_hist[bi][k] += o.n_rtbb_hist[bi][k];
             for (int k = 0; k < kRtbbIndK; ++k) t_rtbb_snv_hist[bi][k] += o.t_rtbb_snv_hist[bi][k];
+        }
+        for (int bi = 0; bi < kRtbbBins; ++bi) {
             for (int rb = 0; rb < 3; ++rb) {
                 n_rtbb_rsnv_dpsum[rb][bi] += o.n_rtbb_rsnv_dpsum[rb][bi];
                 n_rtbb_rsnv_sites[rb][bi] += o.n_rtbb_rsnv_sites[rb][bi];
@@ -2334,11 +2337,15 @@ struct ChunkCalState {
     static inline const std::array<uint8_t, 1001>& rtbb_snv_lut() noexcept {
         static const auto t = []() {
             std::array<uint8_t, 1001> out{};
-            const double log25 = std::log(25.0), log_span = std::log(1000.0) - log25;
+            const double log8 = std::log(8.0), log25 = std::log(25.0), log_span = std::log(1000.0) - log25;
+            for (int d = 8; d < 25; ++d) {
+                out[static_cast<std::size_t>(d)] = static_cast<uint8_t>(
+                    std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log8) / (log25 - log8)) * 6), 0, 5));
+            }
             for (int d = 25; d <= 1000; ++d) {
                 out[static_cast<std::size_t>(d)] = static_cast<uint8_t>(
-                    std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log25) / log_span) * CalStats::kRtbbBins),
-                               0, CalStats::kRtbbBins - 1));
+                    6 + std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log25) / log_span) * CalStats::kRtbbBins),
+                                   0, CalStats::kRtbbBins - 1));
             }
             return out;
         }();
@@ -2462,7 +2469,7 @@ struct ChunkCalState {
                 }
                 if (collect_t_rtbb) {
                     const std::size_t u = static_cast<std::size_t>(t_flush);
-                    if (dp >= 25u && dp <= 1000u) {
+                    if (dp >= 8u && dp <= 1000u) {
                         const int rbin_cached = static_cast<int>(rb1_p[u]);
                         const int bi = static_cast<int>(rtbb_snv_lut()[dp]);
                         if (rbin_cached == 0) {
@@ -2474,13 +2481,15 @@ struct ChunkCalState {
                                 if (ka < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.t_rtbb_snv_hist[bi][ka] += 1;
                             }
                         } else {
-                            const int ridx = rbin_cached - 1;
-                            s_out.n_rtbb_rsnv_dpsum[ridx][bi] += dp;
-                            s_out.n_rtbb_rsnv_sites[ridx][bi] += 1;
-                            for (int a = 0; a < 4; ++a) {
-                                if (a == rb) continue;
-                                const uint32_t ka = static_cast<uint32_t>(s.f1[a]) + static_cast<uint32_t>(s.f2[a]);
-                                if (ka < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.t_rtbb_rsnv_hist[ridx][bi][ka] += 1;
+                            if (bi >= 6) {
+                                const int ridx = rbin_cached - 1, rbi = bi - 6;
+                                s_out.n_rtbb_rsnv_dpsum[ridx][rbi] += dp;
+                                s_out.n_rtbb_rsnv_sites[ridx][rbi] += 1;
+                                for (int a = 0; a < 4; ++a) {
+                                    if (a == rb) continue;
+                                    const uint32_t ka = static_cast<uint32_t>(s.f1[a]) + static_cast<uint32_t>(s.f2[a]);
+                                    if (ka < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.t_rtbb_rsnv_hist[ridx][rbi][ka] += 1;
+                                }
                             }
                         }
                     }
@@ -2970,8 +2979,9 @@ struct ChunkCalState {
         if (target > L) target = L;
         static const auto kBiSnv = []() {
             std::array<uint8_t, 1001> t{};
-            const double log25 = std::log(25.0), log_span = std::log(1000.0) - log25;
-            for (int d = 25; d <= 1000; ++d) t[static_cast<std::size_t>(d)] = static_cast<uint8_t>(std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log25) / log_span) * CalStats::kRtbbBins), 0, CalStats::kRtbbBins - 1));
+            const double log8 = std::log(8.0), log25 = std::log(25.0), log_span = std::log(1000.0) - log25;
+            for (int d = 8; d < 25; ++d) t[static_cast<std::size_t>(d)] = static_cast<uint8_t>(std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log8) / (log25 - log8)) * 6), 0, 5));
+            for (int d = 25; d <= 1000; ++d) t[static_cast<std::size_t>(d)] = static_cast<uint8_t>(6 + std::clamp(static_cast<int>(((std::log(static_cast<double>(d)) - log25) / log_span) * CalStats::kRtbbBins), 0, CalStats::kRtbbBins - 1));
             return t;
         }();
         static const auto kBiInd = []() {
@@ -2998,16 +3008,18 @@ struct ChunkCalState {
                 const uint32_t int_alt = static_cast<uint32_t>(s.int_cnt[0]) + s.int_cnt[1] + s.int_cnt[2] + s.int_cnt[3] - s.int_cnt[rb];
                 const uint32_t idp = sat16(s.int_cnt[rb] + add_r) + int_alt;
                 const std::size_t u = static_cast<std::size_t>(n_flush);
-                if (idp >= 25u && idp <= 1000u) {
+                if (idp >= 8u && idp <= 1000u) {
                     const int rbin_cached = static_cast<int>(rb1_p[u]);
                     const int bi = static_cast<int>(kBiSnv[idp]);
                     if (rbin_cached == 0) {
                         s_out.n_rtbb_dpsum[bi] += idp; s_out.n_rtbb_sites[bi] += 1;
                         for (int a = 0; a < 4; ++a) if (a != rb && s.int_cnt[a] < 4u) s_out.n_rtbb_hist[bi][s.int_cnt[a]] += 1;
                     } else {
-                        const int ridx = rbin_cached - 1;
-                        s_out.n_rtbb_rsnv_dpsum[ridx][bi] += idp; s_out.n_rtbb_rsnv_sites[ridx][bi] += 1;
-                        for (int a = 0; a < 4; ++a) if (a != rb && s.int_cnt[a] < 4u) s_out.n_rtbb_rsnv_hist[ridx][bi][s.int_cnt[a]] += 1;
+                        if (bi >= 6) {
+                            const int ridx = rbin_cached - 1, rbi = bi - 6;
+                            s_out.n_rtbb_rsnv_dpsum[ridx][rbi] += idp; s_out.n_rtbb_rsnv_sites[ridx][rbi] += 1;
+                            for (int a = 0; a < 4; ++a) if (a != rb && s.int_cnt[a] < 4u) s_out.n_rtbb_rsnv_hist[ridx][rbi][s.int_cnt[a]] += 1;
+                        }
                     }
                 }
                 const uint32_t idp_n_all = sat16(s.ind_dp + add_r + add_end);
@@ -3597,6 +3609,23 @@ inline double fit_rtbb_tumor_2d_bma(
     return (kap_anchor >= kKappaBinomial * 0.5 && std::exp(lk_bma) >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::clamp(std::exp(lk_bma), kKappaSearchLo, kap_hi);
 }
 
+inline double rtbb_snv_dp_lo(const CalStats& cs) {
+    uint64_t tot_s_all = 0;
+    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) tot_s_all += cs.n_rtbb_sites[bi];
+    double med_dp = 25.0;
+    if (tot_s_all > 0) {
+        uint64_t acc = 0, half = (tot_s_all + 1) / 2;
+        for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
+            acc += cs.n_rtbb_sites[bi];
+            if (acc >= half && cs.n_rtbb_sites[bi] > 0) {
+                med_dp = static_cast<double>(cs.n_rtbb_dpsum[bi]) / static_cast<double>(cs.n_rtbb_sites[bi]);
+                break;
+            }
+        }
+    }
+    return std::min(25.0, std::max(8.0, 0.65 * med_dp));
+}
+
 inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalStats>* cal_parts = nullptr, bool has_normal = true) {
     ChannelModel ch;
     ch.has_umi = (st.n_reads > 0 && st.n_reads_mi * 20 >= st.n_reads);
@@ -3672,16 +3701,16 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         constexpr int K3 = CalStats::kRtbbIndK;
 
         struct WtRtbb3 {
-            double hist[CalStats::kRtbbBins][K3]{};
-            double dpsum[CalStats::kRtbbBins]{};
-            double sites[CalStats::kRtbbBins]{};
-            int bin_n[CalStats::kRtbbBins]{};
-            double bin_lg[CalStats::kRtbbBins][K3]{};
-            double bin_lsh[CalStats::kRtbbBins][K3]{};
+            double hist[CalStats::kRtbbSnvBins][K3]{};
+            double dpsum[CalStats::kRtbbSnvBins]{};
+            double sites[CalStats::kRtbbSnvBins]{};
+            int bin_n[CalStats::kRtbbSnvBins]{};
+            double bin_lg[CalStats::kRtbbSnvBins][K3]{};
+            double bin_lsh[CalStats::kRtbbSnvBins][K3]{};
             double tot_sites = 0.0;
             void finalize(double lpg_v) {
                 tot_sites = 0.0;
-                for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                     tot_sites += sites[bi];
                     if (sites[bi] <= 0.0) { bin_n[bi] = 0; continue; }
                     int n = std::max(1, static_cast<int>(std::llround(dpsum[bi] / sites[bi])));
@@ -3696,7 +3725,11 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
 
         auto from_cal3 = [&](const CalStats& cs) -> WtRtbb3 {
             WtRtbb3 w;
-            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+            const double dp_lo = rtbb_snv_dp_lo(cs);
+            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
+                if (cs.n_rtbb_sites[bi] == 0) continue;
+                double mb = static_cast<double>(cs.n_rtbb_dpsum[bi]) / static_cast<double>(cs.n_rtbb_sites[bi]);
+                if (mb < dp_lo) continue;
                 w.sites[bi] = static_cast<double>(cs.n_rtbb_sites[bi]);
                 w.dpsum[bi] = static_cast<double>(cs.n_rtbb_dpsum[bi]);
                 for (int k = 0; k < K3; ++k) w.hist[bi][k] = static_cast<double>(cs.t_rtbb_snv_hist[bi][k]);
@@ -3720,7 +3753,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             const double z_m = (lmu - lmu0) / 2.0;
             const double z_p = (lps - lps0) / 3.0;
             double ll = -0.5 * z_k * z_k - 0.5 * z_m * z_m - 0.5 * z_p * z_p;
-            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                 if (w.sites[bi] <= 0.0) continue;
                 const int n = w.bin_n[bi];
                 const double t3 = std::lgamma(static_cast<double>(n) + ab) - lg_ab;
@@ -3739,7 +3772,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         auto fit_3d = [&](const WtRtbb3& w, double& best_lmu, double& best_lkap, double& best_lps) {
             double best_ll = kNegInf;
             best_lmu = lmu0; best_lkap = lkap0; best_lps = lps0;
-            double lbb_c[CalStats::kRtbbBins][K3]{};
+            double lbb_c[CalStats::kRtbbSnvBins][K3]{};
             const int n_im3 = std::max(24, static_cast<int>(std::ceil((lmu_hi - lmu_lo) / 0.45)));
             const int n_ik3 = std::max(24, static_cast<int>(std::ceil((lkap_hi - lkap_lo) / 0.45)));
             for (int im = 0; im <= n_im3; ++im) {
@@ -3750,7 +3783,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
                     const double tiny = 1e-300;
                     const double a = std::max(tiny, kap * mu), b = std::max(tiny, kap * (1.0 - mu));
                     const double ab = a + b, lg_a = std::lgamma(a), lg_b = std::lgamma(b), lg_ab = std::lgamma(ab);
-                    for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                         if (w.sites[bi] <= 0.0) continue;
                         const int n = w.bin_n[bi];
                         const double t3 = std::lgamma(static_cast<double>(n) + ab) - lg_ab;
@@ -3763,7 +3796,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
                         const double ps = std::exp(lps), lp0 = std::log(std::max(1e-9, 1.0 - pi_g - ps));
                         const double zp = (lps - lps0) / 3.0;
                         double ll = p_km - 0.5 * zp * zp;
-                        for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                        for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                             if (w.sites[bi] <= 0.0) continue;
                             double lp[K3];
                             for (int k = 0; k < K3; ++k) lp[k] = logsumexp2(logsumexp2(lp0 + lbb_c[bi][k], w.bin_lg[bi][k]), lps + w.bin_lsh[bi][k]);
@@ -3818,7 +3851,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             const double lp0 = std::log(std::max(1e-9, 1.0 - pi_g - ps));
             const double a = std::max(1e-300, kap * mu), b = std::max(1e-300, kap * (1.0 - mu));
             double obs[K3]{}, exp_c[K3]{};
-            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                 if (w.sites[bi] <= 0.0) continue;
                 double m_bi = 0.0;
                 for (int k = 0; k < K3; ++k) m_bi += w.hist[bi][k];
@@ -3838,7 +3871,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         if (cal_parts) {
             for (const auto& cp : *cal_parts) {
                 uint64_t cs = 0;
-                for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) cs += cp.n_rtbb_sites[bi];
+                for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) cs += cp.n_rtbb_sites[bi];
                 if (cs >= kMinCalChunkSites) valid_chunks.push_back(from_cal3(cp));
             }
         }
@@ -3867,7 +3900,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
                     fit_mu_ps_2d(valid_chunks[i], c_lmu[i], cur_lkap, c_lps[i], lm_i, lp_i);
                     double dev = profile_dev3(valid_chunks[i], lm_i, cur_lkap, lp_i);
                     double wc = std::min(1.0, (kRtbbChunkDf + 3.0) / (kRtbbChunkDf + dev));
-                    for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                         pooled.sites[bi] += wc * valid_chunks[i].sites[bi];
                         pooled.dpsum[bi] += wc * valid_chunks[i].dpsum[bi];
                         for (int k = 0; k < K3; ++k) pooled.hist[bi][k] += wc * valid_chunks[i].hist[bi][k];
@@ -3905,15 +3938,15 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         const double lkap_lo = std::log(kKappaSearchLo), lkap_hi = std::log(kKappaSearchHi);
 
         struct WtRtbb {
-            double hist[CalStats::kRtbbBins][4]{};
-            double dpsum[CalStats::kRtbbBins]{};
-            double sites[CalStats::kRtbbBins]{};
-            int bin_n[CalStats::kRtbbBins]{};
-            double bin_lg[CalStats::kRtbbBins][4]{};
+            double hist[CalStats::kRtbbSnvBins][4]{};
+            double dpsum[CalStats::kRtbbSnvBins]{};
+            double sites[CalStats::kRtbbSnvBins]{};
+            int bin_n[CalStats::kRtbbSnvBins]{};
+            double bin_lg[CalStats::kRtbbSnvBins][4]{};
             double tot_sites = 0.0;
             void finalize(double log_pg_v) {
                 tot_sites = 0.0;
-                for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                     tot_sites += sites[bi];
                     if (sites[bi] <= 0.0) { bin_n[bi] = 0; continue; }
                     int n = static_cast<int>(std::llround(dpsum[bi] / sites[bi]));
@@ -3925,7 +3958,11 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
 
         auto from_cal = [&](const CalStats& cs) -> WtRtbb {
             WtRtbb w;
-            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+            const double dp_lo = rtbb_snv_dp_lo(cs);
+            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
+                if (cs.n_rtbb_sites[bi] == 0) continue;
+                double mb = static_cast<double>(cs.n_rtbb_dpsum[bi]) / static_cast<double>(cs.n_rtbb_sites[bi]);
+                if (mb < dp_lo) continue;
                 w.sites[bi] = static_cast<double>(cs.n_rtbb_sites[bi]);
                 w.dpsum[bi] = static_cast<double>(cs.n_rtbb_dpsum[bi]);
                 for (int k = 0; k < 4; ++k) w.hist[bi][k] = static_cast<double>(cs.n_rtbb_hist[bi][k]);
@@ -3949,7 +3986,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             double z_k = (lkap - lkap0) / kRtbbPriorSigma;
             double z_m = (lmu - lmu0) / 2.0;
             double ll = prior_w * (-0.5 * z_k * z_k - 0.5 * z_m * z_m);
-            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                 if (w.sites[bi] <= 0.0) continue;
                 int n = w.bin_n[bi];
                 double t3 = std::lgamma(static_cast<double>(n) + ab) - lg_ab;
@@ -4017,7 +4054,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             double b = kap * (1.0 - mu);
             double obs[4] = {0.0, 0.0, 0.0, 0.0};
             double exp_c[4] = {0.0, 0.0, 0.0, 0.0};
-            for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                 if (w.sites[bi] <= 0.0) continue;
                 double m_bi = w.hist[bi][0] + w.hist[bi][1] + w.hist[bi][2] + w.hist[bi][3];
                 if (m_bi <= 0.0) continue;
@@ -4045,7 +4082,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
         if (cal_parts) {
             for (const auto& cp : *cal_parts) {
                 uint64_t cs = 0;
-                for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) cs += cp.n_rtbb_sites[bi];
+                for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) cs += cp.n_rtbb_sites[bi];
                 if (cs >= kMinCalChunkSites) valid_chunks.push_back(from_cal(cp));
             }
         }
@@ -4075,7 +4112,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
                     double lm_i = fit_mu_1d(valid_chunks[i], c_lmu[i], cur_lkap);
                     double dev = profile_deviance(valid_chunks[i], lm_i, cur_lkap);
                     double wc = std::min(1.0, (kRtbbChunkDf + 2.0) / (kRtbbChunkDf + dev));
-                    for (int bi = 0; bi < CalStats::kRtbbBins; ++bi) {
+                    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
                         pooled.sites[bi] += wc * valid_chunks[i].sites[bi];
                         pooled.dpsum[bi] += wc * valid_chunks[i].dpsum[bi];
                         for (int k = 0; k < 4; ++k) pooled.hist[bi][k] += wc * valid_chunks[i].hist[bi][k];

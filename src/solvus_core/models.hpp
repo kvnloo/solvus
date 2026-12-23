@@ -752,12 +752,17 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
             M += static_cast<double>(c.n_q[2]) * mc2;
             if (c.k_q[2] > 0) sum_lm += static_cast<double>(c.k_q[2]) * std::log(mc2);
         }
-        double a0 = kap * e_base;
+        double kap_eff = kap;
+        if (c.is_indel && c.has_normal && c.n_dp > 0) {
+            const int32_t n_ind_any = std::clamp(std::max(c.n_alt, c.n_nearby_indel), 0, c.n_dp);
+            kap_eff = kap + static_cast<double>(c.n_dp) * std::exp(-static_cast<double>(n_ind_any));
+        }
+        double a0 = kap_eff * e_base;
         double dn = static_cast<double>(n_hi);
-        hi_ll_null = log_betabinom(k_hi, n_hi, a0, kap * (1.0 - e_base))
+        hi_ll_null = log_betabinom(k_hi, n_hi, a0, kap_eff * (1.0 - e_base))
                    - log_binom_coeff(n_hi, k_hi)
                    + sum_lm
-                   - (a0 + static_cast<double>(k_hi)) * (std::log(kap + M) - std::log(kap + dn));
+                   - (a0 + static_cast<double>(k_hi)) * (std::log(kap_eff + M) - std::log(kap_eff + dn));
     }
 
     double ss_null = 0.0;

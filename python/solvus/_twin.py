@@ -459,13 +459,17 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
             M_tot += float(n_q[2]) * mc2
             if k_q[2] > 0:
                 sum_lm += float(k_q[2]) * math.log(mc2)
-        a0 = kap * e_base
+        kap_eff = kap
+        if is_indel and has_normal and n_dp > 0:
+            n_ind_any = max(0, min(max(n_alt, int(counts.get('n_nearby_indel', 0))), n_dp))
+            kap_eff = kap + float(n_dp) * math.exp(-float(n_ind_any))
+        a0 = kap_eff * e_base
         dn = float(n_hi)
         hi_ll_null = (
-            log_betabinom(k_hi, n_hi, a0, kap * (1.0 - e_base))
+            log_betabinom(k_hi, n_hi, a0, kap_eff * (1.0 - e_base))
             - _log_binom_coeff(n_hi, k_hi)
             + sum_lm
-            - (a0 + float(k_hi)) * (math.log(kap + M_tot) - math.log(kap + dn))
+            - (a0 + float(k_hi)) * (math.log(kap_eff + M_tot) - math.log(kap_eff + dn))
         )
 
     def ss_ll_null() -> float:
