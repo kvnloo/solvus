@@ -2275,6 +2275,7 @@ struct ChunkCalState {
     bool n_init = false;
     int64_t dup_last_pos[2] = {-1, -1};
     std::vector<uint64_t> dup_pos_keys[2];
+    std::unordered_set<uint64_t> dup_open_twins[2]; // QNAMEs of same-strand pos == mpos templates awaiting their second mate.
     inline void observe_dup_diag(int side, const bam1_t* b, bool has_mi) {
         if (has_mi) return;
         const uint16_t fl = b->core.flag;
@@ -2282,7 +2283,18 @@ struct ChunkCalState {
             if (side == 0) st->n_t_fdup += 1; else st->n_n_fdup += 1;
             return;
         }
-        if ((fl & (BAM_FPAIRED | BAM_FPROPER_PAIR | BAM_FREAD1)) != (BAM_FPAIRED | BAM_FPROPER_PAIR | BAM_FREAD1)) return;
+        if ((fl & (BAM_FPAIRED | BAM_FPROPER_PAIR)) != (BAM_FPAIRED | BAM_FPROPER_PAIR)) return;
+        // Count each template once from its leftmost mate, never by READ1/READ2. At pos == mpos the forward mate counts;
+        // same-strand mates are interchangeable there (isize can be 0 on both): the first record counts, its QNAME drops the second.
+        const bool rev = (fl & BAM_FREVERSE) != 0, mrev = (fl & BAM_FMREVERSE) != 0;
+        const int64_t to_mate = (b->core.tid == b->core.mtid) ? (b->core.mpos - b->core.pos) : (b->core.mtid - b->core.tid);
+        const bool twin = (to_mate == 0 && rev == mrev);
+        if (to_mate < 0 || (to_mate == 0 && rev && !mrev)) return;
+        if (twin) {
+            const char* qn = bam_get_qname(b);
+            const Hash128 qh = hash_bytes_128(qn, fast_qname_len(b, qn));
+            if (!dup_open_twins[side].insert(qh.h1 ^ qh.h2).second) { dup_open_twins[side].erase(qh.h1 ^ qh.h2); return; }
+        }
         if (side == 0) st->n_t_r1_prop += 1; else st->n_n_r1_prop += 1;
         const int64_t pos = b->core.pos;
         if (pos != dup_last_pos[side]) { dup_last_pos[side] = pos; dup_pos_keys[side].clear(); }
@@ -2290,9 +2302,10 @@ struct ChunkCalState {
             if (side == 0) st->n_t_r1_dup_est += 1; else st->n_n_r1_dup_est += 1;
             return;
         }
+        // F1R2 and F2R1 fragments now meet at the same pos, so the key keeps them apart (twins hold one of each).
+        const uint32_t isz = static_cast<uint32_t>(twin ? std::abs(b->core.isize) : b->core.isize);
         const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(b->core.mpos)) << 32)
-                           ^ (static_cast<uint64_t>(static_cast<uint32_t>(b->core.isize)) << 1)
-                           ^ static_cast<uint64_t>((fl & BAM_FREVERSE) != 0);
+                           | ((isz << 3) | (uint32_t{rev} << 2) | (uint32_t{mrev} << 1) | uint32_t{!twin && is_f1r2_read(fl)});
         for (uint64_t k : dup_pos_keys[side]) {
             if (k == key) {
                 if (side == 0) st->n_t_r1_dup_est += 1; else st->n_n_r1_dup_est += 1;
@@ -2391,6 +2404,7 @@ struct ChunkCalState {
         dup_probes_seen = 0;
         dup_last_pos[0] = dup_last_pos[1] = -1;
         dup_pos_keys[0].clear(); dup_pos_keys[1].clear();
+        dup_open_twins[0].clear(); dup_open_twins[1].clear();
         t_mm_max_span = 0;
         t_ov_mm.clear();
         n_init = init_normal;
