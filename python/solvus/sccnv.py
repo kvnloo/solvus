@@ -358,8 +358,10 @@ def call_sc_cnv(
         warnings_list.append("binary_input")
 
     # Strictly cell-permutation-invariant library-size normalization
-    lq_raw = np.maximum(Xq.sum(axis=1), 1.0)
-    lr_raw = np.maximum(Xr.sum(axis=1), 1.0)
+    lq_sum = Xq.sum(axis=1)
+    lr_sum = Xr.sum(axis=1)
+    lq_raw = np.maximum(lq_sum, 1.0)
+    lr_raw = np.maximum(lr_sum, 1.0)
     Xq_n = (Xq / lq_raw[:, None]) * 1e4
     Xr_n = (Xr / lr_raw[:, None]) * 1e4
     mq_bulk = Xq_n.mean(axis=0)
@@ -402,6 +404,27 @@ def call_sc_cnv(
         chroms.sort(key=_chrom_sort_key)
     else:
         achr, adp, aalt = None, None, None
+
+    # A cell without expression counts has no profile: its zero row would read as a log2(0.1 / 1.1) shift on every
+    # chromosome. Fit on observed cells only and report empty query cells as non-aneuploid with posterior 0.
+    if lq_sum.min() == 0.0 or lr_sum.min() == 0.0:
+        obs_q = lq_sum > 0.0
+        obs_r = lr_sum > 0.0
+        if obs_q.any() and obs_r.any():
+            has_al = adp is not None and aalt is not None and adp.size > 0
+            res = call_sc_cnv(
+                Xq[obs_q], Xr[obs_r], gchr, gpos,
+                allele_chr=allele_chr,
+                allele_dp=adp[obs_q] if has_al else allele_dp,
+                allele_alt=aalt[obs_q] if has_al else allele_alt,
+                ref_clusters=None if ref_clusters is None else np.asarray(ref_clusters).ravel()[obs_r],
+            )
+            for key in ("cell_aneuploid", "cell_posterior"):
+                full = np.zeros(nq, dtype=res[key].dtype)
+                full[obs_q] = res[key]
+                res[key] = full
+            res["diagnostics"]["warnings"].append("empty_cells")
+            return res
 
     # Sort genes per chromosome strictly by (gene_pos, mr, mq_bulk) -> 100% column-permutation invariant
     chr_gene_idx: dict[str, np.ndarray] = {}
