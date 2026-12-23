@@ -142,33 +142,46 @@ def _fit_cell_mixture_em(
     var_q: np.ndarray,
     adp_chr: np.ndarray | None = None,
     aalt_chr: np.ndarray | None = None,
+    ex: slice | np.ndarray = slice(None),
+    n_cells: int | None = None,
 ) -> tuple[np.ndarray, float, np.ndarray, float]:
     """Deterministic 2-component cell mixture EM (comp 0 = diploid ref, comp 1 = shifted subpop).
     Uses exact Bayesian spike-and-slab shrinkage on Delta_c inside the M-step to prevent overfitting
-    small subpopulations in C dimensions. Zero RNG, 100% row-permutation invariant."""
-    nq, C = Yq.shape
+    small subpopulations in C dimensions. Zero RNG, 100% row-permutation invariant.
+    Yq and var_q hold the cells with expression counts; ex gives their rows among the n_cells fitted cells.
+    The other cells enter through their allele likelihood only."""
+    n_expr, C = Yq.shape
+    nq = n_expr if n_cells is None else n_cells
     D = Yq - mu_r[None, :]
     inv_v = 1.0 / var_q
-    ll0_cell = -0.5 * np.sum(np.log(var_q) + (D ** 2) * inv_v, axis=1)
+    ll0_cell = np.zeros(nq, dtype=np.float64)
+    ll0_cell[ex] = -0.5 * np.sum(np.log(var_q) + (D ** 2) * inv_v, axis=1)
     has_al = adp_chr is not None and aalt_chr is not None and adp_chr.shape[1] > 0
     if has_al:
         ll0_cell = ll0_cell + np.sum(adp_chr * math.log(0.5), axis=1)
     ll_null_tot = float(np.sum(ll0_cell))
 
     # Deterministic multi-start initializations spanning full-tumor, diluted, and single-chrom CNAs
-    z_signed = D * np.sqrt(inv_v)
-    mahal = np.mean(z_signed ** 2, axis=1)
     inits: list[np.ndarray] = [np.full(nq, 0.8, dtype=np.float64)]
-    for q_frac in (0.75, 0.94):
-        thr = float(np.quantile(mahal, q_frac))
-        inits.append(np.where(mahal >= thr, 0.9, 0.05))
-    chr_p95 = np.quantile(np.abs(z_signed), 0.95, axis=0)
-    top_c = int(np.argmax(chr_p95))
-    for sgn in (1.0, -1.0):
-        sc = sgn * z_signed[:, top_c]
-        thr = float(np.quantile(sc, 0.92))
-        if thr > 1.5:
-            inits.append(np.where(sc >= thr, 0.9, 0.05))
+
+    def add_init(shifted: np.ndarray) -> None:
+        g_ex = np.where(shifted, 0.9, 0.05)
+        g = np.full(nq, np.mean(g_ex), dtype=np.float64)  # cells without expression start at the mean
+        g[ex] = g_ex
+        inits.append(g)
+
+    if n_expr > 0:
+        z_signed = D * np.sqrt(inv_v)
+        mahal = np.mean(z_signed ** 2, axis=1)
+        for q_frac in (0.75, 0.94):
+            add_init(mahal >= float(np.quantile(mahal, q_frac)))
+        chr_p95 = np.quantile(np.abs(z_signed), 0.95, axis=0)
+        top_c = int(np.argmax(chr_p95))
+        for sgn in (1.0, -1.0):
+            sc = sgn * z_signed[:, top_c]
+            thr = float(np.quantile(sc, 0.92))
+            if thr > 1.5:
+                add_init(sc >= thr)
 
     tau_slab2 = _LOG2_SINGLE_GAIN ** 2
     prior_lo = math.log(0.15 / 0.85)
@@ -182,8 +195,8 @@ def _fit_cell_mixture_em(
         w_c = np.zeros(C, dtype=np.float64)
         p1_al = np.full(adp_chr.shape[1], 0.5, dtype=np.float64) if has_al else np.empty(0)
         for _ in range(30):
-            prec_c = gamma @ inv_v
-            num_c = gamma @ (D * inv_v)
+            prec_c = gamma[ex] @ inv_v
+            num_c = gamma[ex] @ (D * inv_v)
             denom_c = prec_c + 1.0 / tau_slab2
             lbf_c = 0.5 * ((num_c ** 2) / denom_c - np.log1p(prec_c * tau_slab2))
             lo_c = lbf_c + prior_lo
@@ -195,7 +208,8 @@ def _fit_cell_mixture_em(
                 den_a = (gamma @ adp_chr) + 2.0
                 p1_al = np.clip(num_a / den_a, _EPS, 1.0 - _EPS)
 
-            ll1_cell = -0.5 * np.sum(np.log(var_q) + ((D - delta[None, :]) ** 2) * inv_v, axis=1)
+            ll1_cell = np.zeros(nq, dtype=np.float64)
+            ll1_cell[ex] = -0.5 * np.sum(np.log(var_q) + ((D - delta[None, :]) ** 2) * inv_v, axis=1)
             if has_al:
                 ll1_cell = ll1_cell + np.sum(
                     aalt_chr * np.log(p1_al[None, :]) + (adp_chr - aalt_chr) * np.log1p(-p1_al[None, :]),
@@ -212,7 +226,8 @@ def _fit_cell_mixture_em(
             gamma = g_new
             pi_c = pi_new
 
-        ll1_cell = -0.5 * np.sum(np.log(var_q) + ((D - delta[None, :]) ** 2) * inv_v, axis=1)
+        ll1_cell = np.zeros(nq, dtype=np.float64)
+        ll1_cell[ex] = -0.5 * np.sum(np.log(var_q) + ((D - delta[None, :]) ** 2) * inv_v, axis=1)
         if has_al:
             ll1_cell = ll1_cell + np.sum(
                 aalt_chr * np.log(p1_al[None, :]) + (adp_chr - aalt_chr) * np.log1p(-p1_al[None, :]),
@@ -317,6 +332,27 @@ def _fit_bayesian_ard(
     return log_bf, p_h1, p_chrom, mc_bma, tau_bma
 
 
+def _library_normalize(X: np.ndarray, rows: np.ndarray, lib: np.ndarray) -> np.ndarray:
+    """Counts per 10,000 for the selected rows, allocating one matrix whether or not rows are dropped."""
+    if rows.all():
+        Xn = X / lib[:, None]
+    else:
+        Xn = X[rows]
+        Xn /= lib[:, None]
+    Xn *= 1e4
+    return Xn
+
+
+def _empty_result(n_cells: int, warnings: list[str]) -> dict[str, Any]:
+    return {
+        "calls": [],
+        "cell_aneuploid": np.zeros(n_cells, dtype=bool),
+        "cell_posterior": np.zeros(n_cells, dtype=np.float64),
+        "chrom_scores": {},
+        "diagnostics": {"converged": True, "nan_count": 0, "inf_count": 0, "cap_hit": False, "warnings": warnings},
+    }
+
+
 def call_sc_cnv(
     X_query: np.ndarray,
     X_ref: np.ndarray,
@@ -329,7 +365,13 @@ def call_sc_cnv(
     ref_clusters: np.ndarray | None = None,
     threads: int = 1,
 ) -> dict[str, Any]:
-    """Infer chromosome-level and per-cell CNVs via BLUE cell-mixture EM + cross-fitted Bayesian ARD."""
+    """Infer chromosome-level and per-cell CNVs via BLUE cell-mixture EM + cross-fitted Bayesian ARD.
+
+    Reference cells without expression counts, and query cells with neither expression counts nor allele depth,
+    are left out of the fit and reported by the "empty_cells" warning. Left-out query cells return
+    cell_aneuploid False and cell_posterior 0. Query cells with allele depth but no expression counts are fitted
+    on their allele counts alone. calls[*]["cell_fraction"] is computed over the observed (fitted) query cells.
+    """
     del threads
     Xq = np.asarray(X_query, dtype=np.float64)
     Xr = np.asarray(X_ref, dtype=np.float64)
@@ -342,13 +384,7 @@ def call_sc_cnv(
     nq, G = Xq.shape
     nr = Xr.shape[0]
     if nq == 0 or nr == 0 or G == 0:
-        return {
-            "calls": [],
-            "cell_aneuploid": np.zeros(nq, dtype=bool),
-            "cell_posterior": np.zeros(nq, dtype=np.float64),
-            "chrom_scores": {},
-            "diagnostics": {"converged": True, "nan_count": 0, "inf_count": 0, "cap_hit": False, "warnings": ["empty_input"]},
-        }
+        return _empty_result(nq, ["empty_input"])
 
     # Diagnostic warning only; identical unified math runs across all non-negative inputs
     warnings_list: list[str] = []
@@ -357,15 +393,57 @@ def call_sc_cnv(
     elif float(max(Xq.max(), Xr.max())) <= 1.0:
         warnings_list.append("binary_input")
 
+    if allele_chr is not None:
+        achr = np.asarray(allele_chr, dtype=str).ravel()
+        adp = np.asarray(allele_dp, dtype=np.float64) if allele_dp is not None else None
+        aalt = np.asarray(allele_alt, dtype=np.float64) if allele_alt is not None else None
+        if (adp is not None and not np.all(np.isfinite(adp))) or (aalt is not None and not np.all(np.isfinite(aalt))):
+            raise ValueError("Non-finite value (NaN/Inf) in allele_dp or allele_alt")
+        if (adp is not None and np.any(adp < 0.0)) or (aalt is not None and np.any(aalt < 0.0)):
+            raise ValueError("Negative count value in allele_dp or allele_alt")
+        has_al = adp is not None and aalt is not None and max(adp.size, aalt.size, achr.size) > 0
+        if has_al and not (adp.shape == aalt.shape == (nq, achr.size)):
+            raise ValueError("allele_dp and allele_alt must have shape (n_query_cells, len(allele_chr))")
+        if adp is not None and aalt is not None and np.any(aalt > adp):
+            raise ValueError("allele_alt exceeds allele_dp")
+    else:
+        achr, adp, aalt, has_al = None, None, None, False
+    rc = None if ref_clusters is None else np.asarray(ref_clusters).ravel()
+    if rc is not None and rc.size != nr:
+        raise ValueError("ref_clusters must have one label per reference cell")
+
+    # A zero expression row has no profile: normalized, it would read as a log2(0.1 / 1.1) shift on every chromosome.
+    # Drop reference rows without counts and query rows without counts or allele depth. Query rows with allele depth
+    # only stay in the fit; the expression arrays below exclude them and ex maps expression rows to fitted cells.
+    lq_sum = Xq.sum(axis=1)
+    lr_sum = Xr.sum(axis=1)
+    n_query = nq
+    expr_q = lq_sum > 0.0
+    obs_r = lr_sum > 0.0
+    obs_q = expr_q | (adp.sum(axis=1) > 0.0) if has_al and not expr_q.all() else expr_q
+    if not (obs_q.any() and obs_r.any()):
+        return _empty_result(n_query, ["empty_input", "empty_cells"])
+    if not (obs_q.all() and obs_r.all()):
+        warnings_list.append("empty_cells")
+    n_expr = int(expr_q.sum())
+    ex: slice | np.ndarray = slice(None)
+    if n_expr < n_query:
+        ex = np.flatnonzero(expr_q[obs_q])
+        nq = int(obs_q.sum())
+        if has_al and nq < n_query:
+            adp, aalt = adp[obs_q], aalt[obs_q]
+    if rc is not None:
+        rc = rc[obs_r]
+
     # Strictly cell-permutation-invariant library-size normalization
-    lq_raw = np.maximum(Xq.sum(axis=1), 1.0)
-    lr_raw = np.maximum(Xr.sum(axis=1), 1.0)
-    Xq_n = (Xq / lq_raw[:, None]) * 1e4
-    Xr_n = (Xr / lr_raw[:, None]) * 1e4
-    mq_bulk = Xq_n.mean(axis=0)
+    lq_raw = np.maximum(lq_sum[expr_q], 1.0)
+    lr_raw = np.maximum(lr_sum[obs_r], 1.0)
+    Xq_n = _library_normalize(Xq, expr_q, lq_raw)
+    Xr_n = _library_normalize(Xr, obs_r, lr_raw)
+    mq_bulk = Xq_n.mean(axis=0) if n_expr else np.zeros(G, dtype=np.float64)
     mr = Xr_n.mean(axis=0)
     vr = Xr_n.var(axis=0)
-    vq = Xq_n.var(axis=0)
+    vq = Xq_n.var(axis=0) if n_expr else np.zeros(G, dtype=np.float64)
 
     keep = ((mr > 0.1) | (mq_bulk > 0.1)) & np.isfinite(mr) & np.isfinite(mq_bulk)
     if int(keep.sum()) < 200:
@@ -373,8 +451,7 @@ def call_sc_cnv(
 
     # Optional reference-cluster variance downweighting of highly lineage-specific genes
     gene_extra_var = np.zeros(G, dtype=np.float64)
-    if ref_clusters is not None:
-        rc = np.asarray(ref_clusters).ravel()
+    if rc is not None:
         uniq_c = np.unique(rc)
         if uniq_c.size >= 2:
             c_means = []
@@ -386,22 +463,8 @@ def call_sc_cnv(
                 gene_extra_var = np.var(np.vstack(c_means), axis=0)
 
     chroms = sorted(set(gchr.tolist()), key=_chrom_sort_key)
-    if allele_chr is not None:
-        achr = np.asarray(allele_chr, dtype=str).ravel()
-        adp = np.asarray(allele_dp, dtype=np.float64) if allele_dp is not None else None
-        aalt = np.asarray(allele_alt, dtype=np.float64) if allele_alt is not None else None
-        if (adp is not None and not np.all(np.isfinite(adp))) or (aalt is not None and not np.all(np.isfinite(aalt))):
-            raise ValueError("Non-finite value (NaN/Inf) in allele_dp or allele_alt")
-        if (adp is not None and np.any(adp < 0.0)) or (aalt is not None and np.any(aalt < 0.0)):
-            raise ValueError("Negative count value in allele_dp or allele_alt")
-        if adp is not None and aalt is not None and np.any(aalt > adp):
-            raise ValueError("allele_alt exceeds allele_dp")
-        for c in set(achr.tolist()):
-            if c not in chroms:
-                chroms.append(c)
-        chroms.sort(key=_chrom_sort_key)
-    else:
-        achr, adp, aalt = None, None, None
+    if achr is not None:
+        chroms = sorted(set(chroms) | set(achr.tolist()), key=_chrom_sort_key)
 
     # Sort genes per chromosome strictly by (gene_pos, mr, mq_bulk) -> 100% column-permutation invariant
     chr_gene_idx: dict[str, np.ndarray] = {}
@@ -416,7 +479,7 @@ def call_sc_cnv(
         chr_gene_idx[ch] = idx
         chr_even_idx[ch] = idx[0::2]
         chr_odd_idx[ch] = idx[1::2]
-        if idx.size >= 10:
+        if idx.size >= 10 and n_expr:
             expr_chroms.append(ch)
 
     # Stage 1: Gauss-Markov BLUE gene weights for per-cell chromosome ratio estimation
@@ -427,7 +490,7 @@ def call_sc_cnv(
     # Aggregate phased allele counts per chromosome for cell EM if provided
     adp_chr = None
     aalt_chr = None
-    if achr is not None and adp is not None and aalt is not None and adp.size > 0:
+    if has_al:
         adp_l, aalt_l = [], []
         for ch in chroms:
             mk = achr == ch
@@ -453,25 +516,30 @@ def call_sc_cnv(
 
         Yq_e, Yr_e = _build_blue_profiles(Xq_n, Xr_n, mr, w_blue, even_lists)
         mu_re, var_qe = _fit_hetero_var(Yr_e, inv_lr, inv_lq)
-        ge, _, _, bic_e = _fit_cell_mixture_em(Yq_e, mu_re, var_qe, adp_chr, aalt_chr)
-        if float(np.sum(ge)) >= 3.0 and bic_e > 0.0:
+        ge, _, _, bic_e = _fit_cell_mixture_em(Yq_e, mu_re, var_qe, adp_chr, aalt_chr, ex, nq)
+        if float(np.sum(ge[ex])) >= 3.0 and bic_e > 0.0:
             gamma_even = ge
 
         Yq_o, Yr_o = _build_blue_profiles(Xq_n, Xr_n, mr, w_blue, odd_lists)
         mu_ro, var_qo = _fit_hetero_var(Yr_o, inv_lr, inv_lq)
-        go, _, _, bic_o = _fit_cell_mixture_em(Yq_o, mu_ro, var_qo, adp_chr, aalt_chr)
-        if float(np.sum(go)) >= 3.0 and bic_o > 0.0:
+        go, _, _, bic_o = _fit_cell_mixture_em(Yq_o, mu_ro, var_qo, adp_chr, aalt_chr, ex, nq)
+        if float(np.sum(go[ex])) >= 3.0 and bic_o > 0.0:
             gamma_odd = go
 
         Yq_f, Yr_f = _build_blue_profiles(Xq_n, Xr_n, mr, w_blue, full_lists)
         mu_rf, var_qf = _fit_hetero_var(Yr_f, inv_lr, inv_lq)
-        gf, _, _, bic_f = _fit_cell_mixture_em(Yq_f, mu_rf, var_qf, adp_chr, aalt_chr)
+        gf, _, _, bic_f = _fit_cell_mixture_em(Yq_f, mu_rf, var_qf, adp_chr, aalt_chr, ex, nq)
+        if float(np.sum(gf)) >= 3.0 and bic_f > 0.0:
+            gamma_full = gf
+    elif n_expr == 0 and adp_chr is not None and nq >= 10:
+        no_expr = np.empty((0, 0), dtype=np.float64)
+        gf, _, _, bic_f = _fit_cell_mixture_em(no_expr, np.empty(0), no_expr, adp_chr, aalt_chr, ex, nq)
         if float(np.sum(gf)) >= 3.0 and bic_f > 0.0:
             gamma_full = gf
 
     # Cross-fitted subpopulation gene means (odd genes weighted by even-fit cells, and vice versa)
-    w_e_norm = gamma_even / max(float(np.sum(gamma_even)), 1e-9)
-    w_o_norm = gamma_odd / max(float(np.sum(gamma_odd)), 1e-9)
+    w_e_norm = gamma_even[ex] / max(float(np.sum(gamma_even[ex])), 1e-9)
+    w_o_norm = gamma_odd[ex] / max(float(np.sum(gamma_odd[ex])), 1e-9)
     mq_for_odd = w_e_norm @ Xq_n
     mq_for_even = w_o_norm @ Xq_n
 
@@ -506,7 +574,7 @@ def call_sc_cnv(
     for ch in expr_chroms:
         idx = chr_gene_idx[ch]
         mu_c, var_c, u_c = _student_t_loc_em(lfc_c[idx], sigma_gene, nu=3.0)
-        if ref_clusters is not None:
+        if rc is not None:
             u_c = u_c * (sigma_gene ** 2) / (sigma_gene ** 2 + gene_extra_var[idx])
             usum = max(float(np.sum(u_c)), 1e-9)
             mu_c = float(np.sum(u_c * lfc_c[idx]) / usum)
@@ -544,7 +612,7 @@ def call_sc_cnv(
     baf_dev_map: dict[str, float] = {ch: 0.0 for ch in chroms}
     post_al_map: dict[str, float] = {ch: 0.0 for ch in chroms}
     al_p_hat_map: dict[str, float] = {ch: 0.5 for ch in chroms}
-    if achr is not None and adp is not None and aalt is not None and adp.size > 0:
+    if has_al:
         gw = gamma_full if float(np.sum(gamma_full)) >= 3.0 else np.ones(nq, dtype=np.float64)
         snp_dp_tot = gw @ adp
         snp_alt_tot = gw @ aalt
@@ -621,8 +689,8 @@ def call_sc_cnv(
     if not expr_chroms and p_no_al > 1.0 - _EPS:
         return {
             "calls": raw_calls,
-            "cell_aneuploid": np.zeros(nq, dtype=bool),
-            "cell_posterior": np.zeros(nq, dtype=np.float64),
+            "cell_aneuploid": np.zeros(n_query, dtype=bool),
+            "cell_posterior": np.zeros(n_query, dtype=np.float64),
             "chrom_scores": chrom_scores,
             "diagnostics": {
                 "converged": True, "nan_count": 0, "inf_count": 0, "cap_hit": False,
@@ -640,7 +708,7 @@ def call_sc_cnv(
     inv_v0_4 = 1.0 / var_q4
 
     obs_adp, obs_aalt, pa_vec, p1_init, al_chrs_used = [], [], [], [], []
-    if achr is not None and adp is not None and aalt is not None:
+    if has_al:
         for ch in chroms:
             pa = post_al_map[ch]
             if pa > _EPS:
@@ -667,8 +735,8 @@ def call_sc_cnv(
         ll0 = np.full(nq, math.log(max(1.0 - pi_a, _EPS)), dtype=np.float64)
         ll1 = np.full(nq, math.log(max(pi_a, _EPS)), dtype=np.float64)
         if expr_chroms:
-            ll0 += -0.5 * np.sum(pe_arr[None, :] * (np.log(var_q4) + (D4 ** 2) * inv_v0_4), axis=1)
-            ll1 += -0.5 * np.sum(pe_arr[None, :] * (np.log(var1) + ((D4 - delta[None, :]) ** 2) / var1), axis=1)
+            ll0[ex] += -0.5 * np.sum(pe_arr[None, :] * (np.log(var_q4) + (D4 ** 2) * inv_v0_4), axis=1)
+            ll1[ex] += -0.5 * np.sum(pe_arr[None, :] * (np.log(var1) + ((D4 - delta[None, :]) ** 2) / var1), axis=1)
         for ci in range(len(al_chrs_used)):
             w_ev = pa_arr[ci]
             d_c = adp_arr[ci]
@@ -680,11 +748,12 @@ def call_sc_cnv(
         pi_new = float(np.clip(r_new.mean(), _EPS, 1.0 - _EPS))
         if expr_chroms:
             inv_v1 = 1.0 / var1
-            prec = r_new @ inv_v1
-            num = r_new @ (D4 * inv_v1)
+            r_ex = r_new[ex]
+            prec = r_ex @ inv_v1
+            num = r_ex @ (D4 * inv_v1)
             delta = num / np.maximum(prec, _EPS)
-            n_r = float(np.sum(r_new))
-            res2 = (r_new @ ((D4 - delta[None, :]) ** 2 - var_q4)) / (n_r + 2.0)
+            n_r = float(np.sum(r_ex))
+            res2 = (r_ex @ ((D4 - delta[None, :]) ** 2 - var_q4)) / (n_r + 2.0)
             extra = np.maximum(0.0, res2)
             var1 = var_q4 + extra[None, :]
         for ci in range(len(al_chrs_used)):
@@ -701,6 +770,10 @@ def call_sc_cnv(
 
     # Exact marginalization over sample-level aneuploidy posterior P(any CNA | data)
     cell_post = p_any_cna * resp
+    if nq < n_query:
+        full = np.zeros(n_query, dtype=np.float64)
+        full[obs_q] = cell_post
+        cell_post = full
 
     lam_by_chr = {ch: float(2.0 ** mu_map[ch]) for ch in expr_chroms}
     p1_by_chr = {ch: max(float(p1[i]), 1.0 - float(p1[i])) for i, ch in enumerate(al_chrs_used)}
