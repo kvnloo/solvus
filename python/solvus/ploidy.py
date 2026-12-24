@@ -1985,7 +1985,7 @@ def _infer_cnv_ploidy_impl(
         snv_fit = None
         if has_snv:
             snv_fit = _fit_snv_clones_bic(vs_s, vd_s, va_s, x["nm_v"], x["nn_v"], x["rho"], conc=snv_conc, max_iter=200)
-        joint = x["ll_cn"] + (-0.5 * snv_fit["bic"] if snv_fit is not None else 0.0)
+        joint = x["ll_cn"] + (-0.5 * snv_fit["bic"] if snv_fit is not None else 0.0) - math.log(max(float(x["psi"]), 0.5))
         entry = dict(x)
         entry["snv_fit"] = snv_fit
         entry["joint"] = joint
@@ -1995,11 +1995,11 @@ def _infer_cnv_ploidy_impl(
     best = refined[0]
 
     # Exact 2D integrated marginal log-Bayes factor log P(D | H1) - log P(D | H0)
-    # under canonical Jeffreys Beta(0.5, 0.5) prior on purity rho and uniform prior on ploidy psi.
+    # under canonical Jeffreys Beta(0.5, 0.5) prior on purity rho and scale-invariant Jeffreys 1/psi prior on ploidy psi.
     dr_w = _trapz_weights(rho_grid)
     jw = dr_w / np.sqrt(np.maximum(rho_grid * (1.0 - rho_grid), 1.0e-6))
     jw /= float(np.sum(jw))
-    dp_psi = _trapz_weights(psi_grid)
+    dp_psi = _trapz_weights(psi_grid) / np.maximum(psi_grid, 0.5)
     dp_psi /= float(np.sum(dp_psi))
     log_w_rp = np.log(np.maximum(jw, 1.0e-300))[:, None] + np.log(np.maximum(dp_psi, 1.0e-300))[None, :]
     # Incorporate continuous box-t4-marginalized refined mode peaks within the quadrature domain

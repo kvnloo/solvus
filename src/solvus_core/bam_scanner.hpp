@@ -733,8 +733,9 @@ inline uint8_t bin_mq(int m) noexcept {
     return 2;
 }
 inline uint8_t bin_nm(int excess_nm, int aligned_len) noexcept {
-    if (excess_nm >= 6 || (aligned_len >= 50 && excess_nm * 18 >= aligned_len)) return 0;
-    if (excess_nm >= 4) return 1;
+    const int eff = std::max(50, aligned_len);
+    if (excess_nm * 25 >= eff) return 0;
+    if (excess_nm * 75 >= eff * 2) return 1;
     return 2;
 }
 
@@ -1252,6 +1253,8 @@ struct CalStats {
                 for (int k = 0; k < kRtbbIndK; ++k) {
                     n_rtbb_ins_hist[rb][bi][k] += o.n_rtbb_ins_hist[rb][bi][k];
                     n_rtbb_del_hist[rb][bi][k] += o.n_rtbb_del_hist[rb][bi][k];
+                }
+                for (int k = 0; k < kRtbbIndK; ++k) {
                 }
             }
         }
@@ -2008,10 +2011,10 @@ public:
     }
 };
 
-// Lossless compact SNV LocusCounts for fused calibration chunks (248 B vs 696 B for CandidateCall).
+// Lossless compact SNV LocusCounts for fused calibration chunks (248 B vs 704 B for CandidateCall).
 // Any locus with a count > 65535 or hplen > 255 falls back losslessly to DeferredChunk::deferred_overflow.
 struct CompactDeferredSnv {
-    static constexpr int kNumU16 = 117;  // Exact number of int32_t count fields in LocusCounts.
+    static constexpr int kNumU16 = 118;  // Exact number of int32_t count fields in LocusCounts (incl. 8 phase + t_del_span).
     int64_t pos0 = 0;
     uint16_t cnt[kNumU16]{};
     uint8_t ref_idx = 0;
@@ -2028,7 +2031,7 @@ struct CompactDeferredSnv {
             c.n_q3_f1_g[0], c.n_q3_f1_g[1], c.n_q3_f1_g[2], c.n_q3_f1_g[3], c.n_q3_f1_g[4], c.n_q3_f1_g[5], c.n_q3_f1_g[6], c.n_q3_f1_g[7], c.n_q3_f1_g[8],
             c.k_q3_f2_g[0], c.k_q3_f2_g[1], c.k_q3_f2_g[2], c.k_q3_f2_g[3], c.k_q3_f2_g[4], c.k_q3_f2_g[5], c.k_q3_f2_g[6], c.k_q3_f2_g[7], c.k_q3_f2_g[8],
             c.n_q3_f2_g[0], c.n_q3_f2_g[1], c.n_q3_f2_g[2], c.n_q3_f2_g[3], c.n_q3_f2_g[4], c.n_q3_f2_g[5], c.n_q3_f2_g[6], c.n_q3_f2_g[7], c.n_q3_f2_g[8],
-            c.t_ss_ref, c.t_ss_alt, c.t_other_alt,
+            c.t_ss_ref, c.t_ss_alt, c.t_other_alt, c.t_del_span,
             c.t_alt_f1r2, c.t_alt_f2r1, c.t_ref_f1r2, c.t_ref_f2r1,
             c.t_alt_fwd, c.t_alt_rev, c.t_ref_fwd, c.t_ref_rev,
             c.t_alt_fwd_e[0], c.t_alt_fwd_e[1], c.t_alt_fwd_e[2],
@@ -2077,7 +2080,7 @@ struct CompactDeferredSnv {
         for (int i = 0; i < 9; ++i) c.n_q3_f1_g[i] = cnt[k++];
         for (int i = 0; i < 9; ++i) c.k_q3_f2_g[i] = cnt[k++];
         for (int i = 0; i < 9; ++i) c.n_q3_f2_g[i] = cnt[k++];
-        c.t_ss_ref = cnt[k++]; c.t_ss_alt = cnt[k++]; c.t_other_alt = cnt[k++];
+        c.t_ss_ref = cnt[k++]; c.t_ss_alt = cnt[k++]; c.t_other_alt = cnt[k++]; c.t_del_span = cnt[k++];
         c.t_alt_f1r2 = cnt[k++]; c.t_alt_f2r1 = cnt[k++]; c.t_ref_f1r2 = cnt[k++]; c.t_ref_f2r1 = cnt[k++];
         c.t_alt_fwd = cnt[k++]; c.t_alt_rev = cnt[k++]; c.t_ref_fwd = cnt[k++]; c.t_ref_rev = cnt[k++];
         for (int i = 0; i < 3; ++i) c.t_alt_fwd_e[i] = cnt[k++];
@@ -2507,16 +2510,20 @@ struct ChunkCalState {
                             }
                         }
                     }
+                }
+                {
                     const uint32_t idp_t_all = sat16(s.ind_dp + aall + aed0 + aed1);
                     if (idp_t_all >= 15u && idp_t_all <= 1000u) {
-                        const int rbin_i = static_cast<int>(rb4_p[u]);
+                        const int rbin_i = static_cast<int>(rb4_p[static_cast<std::size_t>(t_flush)]);
                         const int bi_i = static_cast<int>(rtbb_ind_lut()[idp_t_all]);
                         const uint32_t tins = static_cast<uint32_t>(s.ins) + static_cast<uint32_t>(s.ins_long);
                         const uint32_t tdel = static_cast<uint32_t>(s.del) + static_cast<uint32_t>(s.del_long);
-                        s_out.n_rtbb_ind_dpsum[rbin_i][bi_i] += idp_t_all;
-                        s_out.n_rtbb_ind_sites[rbin_i][bi_i] += 1;
-                        if (tins < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.n_rtbb_ins_hist[rbin_i][bi_i][tins] += 1;
-                        if (tdel < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.n_rtbb_del_hist[rbin_i][bi_i][tdel] += 1;
+                        if (collect_t_rtbb) {
+                            s_out.n_rtbb_ind_dpsum[rbin_i][bi_i] += idp_t_all;
+                            s_out.n_rtbb_ind_sites[rbin_i][bi_i] += 1;
+                            if (tins < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.n_rtbb_ins_hist[rbin_i][bi_i][tins] += 1;
+                            if (tdel < static_cast<uint32_t>(CalStats::kRtbbIndK)) s_out.n_rtbb_del_hist[rbin_i][bi_i][tdel] += 1;
+                        }
                     }
                 }
                 if (dp >= 10u && alt_tot * 20u < dp * 3u) {
@@ -2966,8 +2973,8 @@ struct ChunkCalState {
             if (f1r2) s_out.bg_ref_f1r2 += bg_add;
             if (!is_rev) s_out.bg_ref_fwd += bg_add;
         }
-        const uint8_t nm_ref_bit = (nm_tot >= 4) ? 32u : 0u;
-        const uint8_t nm_mm_bit = (nm_tot >= 5) ? 32u : 0u;
+        const uint8_t nm_ref_bit = (bin_nm(nm_tot, qlen) < 2) ? 32u : 0u;
+        const uint8_t nm_mm_bit = (bin_nm(std::max(0, nm_tot - 1), qlen) < 2) ? 32u : 0u;
         for (int ei = 0; ei < n_ev; ++ei) {
             const uint16_t ev = ev_ptr[ei];
             if (ev & 64u) s_out.mm_feat_hist[(ev & 31u) | nm_mm_bit] += 1;
@@ -5069,6 +5076,136 @@ inline void accumulate_cov_obs(LocusCounts& lc, const CollapsedObs& o, bool is_a
     }
 }
 
+inline int read_base_at_pos(const ReadView& rv, int64_t target_g) noexcept {
+    if (target_g < rv.pos || target_g >= rv.rend) return -1;
+    const uint32_t* cig = rv.cigar; const uint32_t nc = rv.n_cigar;
+    int64_t rp = rv.pos; int32_t qp = 0;
+    for (uint32_t ci = 0; ci < nc; ++ci) {
+        const int op = bam_cigar_op(cig[ci]);
+        const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+            if (rp <= target_g && target_g < rp + ln) {
+                const int32_t qi = qp + static_cast<int32_t>(target_g - rp);
+                if (qi >= 0 && qi < rv.qlen) {
+                    const uint8_t bq = bam_bq_at(rv.qual, qi, rv.qlen, rv.has_qual != 0);
+                    if (rv.has_qual && bq < 13) return -1;
+                    return seq4_to_idx(bam_seqi(rv.seq, qi));
+                }
+                return -1;
+            }
+            rp += ln; qp += ln;
+        } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) { qp += ln; }
+        else if (op == BAM_CDEL || op == BAM_CREF_SKIP) {
+            if (rp <= target_g && target_g < rp + ln) return -1;
+            rp += ln;
+        }
+        if (rp > target_g) break;
+    }
+    return -1;
+}
+
+
+struct GermIndelEntry {
+    int64_t pos0 = 0;
+    int32_t slen = 0; // +len for INS, -len for DEL
+    uint16_t n_allele = 0;
+    uint16_t n_dp = 0;
+};
+
+struct NormalContigData {
+    std::vector<GermIndelEntry> germ_indels;
+};
+
+// Smooth, monotone, allele-specific normal indel masking weight in [0, 1]:
+// 0% normal support for exact (pos0, slen) -> 1.0 (unmasked); >= 50% germline het -> 0.0 (masked).
+inline double germ_indel_keep_weight(const NormalContigData* npd, int64_t anc_pos, int32_t slen) noexcept {
+    if (!npd || npd->germ_indels.empty()) return 1.0;
+    const auto& v = npd->germ_indels;
+    auto it = std::lower_bound(v.begin(), v.end(), anc_pos,
+        [](const GermIndelEntry& e, int64_t p) { return e.pos0 < p; });
+    for (; it != v.end() && it->pos0 == anc_pos; ++it) {
+        if (it->slen == slen) {
+            if (it->n_dp < 4u) return 1.0;
+            const double frac = static_cast<double>(it->n_allele) / static_cast<double>(it->n_dp);
+            return std::clamp(1.0 - 2.0 * frac, 0.0, 1.0);
+        }
+    }
+    return 1.0;
+}
+
+// Fast CIGAR-only parallel tile scan of Normal BAM for allele-specific germline indels (zero faidx/seq/qual decoding!).
+inline void prescan_normal_indel_tile(
+    ThreadHandles& h,
+    const std::string& chrom,
+    int64_t t_lo,
+    int64_t t_hi,
+    std::vector<GermIndelEntry>& out
+) {
+    if (!h.nf || !h.ni || !h.nh || t_hi <= t_lo) return;
+    const int ntid = sam_hdr_name2tid(h.nh.get(), chrom.c_str());
+    if (ntid < 0) return;
+    const int64_t span = t_hi - t_lo;
+    std::vector<uint16_t> ind_dp(static_cast<std::size_t>(span), 0);
+    std::unordered_map<uint64_t, uint16_t> ind_counts;
+    HtsItrPtr itr(sam_itr_queryi(h.ni.get(), ntid, static_cast<hts_pos_t>(t_lo), static_cast<hts_pos_t>(t_hi)));
+    if (itr) {
+        while (safe_sam_itr_next(h.nf.get(), itr.get(), h.b.get()) >= 0) {
+            bam1_t* pb = h.b.get();
+            const uint16_t fl = pb->core.flag;
+            if (fl & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FQCFAIL)) continue;
+            if (fl & BAM_FDUP) {
+                const FastAuxTags ptags = scan_bam_aux_fast<true, false>(pb);
+                if (!ptags.mi && !ptags.rx) continue;
+            }
+            if (static_cast<int>(pb->core.qual) < 5) continue;
+            const uint32_t nc = pb->core.n_cigar;
+            if (nc == 0) continue;
+            const uint32_t* cig = bam_get_cigar(pb);
+            int64_t rp = pb->core.pos;
+            for (uint32_t ci = 0; ci < nc; ++ci) {
+                const int op = bam_cigar_op(cig[ci]);
+                const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+                if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                    const int64_t ks = std::max<int64_t>(0, t_lo - rp);
+                    const int64_t ke = std::min<int64_t>(ln, t_hi - rp);
+                    for (int64_t k = ks; k < ke; ++k) {
+                        uint16_t& d = ind_dp[static_cast<std::size_t>(rp + k - t_lo)];
+                        if (d < 65535u) ++d;
+                    }
+                    rp += ln;
+                } else if (op == BAM_CINS) {
+                    const int64_t anc = rp - 1;
+                    if (anc >= t_lo && anc < t_hi && ln >= 1 && ln <= 500) {
+                        const uint64_t key = (static_cast<uint64_t>(anc - t_lo) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(ln));
+                        uint16_t& c = ind_counts[key];
+                        if (c < 65535u) ++c;
+                    }
+                } else if (op == BAM_CDEL) {
+                    const int64_t anc = rp - 1;
+                    if (anc >= t_lo && anc < t_hi && ln >= 1 && ln <= 500) {
+                        const uint64_t key = (static_cast<uint64_t>(anc - t_lo) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(1000 + ln));
+                        uint16_t& c = ind_counts[key];
+                        if (c < 65535u) ++c;
+                    }
+                    rp += ln;
+                } else if (op == BAM_CREF_SKIP) {
+                    rp += ln;
+                }
+                if (rp >= t_hi) break;
+            }
+        }
+    }
+    for (const auto& kv : ind_counts) {
+        const int64_t u = static_cast<int64_t>(kv.first >> 16);
+        const uint16_t code = static_cast<uint16_t>(kv.first & 0xFFFFu);
+        const int32_t slen = (code >= 1000u) ? -static_cast<int32_t>(code - 1000u) : static_cast<int32_t>(code);
+        const uint16_t dp_u = ind_dp[static_cast<std::size_t>(u)];
+        if (kv.second >= 1u && dp_u >= 4u) {
+            out.push_back({t_lo + u, slen, kv.second, dp_u});
+        }
+    }
+}
+
 inline void finish_chunk_post_ch(
     ThreadHandles& h,
     const Interval& iv,
@@ -5083,6 +5220,7 @@ inline void finish_chunk_post_ch(
     std::map<NormIndelKey, LocusCounts>& norm_indels,
     const RealignPool& ra_t_pool,
     const RealignPool& ra_n_pool,
+    const NormalContigData* npd,
     ChunkOut& out
 ) {
     ThreadScratch& sc = h.sc;
@@ -5401,6 +5539,99 @@ inline void finish_chunk_post_ch(
             }
             auto rh_hp = homopolymer_runs(rh_s);
             auto ah_hp = homopolymer_runs(ah_s);
+            std::array<std::vector<uint8_t>, 2> nh{};
+            std::array<std::vector<uint8_t>, 2> nh_hp{};
+            int n_nh = 0;
+            if (has_normal && h.nf && h.ni && ntid_ra >= 0) {
+                auto norm_n_indel = [&](int64_t anc0, bool is_del_n, int dlen_n, const std::string& iseq_n, NormIndelKey& out_nk) -> bool {
+                    if (anc0 < rs0 || anc0 >= rs0 + rlen) return false;
+                    std::string nr, na;
+                    if (is_del_n) {
+                        if (dlen_n <= 0 || anc0 + 1 + dlen_n > rs0 + rlen) return false;
+                        nr = ref.substr(static_cast<size_t>(anc0 - rs0), static_cast<size_t>(1 + dlen_n));
+                        na = nr.substr(0, 1);
+                    } else {
+                        if (iseq_n.empty()) return false;
+                        nr = ref.substr(static_cast<size_t>(anc0 - rs0), 1);
+                        na = nr + iseq_n;
+                    }
+                    int64_t p_n = anc0;
+                    normalize_indel(ref, rs0, p_n, nr, na);
+                    out_nk = NormIndelKey{p_n, std::move(nr), std::move(na)};
+                    return true;
+                };
+                std::map<NormIndelKey, int> n_comp_cnt;
+                int n_tot_ra_n = 0;
+                auto tally_n_ind = [&](const ReadView& rv) -> bool {
+                    if (rv.qlen < 25 || static_cast<int>(rv.resolve_mq(false)) < 20) return true;
+                    ++n_tot_ra_n;
+                    const uint32_t* cig = rv.cigar;
+                    const uint32_t nc = rv.n_cigar;
+                    const uint8_t* sq = rv.seq;
+                    int64_t rp = rv.pos; int32_t qp = 0;
+                    for (uint32_t ci = 0; ci < nc; ++ci) {
+                        const int op = bam_cigar_op(cig[ci]);
+                        const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+                        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) { rp += ln; qp += ln; }
+                        else if (op == BAM_CSOFT_CLIP) { qp += ln; }
+                        else if (op == BAM_CREF_SKIP) { rp += ln; }
+                        else if (op == BAM_CINS) {
+                            if (ln > 0 && ln <= kMaxIndelLen && rp >= pos0 - 6 && rp <= pos0 + static_cast<int64_t>(ra.size()) + 16) {
+                                std::string iseq(static_cast<size_t>(ln), 'N');
+                                for (int j = 0; j < ln && qp + j < rv.qlen; ++j) {
+                                    int ib = seq4_to_idx(bam_seqi(sq, qp + j));
+                                    if (ib >= 0) iseq[static_cast<size_t>(j)] = idx_to_base(ib);
+                                }
+                                NormIndelKey cnk;
+                                if (norm_n_indel(rp - 1, false, 0, iseq, cnk) && (cnk < kv.first || kv.first < cnk)) {
+                                    n_comp_cnt[cnk] += 1;
+                                }
+                            }
+                            qp += ln;
+                        } else if (op == BAM_CDEL) {
+                            if (ln > 0 && ln <= kMaxIndelLen && rp >= pos0 - 6 && rp <= pos0 + static_cast<int64_t>(ra.size()) + 16) {
+                                NormIndelKey cnk;
+                                if (norm_n_indel(rp - 1, true, ln, std::string{}, cnk) && (cnk < kv.first || kv.first < cnk)) {
+                                    n_comp_cnt[cnk] += 1;
+                                }
+                            }
+                            rp += ln;
+                        }
+                        if (rp > pos0 + static_cast<int64_t>(ra.size()) + 20) break;
+                    }
+                    return true;
+                };
+                auto npit = ra_n_pool.ranges.find(pos0);
+                if (npit != ra_n_pool.ranges.end()) {
+                    for (std::size_t ri_i = npit->second.first; ri_i < npit->second.second; ++ri_i) {
+                        tally_n_ind(ra_n_pool.view(ri_i));
+                    }
+                } else {
+                    for_each_read_window(empty_cache, h.nf.get(), h.ni.get(), ntid_ra, ch.has_umi, b, std::max<int64_t>(0, pos0 - 2), pos0 + 3, tally_n_ind);
+                }
+                std::vector<std::pair<int, NormIndelKey>> top_n;
+                for (const auto& nk_kv : n_comp_cnt) {
+                    if (nk_kv.second >= 4 && nk_kv.second * 4 >= std::max(16, n_tot_ra_n)) top_n.emplace_back(nk_kv.second, nk_kv.first);
+                }
+                std::sort(top_n.begin(), top_n.end(), [](const auto& a, const auto& b_i) {
+                    return a.first != b_i.first ? (a.first > b_i.first) : (a.second < b_i.second);
+                });
+                for (const auto& item : top_n) {
+                    if (n_nh >= 2) break;
+                    const auto& cnk = item.second;
+                    const int64_t np0 = cnk.pos0;
+                    if (np0 < h_beg + 8 || np0 + static_cast<int64_t>(cnk.ref.size()) > h_end - 8) continue;
+                    std::string nh_s = rh_s.substr(0, static_cast<size_t>(np0 - h_beg)) + cnk.alt
+                                     + rh_s.substr(static_cast<size_t>(np0 - h_beg + static_cast<int64_t>(cnk.ref.size())));
+                    nh[n_nh].resize(nh_s.size());
+                    for (size_t i = 0; i < nh_s.size(); ++i) {
+                        int b_i = base_to_idx(nh_s[i]);
+                        nh[n_nh][i] = (b_i >= 0) ? static_cast<uint8_t>(b_i) : 4u;
+                    }
+                    nh_hp[n_nh] = homopolymer_runs(nh_s);
+                    ++n_nh;
+                }
+            }
             int band = realign_band_half(idiff);
             auto realign_bam = [&](samFile* sf, hts_idx_t* si_idx, int tid_use, bool is_tum,
                                    LocusCollapsed& out_lc, int32_t& out_ref, int32_t& out_alt) {
@@ -5440,13 +5671,58 @@ inline void finish_chunk_post_ch(
                                 ? static_cast<int>((rv.pos + ah_shift - lead_sc) - h_beg)
                                 : center_rh;
                         }
-                        int q_lo = 0;
-                        if (center_rh < 4) q_lo = std::max(q_lo, 4 - center_rh);
-                        if (center_ah < 4) q_lo = std::max(q_lo, 4 - center_ah);
-                        int q_hi = ql;
-                        if (center_rh + q_hi > static_cast<int>(rh.size()) - 4) q_hi = std::max(q_lo, static_cast<int>(rh.size()) - 4 - center_rh);
-                        if ((split_del || split_ins || rbp_lclip_only) && center_ah + q_hi > static_cast<int>(ah.size()) - 4) {
-                            q_hi = std::max(q_lo, static_cast<int>(ah.size()) - 4 - center_ah);
+                        int q_lo = 0, q_hi = ql;
+                        int eff_center_rh = center_rh, eff_center_ah = center_ah;
+                        int q_anc_cigar = -1;
+                        uint32_t ci_anc_cigar = 0; int64_t rp_anc_cigar = rv.pos; int32_t qp_anc_cigar = 0;
+                        if (!rbp_lclip_only && (rv.pos < h_beg + 4 || rv.rend > h_end - 4)) {
+                            const int64_t loc_pad = std::max<int64_t>(55, static_cast<int64_t>(idiff) + 35);
+                            const int64_t r_lo_t = std::max(h_beg + 4, pos0 - loc_pad);
+                            const int64_t r_hi_t = std::min(h_end - 4, pos0 + static_cast<int64_t>(ra.size()) + loc_pad);
+                            int64_t rp_c = rv.pos; int qp_c = 0;
+                            int q_lo_f = -1, q_hi_f = -1;
+                            int64_t r_at_qlo = r_lo_t;
+                            for (uint32_t ci = 0; ci < nc; ++ci) {
+                                const int op = bam_cigar_op(cig[ci]);
+                                const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+                                if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                                    if (q_lo_f < 0 && rp_c + ln > r_lo_t) {
+                                        const int64_t off = std::max<int64_t>(0, r_lo_t - rp_c);
+                                        q_lo_f = qp_c + static_cast<int>(off);
+                                        r_at_qlo = rp_c + off;
+                                    }
+                                    if (q_anc_cigar < 0 && rp_c + ln > pos0) {
+                                        q_anc_cigar = qp_c + static_cast<int>(std::max<int64_t>(0, pos0 - rp_c));
+                                        ci_anc_cigar = ci; rp_anc_cigar = rp_c; qp_anc_cigar = qp_c;
+                                    }
+                                    if (rp_c < r_hi_t) {
+                                        q_hi_f = qp_c + static_cast<int>(std::min<int64_t>(ln, r_hi_t - rp_c));
+                                    }
+                                    rp_c += ln; qp_c += ln;
+                                } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) {
+                                    if (q_lo_f >= 0 && rp_c < r_hi_t) q_hi_f = qp_c + ln;
+                                    qp_c += ln;
+                                } else if (op == BAM_CDEL || op == BAM_CREF_SKIP) {
+                                    if (q_lo_f < 0 && rp_c + ln > r_lo_t) { q_lo_f = qp_c; r_at_qlo = rp_c + ln; }
+                                    if (q_anc_cigar < 0 && rp_c + ln > pos0) { q_anc_cigar = qp_c; ci_anc_cigar = ci; rp_anc_cigar = rp_c; qp_anc_cigar = qp_c; }
+                                    rp_c += ln;
+                                }
+                                if (rp_c >= r_hi_t && q_anc_cigar >= 0) break;
+                            }
+                            if (q_lo_f < 0 || q_hi_f <= q_lo_f) return true;
+                            q_lo = std::clamp(q_lo_f, 0, ql);
+                            q_hi = std::clamp(q_hi_f, q_lo, ql);
+                            eff_center_rh = static_cast<int>(r_at_qlo - h_beg) - q_lo;
+                            eff_center_ah = eff_center_rh;
+                            if (eff_center_rh + q_hi > static_cast<int>(rh.size()) - 4) q_hi = std::max(q_lo, static_cast<int>(rh.size()) - 4 - eff_center_rh);
+                            if (eff_center_ah + q_hi > static_cast<int>(ah.size()) - 4) q_hi = std::max(q_lo, static_cast<int>(ah.size()) - 4 - eff_center_ah);
+                        } else {
+                            if (center_rh < 4) q_lo = std::max(q_lo, 4 - center_rh);
+                            if (center_ah < 4) q_lo = std::max(q_lo, 4 - center_ah);
+                            if (center_rh + q_hi > static_cast<int>(rh.size()) - 4) q_hi = std::max(q_lo, static_cast<int>(rh.size()) - 4 - center_rh);
+                            if ((split_del || split_ins || rbp_lclip_only) && center_ah + q_hi > static_cast<int>(ah.size()) - 4) {
+                                q_hi = std::max(q_lo, static_cast<int>(ah.size()) - 4 - center_ah);
+                            }
                         }
                         const int sl = q_hi - q_lo;
                         if (sl < 20) return true;
@@ -5460,8 +5736,12 @@ inline void finish_chunk_post_ch(
                             rseq[static_cast<std::size_t>(i)] = (bi >= 0) ? static_cast<uint8_t>(bi) : 4u;
                             rqual[static_cast<std::size_t>(i)] = bam_bq_at(qq, q_lo + i, ql, has_q);
                         }
-                        float sr = align_read_to_hap(rseq.data(), rqual.data(), sl, rh.data(), rh_hp.data(), static_cast<int>(rh.size()), center_rh + q_lo, band, -6.9f, -1.386f, rsc);
-                        float sa = align_read_to_hap(rseq.data(), rqual.data(), sl, ah.data(), ah_hp.data(), static_cast<int>(ah.size()), center_ah + q_lo, band, -6.9f, -1.386f, rsc);
+                        float sr = align_read_to_hap(rseq.data(), rqual.data(), sl, rh.data(), rh_hp.data(), static_cast<int>(rh.size()), eff_center_rh + q_lo, band, -6.9f, -1.386f, rsc);
+                        for (int nj = 0; nj < n_nh; ++nj) {
+                            float sn = align_read_to_hap(rseq.data(), rqual.data(), sl, nh[nj].data(), nh_hp[nj].data(), static_cast<int>(nh[nj].size()), eff_center_rh + q_lo, band, -6.9f, -1.386f, rsc);
+                            if (sn > sr) sr = sn;
+                        }
+                        float sa = align_read_to_hap(rseq.data(), rqual.data(), sl, ah.data(), ah_hp.data(), static_cast<int>(ah.size()), eff_center_ah + q_lo, band, -6.9f, -1.386f, rsc);
                         if (std::abs(sa - sr) < 1.5f) return true;
                         if (rbp_lclip_only && sa <= sr) return true;
                         const int32_t al = (sa > sr) ? 1 : 0;
@@ -5472,7 +5752,7 @@ inline void finish_chunk_post_ch(
                         const uint8_t is_rev = static_cast<uint8_t>((fl & BAM_FREVERSE) != 0);
                         const uint8_t is_r2 = static_cast<uint8_t>((fl & BAM_FREAD2) != 0);
                         // Compute exact base quality, read-end, soft-clip, and mismatch covariates at pos0
-                        int q_anc = std::clamp(static_cast<int>(pos0 - (rv.pos - lead_sc)), 0, ql - 1);
+                        int q_anc = (q_anc_cigar >= 0) ? std::clamp(q_anc_cigar, 0, ql - 1) : std::clamp(static_cast<int>(pos0 - (rv.pos - lead_sc)), 0, ql - 1);
                         int bq_end = std::min(ql, q_anc + std::max(1, std::min(idiff, 8)));
                         int bq_sum = 0;
                         for (int qi = q_anc; qi < bq_end; ++qi) bq_sum += bam_bq_at(qq, qi, ql, has_q);
@@ -5488,38 +5768,47 @@ inline void finish_chunk_post_ch(
                             cd = std::min(cd, static_cast<int>(std::abs(pos0 - rv.rend)));
                             eff_clip = true;
                         }
-                        int nm_tot = 0, aln_len = 0;
-                        int64_t rp = rv.pos; int qp = 0;
-                        for (uint32_t ci = 0; ci < nc; ++ci) {
+                        double nm_tot_f = 0.0; int aln_len = 0;
+                        const int64_t nm_w_lo = std::max(rs0, pos0 - 150);
+                        const int64_t nm_w_hi = std::min(rs0 + rlen, pos0 + 151);
+                        uint32_t ci_s = 0; int64_t rp = rv.pos; int qp = 0;
+                        if (q_anc_cigar >= 0) {
+                            ci_s = ci_anc_cigar; rp = rp_anc_cigar; qp = qp_anc_cigar;
+                            while (ci_s > 0 && rp > nm_w_lo) {
+                                --ci_s; const int op_b = bam_cigar_op(cig[ci_s]); const int ln_b = static_cast<int>(bam_cigar_oplen(cig[ci_s]));
+                                if (op_b == BAM_CMATCH || op_b == BAM_CEQUAL || op_b == BAM_CDIFF) { rp -= ln_b; qp -= ln_b; }
+                                else if (op_b == BAM_CINS || op_b == BAM_CSOFT_CLIP) { qp -= ln_b; }
+                                else if (op_b == BAM_CDEL || op_b == BAM_CREF_SKIP) { rp -= ln_b; }
+                            }
+                        }
+                        for (uint32_t ci = ci_s; ci < nc; ++ci) {
                             const int op = bam_cigar_op(cig[ci]);
                             const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
                             if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-                                aln_len += ln;
-                                for (int k = 0; k < ln; ++k) {
+                                const int64_t ks = std::max<int64_t>(0, nm_w_lo - rp);
+                                const int64_t ke = std::min<int64_t>(ln, std::min<int64_t>(nm_w_hi - rp, std::max<int32_t>(0, ql - qp)));
+                                for (int64_t k = ks; k < ke; ++k) {
                                     int64_t g = rp + k;
-                                    if (g >= rs0 && g < rs0 + rlen) {
-                                        int rb_g = base_to_idx(ref[static_cast<std::size_t>(g - rs0)]);
-                                        int qb_g = seq4_to_idx(bam_seqi(sq, qp + k));
-                                        if (rb_g >= 0 && qb_g >= 0 && qb_g != rb_g) ++nm_tot;
-                                    }
+                                    int rb_g = base_to_idx(ref[static_cast<size_t>(g - rs0)]);
+                                    int qb_g = seq4_to_idx(bam_seqi(sq, qp + static_cast<int>(k)));
+                                    if (rb_g >= 0 && qb_g >= 0 && qb_g != rb_g) nm_tot_f += 1.0;
+                                    ++aln_len;
                                 }
                                 rp += ln; qp += ln;
                             } else if (op == BAM_CINS) {
-                                if (!(al == 1 && std::abs(rp - pos0) <= 2 + mhom_ra)) nm_tot += ln;
+                                if (rp >= nm_w_lo && rp < nm_w_hi && std::abs(rp - pos0) > 2 + mhom_ra) nm_tot_f += static_cast<double>(ln) * (is_tum ? germ_indel_keep_weight(npd, rp - 1, ln) : 1.0);
                                 qp += ln;
                             } else if (op == BAM_CDEL) {
-                                if (!(al == 1 && std::abs(rp - pos0) <= 2 + mhom_ra)) nm_tot += ln;
+                                if (rp + ln > nm_w_lo && rp < nm_w_hi && std::abs(rp - pos0) > 2 + mhom_ra) nm_tot_f += static_cast<double>(ln) * (is_tum ? germ_indel_keep_weight(npd, rp - 1, -ln) : 1.0);
                                 rp += ln;
-                            } else if (op == BAM_CSOFT_CLIP) {
-                                qp += ln;
-                            } else if (op == BAM_CREF_SKIP) {
-                                rp += ln;
-                            }
+                            } else if (op == BAM_CSOFT_CLIP) { qp += ln; }
+                            else if (op == BAM_CREF_SKIP) { rp += ln; }
+                            if (rp >= nm_w_hi) break;
                         }
                         ra_raw.push_back({mol_h, qh, al, rv.mi_strand, rv.has_mi, bq,
                                           static_cast<uint8_t>(std::clamp(mq, 0, kMaxSamMapq)),
                                           f1r2, is_rev, bin_end(ed), bin_clip(cd, eff_clip),
-                                          bin_nm(nm_tot, std::max(1, aln_len)), is_r2, static_cast<uint8_t>(!has_q)});
+                                          bin_nm(static_cast<int>(std::lround(nm_tot_f)), std::max(1, aln_len)), is_r2, static_cast<uint8_t>(!has_q)});
                         return true;
                     };
                     if (!rbp_lclip_only) {
@@ -5561,7 +5850,7 @@ inline void finish_chunk_post_ch(
             const int32_t orig_t_alt = lc.t_ss_alt;
             if (orig_t_dp > 0 && (tr + ta) * 10 >= orig_t_dp * 7) {
                 // Only prune/rebuild when >= 70% of spanning molecules resolve unambiguously (prevents repeat survivorship bias)
-                if (ta < orig_t_alt) {
+                if (ta < orig_t_alt || tr > lc.t_ss_ref) {
                     reset_tumor_cov_counts(lc);
                     for (const auto& o : t_lc.obs) {
                         if (o.allele == 1) accumulate_cov(lc, o, true);
@@ -5601,7 +5890,8 @@ inline void process_chunk(
     CalStats* cal_out = nullptr,
     DeferredChunk* deferred = nullptr,
     bool* n_saw_mi_out = nullptr,
-    uint64_t* call_tdp_hist = nullptr
+    uint64_t* call_tdp_hist = nullptr,
+    const NormalContigData* npd = nullptr
 ) {
     int tid = sam_hdr_name2tid(h.th.get(), iv.chrom.c_str());
     if (tid < 0) return;
@@ -5672,7 +5962,6 @@ inline void process_chunk(
     std::vector<uint8_t>& is_germ_alt = sc.is_germ_alt;
     std::vector<uint8_t> ind_is_cand(Lextu, 0);
     std::vector<int64_t> lclip_cands;
-
     // L2-resident power-of-two Pass-1 sliding ring buffers (dynamically resized for long reads)
     constexpr std::size_t kInitP1Ring = 16384;
     std::size_t t_rsz = kInitP1Ring, t_rmask = t_rsz - 1;
@@ -5817,7 +6106,71 @@ inline void process_chunk(
         v.resize(w);
     };
     // Helper computing nm_tot & aln_len with 64-bit packed-ref XOR fast path
-    auto scan_read_nm = [&](const uint8_t* seq, int32_t qlen_m, const uint32_t* cig, uint32_t nc, int64_t rstart,
+    auto scan_local_nm_ci = [&](const uint8_t* seq, int32_t qlen, const uint32_t* cigar, uint32_t nc,
+                                uint32_t ci_cur, int64_t rp_cur, int32_t qp_cur,
+                                int64_t center_g, int64_t half_w, bool is_tumor, int32_t own_slen,
+                                double& out_nm_f, int& out_aln, double& own_contrib) {
+        out_nm_f = 0.0; out_aln = 0; own_contrib = 0.0;
+        const int64_t w_lo = std::max(rs0, center_g - half_w);
+        const int64_t w_hi = std::min(rs0 + rlen, center_g + half_w + 1);
+        uint32_t ci_s = ci_cur;
+        int64_t rp_s = rp_cur;
+        int32_t qp_s = qp_cur;
+        while (ci_s > 0 && rp_s > w_lo) {
+            --ci_s;
+            const int op = bam_cigar_op(cigar[ci_s]);
+            const int ln = static_cast<int>(bam_cigar_oplen(cigar[ci_s]));
+            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) { rp_s -= ln; qp_s -= ln; }
+            else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) { qp_s -= ln; }
+            else if (op == BAM_CDEL || op == BAM_CREF_SKIP) { rp_s -= ln; }
+        }
+        int64_t rp = rp_s; int32_t qp = qp_s;
+        for (uint32_t ci = ci_s; ci < nc; ++ci) {
+            const int op = bam_cigar_op(cigar[ci]);
+            const int ln = static_cast<int>(bam_cigar_oplen(cigar[ci]));
+            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                const int64_t ks = std::max<int64_t>(0, w_lo - rp);
+                const int64_t ke = std::min<int64_t>(ln, std::min<int64_t>(w_hi - rp, std::max<int32_t>(0, qlen - qp)));
+                if (ks < ke) {
+                    out_aln += static_cast<int>(ke - ks);
+                    for (int64_t k = ks; k < ke; ++k) {
+                        const int64_t g = rp + k;
+                        const int rb = static_cast<int>(ref_idx_p[g - rs0]);
+                        const int qb = seq4_to_idx(bam_seqi(seq, qp + static_cast<int32_t>(k)));
+                        if (rb >= 0 && qb >= 0 && qb != rb) {
+                            bool gmask = false;
+                            if (is_tumor && g >= iv.start0 && g < iv.end0) {
+                                gmask = (is_germ_alt[static_cast<std::size_t>(g - iv.start0)] == static_cast<uint8_t>(qb));
+                            }
+                            if (!gmask) out_nm_f += 1.0;
+                        }
+                    }
+                }
+                rp += ln; qp += ln;
+            } else if (op == BAM_CINS) {
+                if (rp >= w_lo && rp < w_hi) {
+                    const int64_t anc_i = rp - 1;
+                    const double kw = (is_tumor && has_normal) ? germ_indel_keep_weight(npd, anc_i, ln) : 1.0;
+                    const double c_w = static_cast<double>(ln) * kw;
+                    out_nm_f += c_w;
+                    if (own_slen > 0 && anc_i == center_g && ln == own_slen) own_contrib = c_w;
+                }
+                qp += ln;
+            } else if (op == BAM_CDEL) {
+                if (rp + ln > w_lo && rp < w_hi) {
+                    const int64_t anc_i = rp - 1;
+                    const double kw = (is_tumor && has_normal) ? germ_indel_keep_weight(npd, anc_i, -ln) : 1.0;
+                    const double c_w = static_cast<double>(ln) * kw;
+                    out_nm_f += c_w;
+                    if (own_slen < 0 && anc_i == center_g && -ln == own_slen) own_contrib = c_w;
+                }
+                rp += ln;
+            } else if (op == BAM_CSOFT_CLIP) qp += ln;
+            else if (op == BAM_CREF_SKIP) rp += ln;
+            if (rp >= w_hi) break;
+        }
+    };
+    [[maybe_unused]] auto scan_read_nm = [&](const uint8_t* seq, int32_t qlen_m, const uint32_t* cig, uint32_t nc, int64_t rstart,
                             bool is_tumor, int64_t& sc_left, int64_t& sc_right, bool& has_clip, int& nm_tot, int& aln_len) {
         sc_left = -1; sc_right = -1; has_clip = false; nm_tot = 0; aln_len = 0;
         const uint8_t* germ_p = is_germ_alt.data();
@@ -5862,10 +6215,12 @@ inline void process_chunk(
                 }
                 rp += ln; qp += ln;
             } else if (op == BAM_CINS) {
-                if (is_tumor) nm_tot += ln;
+                const double kw = (is_tumor && has_normal) ? germ_indel_keep_weight(npd, rp - 1, ln) : 1.0;
+                if (is_tumor) nm_tot += static_cast<int>(std::lround(static_cast<double>(ln) * kw));
                 qp += ln;
             } else if (op == BAM_CDEL) {
-                if (is_tumor) nm_tot += ln;
+                const double kw = (is_tumor && has_normal) ? germ_indel_keep_weight(npd, rp - 1, -ln) : 1.0;
+                if (is_tumor) nm_tot += static_cast<int>(std::lround(static_cast<double>(ln) * kw));
                 rp += ln;
             } else if (op == BAM_CREF_SKIP) {
                 rp += ln;
@@ -6399,8 +6754,15 @@ inline void process_chunk(
 
                     int64_t sc_left = -1, sc_right = -1;
                     bool has_clip = false;
-                    int nm_tot = 0, aln_len = 0;
-                    scan_read_nm(seq, qlen, cigar, nc, rstart, is_tumor, sc_left, sc_right, has_clip, nm_tot, aln_len);
+                    bool full_nm_cached = false;
+                    double full_nm_f = 0.0;
+                    int full_aln_len = 0;
+                    if (nc > 0) {
+                        const uint32_t l0 = (nc > 1 && bam_cigar_op(cigar[0]) == BAM_CHARD_CLIP) ? 1u : 0u;
+                        if (bam_cigar_op(cigar[l0]) == BAM_CSOFT_CLIP && bam_cigar_oplen(cigar[l0]) >= 3) { sc_left = rstart; has_clip = true; }
+                        const uint32_t r0 = (nc > 1 && bam_cigar_op(cigar[nc - 1]) == BAM_CHARD_CLIP) ? (nc - 2u) : (nc - 1u);
+                        if (bam_cigar_op(cigar[r0]) == BAM_CSOFT_CLIP && bam_cigar_oplen(cigar[r0]) >= 3) { sc_right = rv.rend; has_clip = true; }
+                    }
 
                     int64_t rp = rstart;
                     int32_t qp = 0;
@@ -6430,9 +6792,19 @@ inline void process_chunk(
                                                 int cd = 999;
                                                 if (sc_left >= 0) cd = std::min(cd, static_cast<int>(std::abs(g - sc_left)));
                                                 if (sc_right >= 0) cd = std::min(cd, static_cast<int>(std::abs(g - sc_right)));
-                                                const int ex_nm = std::max(0, nm_tot - (qb != rb ? 1 : 0));
+                                                double loc_nm_f = 0.0, own_c = 0.0; int loc_aln = 0;
+                                                if (rv.pos >= g - 150 && rv.rend <= g + 151) {
+                                                    if (!full_nm_cached) {
+                                                        scan_local_nm_ci(seq, qlen, cigar, nc, ci, rp, qp, g, 150, is_tumor, 0, full_nm_f, full_aln_len, own_c);
+                                                        full_nm_cached = true;
+                                                    }
+                                                    loc_nm_f = full_nm_f; loc_aln = full_aln_len;
+                                                } else {
+                                                    scan_local_nm_ci(seq, qlen, cigar, nc, ci, rp, qp, g, 150, is_tumor, 0, loc_nm_f, loc_aln, own_c);
+                                                }
+                                                const int ex_nm = std::max(0, static_cast<int>(std::lround(loc_nm_f)) - (qb != rb ? 1 : 0));
                                                 RawReadObs obs{mol_h, qh, qb, mis, static_cast<uint8_t>(has_mi), bq, mq, f1r2, is_rev,
-                                                    bin_end(ed), bin_clip(cd, has_clip), bin_nm(ex_nm, aln_len), is_r2, static_cast<uint8_t>(!has_qual)};
+                                                    bin_end(ed), bin_clip(cd, has_clip), bin_nm(ex_nm, std::max(1, loc_aln)), is_r2, static_cast<uint8_t>(!has_qual)};
                                                 if (is_tumor) t_snv_obs[static_cast<std::size_t>(sid)].push_back(obs);
                                                 else n_snv_obs[static_cast<std::size_t>(sid)].push_back(obs);
                                             }
@@ -6510,17 +6882,27 @@ inline void process_chunk(
                                             }
                                             if (ial >= 0) {
                                                 int ed = std::min(qp + k, qlen - 1 - (qp + k));
-                                                int cd = 999; bool eff_clip = has_clip; int ex_nm = nm_tot; int eff_aln = aln_len;
+                                                int cd = 999; bool eff_clip = has_clip; int ex_nm = 0; int eff_aln = 1;
                                                 if (resolved_rclip) {
                                                     if (sc_left >= 0) cd = static_cast<int>(std::abs(g - sc_left));
                                                     eff_clip = (sc_left >= 0);
-                                                    ex_nm = nm_tot + clip_mm;
-                                                    eff_aln = aln_len + clip_chk;
+                                                    double loc_nm_f = 0.0, own_c = 0.0; int loc_aln = 0;
+                                                    scan_local_nm_ci(seq, qlen, cigar, nc, ci, rp, qp, g, 150, is_tumor, 0, loc_nm_f, loc_aln, own_c);
+                                                    ex_nm = static_cast<int>(std::lround(loc_nm_f)) + clip_mm;
+                                                    eff_aln = std::max(1, loc_aln) + clip_chk;
                                                 } else {
                                                     int own_len = (ial > 0 && k == ln - 1 && ci + 1 < nc) ? bam_cigar_oplen(cigar[ci + 1]) : 0;
                                                     if (sc_left >= 0) cd = std::min(cd, static_cast<int>(std::abs(g - sc_left)));
                                                     if (sc_right >= 0) cd = std::min(cd, static_cast<int>(std::abs(g - sc_right)));
-                                                    ex_nm = std::max(0, nm_tot - own_len);
+                                                    int32_t own_slen = 0;
+                                                    if (own_len > 0 && ci + 1 < nc) {
+                                                        const int nop2 = bam_cigar_op(cigar[ci + 1]);
+                                                        own_slen = (nop2 == BAM_CINS) ? own_len : ((nop2 == BAM_CDEL) ? -own_len : 0);
+                                                    }
+                                                    double loc_nm_f = 0.0, own_c = 0.0; int loc_aln = 0;
+                                                    scan_local_nm_ci(seq, qlen, cigar, nc, ci, rp, qp, g, 150, is_tumor, own_slen, loc_nm_f, loc_aln, own_c);
+                                                    ex_nm = std::max(0, static_cast<int>(std::lround(loc_nm_f - own_c)));
+                                                    eff_aln = std::max(1, loc_aln);
                                                 }
                                                 RawReadObs obs{mol_h, qh, ial, mis, static_cast<uint8_t>(has_mi), bq, mq, f1r2, is_rev,
                                                     bin_end(ed), bin_clip(cd, eff_clip), bin_nm(ex_nm, eff_aln), is_r2, static_cast<uint8_t>(!has_qual)};
@@ -6535,7 +6917,32 @@ inline void process_chunk(
                             rp += ln; qp += ln;
                         } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) {
                             qp += ln;
-                        } else if (op == BAM_CDEL || op == BAM_CREF_SKIP) {
+                        } else if (op == BAM_CDEL) {
+                            const int64_t seg_lo = std::max(lo, rp);
+                            const int64_t seg_hi = std::min(hi, rp + ln);
+                            if (seg_lo < seg_hi) {
+                                while (ip < ap_n && ap_p[ip] < seg_lo) ++ip;
+                                while (ip < ap_n && ap_p[ip] < seg_hi) {
+                                    const int64_t g = ap_p[ip];
+                                    const int64_t loff = g - id_base;
+                                    if (loff >= 0 && loff < id_len_snv) {
+                                        const int32_t sid = snv_id_p[static_cast<std::size_t>(loff)];
+                                        if (sid >= 0) {
+                                            const int ed = std::min(qp, std::max(0, qlen - 1 - qp));
+                                            int cd = 999;
+                                            if (sc_left >= 0) cd = std::min(cd, static_cast<int>(std::abs(g - sc_left)));
+                                            if (sc_right >= 0) cd = std::min(cd, static_cast<int>(std::abs(g - sc_right)));
+                                            RawReadObs obs{mol_h, qh, 4, mis, static_cast<uint8_t>(has_mi), 30, mq, f1r2, is_rev,
+                                                bin_end(ed), bin_clip(cd, has_clip), uint8_t(2), is_r2, 0};
+                                            if (is_tumor) t_snv_obs[static_cast<std::size_t>(sid)].push_back(obs);
+                                            else n_snv_obs[static_cast<std::size_t>(sid)].push_back(obs);
+                                        }
+                                    }
+                                    ++ip;
+                                }
+                            }
+                            rp += ln;
+                        } else if (op == BAM_CREF_SKIP) {
                             rp += ln;
                         }
                     }
@@ -6558,7 +6965,7 @@ inline void process_chunk(
             const int64_t g = snv_cands[sid];
             const int rb = static_cast<int>(ref_idx_p[g - rs0]);
             if (rb < 0) continue;
-            collapse_observations(t_snv_obs[sid], 4, t_lc);
+            collapse_observations(t_snv_obs[sid], 5, t_lc);
             int cnt_dup[4] = {0, 0, 0, 0};
             int cnt_all[4] = {0, 0, 0, 0};
             for (const auto& o : t_lc.obs) {
@@ -6586,21 +6993,28 @@ inline void process_chunk(
             lc.t_n_dup_tot = t_lc.n_dup_tot;
             for (int32_t da : t_lc.disc_alleles) if (da == best_a) lc.t_k_disc++;
             int n_all[4] = {0, 0, 0, 0};
+            int n_del_span = 0;
             if (has_normal) {
-                collapse_observations(n_snv_obs[sid], 4, n_lc);
+                collapse_observations(n_snv_obs[sid], 5, n_lc);
                 for (const auto& o : n_lc.obs) {
-                    if (o.allele >= 0 && o.allele < 4 && (o.is_duplex || ((o.no_qual || o.bq >= kMinNormalSnvBq) && o.mq >= 5))) {
+                    if (o.allele >= 0 && o.allele < 4 && (o.is_duplex || ((o.no_qual || o.bq >= kMinNormalSnvBq) && (o.mq >= 5 || o.allele != rb)))) {
                         n_all[o.allele]++;
                         if (o.allele == rb) accumulate_norm_ref_geom(lc, o);
+                    } else if (o.allele == 4 && o.mq >= 5) {
+                        ++n_del_span;
                     }
                 }
-                lc.n_dp = n_all[0] + n_all[1] + n_all[2] + n_all[3];
+                lc.n_dp = n_all[0] + n_all[1] + n_all[2] + n_all[3] + n_del_span;
                 lc.n_alt = n_all[best_a];
             }
             for (const auto& o : t_lc.obs) {
-                if (o.allele == best_a) accumulate_cov(lc, o, true);
-                else if (o.allele == rb) accumulate_cov(lc, o, false);
-                else if (o.allele >= 0 && o.allele < 4) {
+                if (o.allele == best_a) {
+                    accumulate_cov(lc, o, true);
+                } else if (o.allele == rb) {
+                    accumulate_cov(lc, o, false);
+                } else if (o.allele == 4) {
+                    if (o.mq >= 20) lc.t_del_span++;
+                } else if (o.allele >= 0 && o.allele < 4) {
                     bool is_germ_other = has_normal && lc.n_dp >= 10 && n_all[o.allele] * 5 >= lc.n_dp;
                     if (!is_germ_other && o.bq >= 20 && o.mq >= 20) lc.t_other_alt++;
                 }
@@ -6976,18 +7390,17 @@ inline void process_chunk(
                         }
                     }
                     if (static_cast<uint32_t>(t_indel[t_flush]) + static_cast<uint32_t>(t_rclip[static_cast<std::size_t>(t_flush)]) >= 2u) {
-                        if (!(has_normal && ndp_c >= 15u && static_cast<uint32_t>(n_indel[t_flush]) * 10u >= ndp_c * 3u)) {
+                        const uint32_t ti_c = static_cast<uint32_t>(t_indel[t_flush]);
+                        const uint32_t ni_c = static_cast<uint32_t>(n_indel[t_flush]);
+                        if (!(has_normal && ndp_c >= 15u && ni_c * 10u >= ndp_c * 3u && ti_c < 4u)) {
                             ind_is_cand[static_cast<std::size_t>(t_flush)] = 1;
                             tile_ind.push_back(iv.start0 + t_flush);
                         }
                     }
                 } else {
                     if (static_cast<uint32_t>(t_indel[t_flush]) + static_cast<uint32_t>(t_rclip[static_cast<std::size_t>(t_flush)]) >= 2u) {
-                        uint32_t ndp_c = has_normal ? (static_cast<uint32_t>(n_cnt_p[ns4]) + n_cnt_p[ns4 + 1] + n_cnt_p[ns4 + 2] + n_cnt_p[ns4 + 3]) : 0u;
-                        if (!(has_normal && ndp_c >= 15u && static_cast<uint32_t>(n_indel[t_flush]) * 10u >= ndp_c * 3u)) {
-                            ind_is_cand[static_cast<std::size_t>(t_flush)] = 1;
-                            tile_ind.push_back(iv.start0 + t_flush);
-                        }
+                        ind_is_cand[static_cast<std::size_t>(t_flush)] = 1;
+                        tile_ind.push_back(iv.start0 + t_flush);
                     }
                 }
                 std::memset(&t_cnt_p[ts4], 0, 8);
@@ -7596,7 +8009,7 @@ inline void process_chunk(
         deferred->ntid = ntid_chunk;
         return;
     }
-    finish_chunk_post_ch(h, iv, ch, *ictx, has_normal, tid, ntid_chunk, ref, rs0, t_sv_sa, norm_indels, sc.ra_t_pool, sc.ra_n_pool, out);
+    finish_chunk_post_ch(h, iv, ch, *ictx, has_normal, tid, ntid_chunk, ref, rs0, t_sv_sa, norm_indels, sc.ra_t_pool, sc.ra_n_pool, npd, out);
 }
 
 // Safe htslib VCF/VCF.GZ loader for tumor-only population-AF (INFO/AF) and PON priors.
@@ -7840,6 +8253,87 @@ inline ScanResult scan_and_call_htslib(
     (void)cal_ok;
     const ChannelModel empty_ch{};
 
+    // Parallel CIGAR-only Normal germline-indel scan across merged [start - 200 bp, end + 200 bp) spans,
+    // split into <= 2 Mb tiles so whole chromosomes scale across all OpenMP threads (~1-2 s) with zero redundant exome re-reads!
+    std::unordered_map<std::string, NormalContigData> norm_prescan;
+    if (has_normal && !chunks.empty()) {
+        std::map<std::string, std::vector<std::pair<int64_t, int64_t>>> by_chr;
+        for (const auto& ivc : chunks) {
+            by_chr[ivc.chrom].emplace_back(std::max<int64_t>(0, ivc.start0 - 200), ivc.end0 + 200);
+        }
+        struct PreTile { std::string chrom; int64_t lo; int64_t hi; };
+        constexpr int64_t kPreTileBp = 2000000;
+        std::vector<PreTile> tiles;
+        for (auto& kv : by_chr) {
+            auto& v = kv.second;
+            std::sort(v.begin(), v.end());
+            int64_t cur_lo = v[0].first, cur_hi = v[0].second;
+            auto emit_tiles = [&](int64_t lo, int64_t hi) {
+                for (int64_t t = lo; t < hi; t += kPreTileBp) {
+                    tiles.push_back({kv.first, t, std::min(hi, t + kPreTileBp)});
+                }
+            };
+            for (std::size_t i = 1; i < v.size(); ++i) {
+                if (v[i].first <= cur_hi) cur_hi = std::max(cur_hi, v[i].second);
+                else { emit_tiles(cur_lo, cur_hi); cur_lo = v[i].first; cur_hi = v[i].second; }
+            }
+            emit_tiles(cur_lo, cur_hi);
+            norm_prescan[kv.first] = NormalContigData{};
+        }
+        std::vector<std::vector<GermIndelEntry>> tile_outs(tiles.size());
+        std::string pre_err;
+#ifdef _OPENMP
+        const int pre_thr = std::max(1, std::min<int>(n_threads, static_cast<int>(tiles.size())));
+        #pragma omp parallel num_threads(pre_thr)
+        {
+            ThreadHandles pth;
+            bool pok = false;
+            try {
+                pth.open(tumor_bam, normal_bam, ref_fasta);
+                pok = true;
+            } catch (const std::exception& ex) {
+                #pragma omp critical
+                { if (pre_err.empty()) pre_err = ex.what(); }
+            }
+            #pragma omp for schedule(dynamic, 1)
+            for (int ti = 0; ti < static_cast<int>(tiles.size()); ++ti) {
+                if (!pok || !pre_err.empty()) continue;
+                try {
+                    prescan_normal_indel_tile(pth, tiles[static_cast<std::size_t>(ti)].chrom,
+                        tiles[static_cast<std::size_t>(ti)].lo, tiles[static_cast<std::size_t>(ti)].hi,
+                        tile_outs[static_cast<std::size_t>(ti)]);
+                } catch (const std::exception& ex) {
+                    #pragma omp critical
+                    { if (pre_err.empty()) pre_err = ex.what(); }
+                }
+            }
+        }
+#else
+        ThreadHandles pth;
+        pth.open(tumor_bam, normal_bam, ref_fasta);
+        for (std::size_t ti = 0; ti < tiles.size(); ++ti) {
+            prescan_normal_indel_tile(pth, tiles[ti].chrom, tiles[ti].lo, tiles[ti].hi, tile_outs[ti]);
+        }
+#endif
+        if (!pre_err.empty()) throw std::runtime_error(pre_err);
+        for (std::size_t ti = 0; ti < tiles.size(); ++ti) {
+            auto& dst = norm_prescan[tiles[ti].chrom].germ_indels;
+            auto& src = tile_outs[ti];
+            dst.insert(dst.end(), src.begin(), src.end());
+        }
+        for (auto& kv : norm_prescan) {
+            auto& gi = kv.second.germ_indels;
+            std::sort(gi.begin(), gi.end(), [](const auto& a, const auto& b_o) {
+                return (a.pos0 != b_o.pos0) ? (a.pos0 < b_o.pos0) : (a.slen < b_o.slen);
+            });
+        }
+    }
+    auto get_npd = [&](const std::string& chrom) -> const NormalContigData* {
+        if (!has_normal) return nullptr;
+        auto it = norm_prescan.find(chrom);
+        return (it != norm_prescan.end()) ? &it->second : nullptr;
+    };
+
     auto init_post_cal_ctx = [&]() {
         pr0 = ChannelLogPriors::from(res.channel);
         need_dup_refine = res.channel.duplex_detected && (merged_cal.dup_site_pairs < 10000);
@@ -7888,7 +8382,7 @@ inline ScanResult scan_and_call_htslib(
         const int64_t rs0 = std::max<int64_t>(0, ivc.start0 - kPad);
         fetch_ref_and_idx(th.fai.get(), ivc.chrom, rs0, ivc.start0 + Lsv + kPad, th.sc.ref, th.sc.ref_idx);
         finish_chunk_post_ch(th, ivc, res.channel, ictx, has_normal, def.tid, def.ntid, th.sc.ref, rs0,
-                             def.t_sv_sa, def.norm_indels, def.ra_t_pool, def.ra_n_pool, co);
+                             def.t_sv_sa, def.norm_indels, def.ra_t_pool, def.ra_n_pool, get_npd(ivc.chrom), co);
         def.clear();
     };
 
@@ -7918,7 +8412,7 @@ inline ScanResult scan_and_call_htslib(
                         process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
                                       chunk_outs[static_cast<std::size_t>(ci)],
                                       &cal_parts[static_cast<std::size_t>(i)],
-                                      &cal_deferred[static_cast<std::size_t>(i)], &n_mi, loc_tdp_hist.data());
+                                      &cal_deferred[static_cast<std::size_t>(i)], &n_mi, loc_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(ci)].chrom));
                         if (n_mi) n_mi_any = true;
                     } else {
                         calibrate_chunk(th, chunks[static_cast<std::size_t>(ci)], cal_parts[static_cast<std::size_t>(i)]);
@@ -8017,7 +8511,7 @@ inline ScanResult scan_and_call_htslib(
             const int i = rem_chunks[static_cast<std::size_t>(oi)];
             try {
                 process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, &ictx, has_normal,
-                              chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, loc_tdp_hist.data());
+                              chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, loc_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(i)].chrom));
             } catch (const std::exception& ex) {
                 #pragma omp critical
                 { if (err_msg.empty()) err_msg = ex.what(); }
@@ -8042,7 +8536,7 @@ inline ScanResult scan_and_call_htslib(
                     process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
                                   chunk_outs[static_cast<std::size_t>(ci)],
                                   &cal_parts[static_cast<std::size_t>(i)],
-                                  &cal_deferred[static_cast<std::size_t>(i)], &n_mi, global_tdp_hist.data());
+                                  &cal_deferred[static_cast<std::size_t>(i)], &n_mi, global_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(ci)].chrom));
                     if (n_mi) any_n_mi = true;
                 } else {
                     calibrate_chunk(th, chunks[static_cast<std::size_t>(ci)], cal_parts[static_cast<std::size_t>(i)]);
@@ -8072,7 +8566,7 @@ inline ScanResult scan_and_call_htslib(
         for (int i = 0; i < n_chunks; ++i) {
             if (cal_reusable && cal_slot[static_cast<std::size_t>(i)] >= 0) continue;
             process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, &ictx, has_normal,
-                          chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, global_tdp_hist.data());
+                          chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, global_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(i)].chrom));
         }
     }
 #endif
@@ -8611,8 +9105,8 @@ inline ScanResult scan_and_call_htslib(
             double p_det_ind = (sum_w_ind > 1e-6) ? std::clamp(sum_r_ind_rb0 / sum_w_ind, 0.35, 1.0) : 1.0;
             double n_call_ind0 = n_call * rb0_ind_frac;
             double new_pi_ind = std::clamp((sum_r_ind_rb0 / p_det_ind + 3.0) / (n_call_ind0 + n0_pi), 1.0e-12, 2.0e-3);
-            double new_pi_sh_ind = std::clamp((sum_r_ind_sh + 1.0) / (n_call + n0_pi), 5.0e-7, 2.0e-4);
-            double new_pi_sh_abs_ind = std::clamp((sum_r_ind_sh_abs + 0.02) / (n_call + n0_pi), 1.0e-8, 2.0e-4);
+            double new_pi_sh_ind = std::clamp((sum_r_ind_sh + 1.0) / (n_call + n0_pi), 5.0e-7, 5.0e-2);
+            double new_pi_sh_abs_ind = std::clamp((sum_r_ind_sh_abs + 0.02) / (n_call + n0_pi), 1.0e-8, 5.0e-2);
             double dlp = std::abs(std::log(new_pi) - std::log(res.channel.pi_som));
             double dlpo = std::abs(std::log(new_pi_or) - std::log(res.channel.pi_art_orient));
             double dlpst = std::abs(std::log(new_pi_str) - std::log(res.channel.pi_art_strand));

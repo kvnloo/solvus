@@ -2,6 +2,32 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.8.0] - 2026-12-24
+
+### Unified Short- and Long-Read Somatic Calling (`048996ca`)
+- **Parallel CIGAR-only normal germline-indel pre-scan (`src/solvus_core/bam_scanner.hpp`):** Merges overlapping `[start - 200 bp, end + 200 bp)` intervals per contig, splits spans into `<= 2 Mb` tiles, and scans the matched normal in parallel across OpenMP threads without sequence/quality decoding to collect allele-specific normal indels `(pos0, signed_len, n_allele, n_dp)` across interval boundaries.
+- **Unified `±150 bp` local mismatch window & monotone allele-specific masking:** Replaces `v0.7.0`'s fixed counts of 4 and 6 mismatches plus 1 in 18 bases with one continuous `±150 bp` window and smooth `bin_nm` (`eff = max(50, aligned_len)`, unified across scoring and `CalStats` calibration). Exact matching normal germline indels are weighted smoothly by `clamp(1 - 2 * n_allele / n_dp, 0, 1)` with exact `own_contrib` subtraction; non-germline indels count full edit length `ln`; indel dispersion remains normal-derived.
+- **Continuous spanning deletions & diploid indel realignment:** Adds a continuous spanning-deletion count (`LocusCounts::t_del_span`, `MAPQ >= 20`, packed in `CompactDeferredSnv` [248 B, 118 `uint16_t` fields] and mirrored in `python/solvus/_twin.py` to `< 1e-10` parity; normal `NDP` includes `MAPQ >= 5` spanning deletions); `v0.7.0` ignored spanning deletions at SNV sites. Indel realignment evaluates up to two diploid normal-supported alternate haplotypes (`>= 4` reads, `>= 25%` VAF).
+- **Indel multi-allelic denominator & normal-alt MAPQ rule (`models.hpp:814`, `_twin.py:502`, `bam_scanner.hpp:7000`):** (a) Includes `t_alt_tot` in the indel `other_alt` denominator, accounting for the `SEQC2 AmpliSeq` indel gain (`0.80000 -> 0.83871`, +1 TP) and 7 of 12 extra `HG008-T` Illumina indels (outside AmpliSeq, the other 10 open indel sets move `0.6014 -> 0.5998`); (b) counts normal alternate SNV reads at any MAPQ while normal reference reads require `MAPQ >= 5` (can only add evidence against calls).
+- **Cross-fitted scCNV alleles & canonical Jeffreys ploidy prior (`python/solvus/sccnv.py`, `python/solvus/ploidy.py`):** Deterministic BLAKE2b column-content cross-fitting on filtered query rows `Xq[obs_q]` reduces 330-seed mean-depth-2 diploid balanced-allele false runs from `88 / 330 -> 0 / 330` (sparse `0/1` depth: `12/200 -> 3/200` in pre-release verification; `0 / 20` empty-cell shuffle shifts; sparse `0/1` `lam=0.1` recall moves `25 -> 16/40` [20%] and `40 -> 37/40` [30%] at BAF 0.90, and `30 -> 18/40` [20%] and `38 -> 35/40` [30%] at BAF 0.85 [down to `22 -> 8/40` in pre-release verification], while depth `>= 1` holds `40 / 40` and allele-only `0.02`-depth has `<= 0.0045` tie jitter with `0` call flips). `ploidy.py` applies the canonical scale-invariant Jeffreys `1 / psi` prior consistently across both mode scoring and 2D marginal evidence, maintaining `COLO829` ploidy at `3.23269` (`purity = 0.99491`) with `0 / 120` diploid ploidy false calls.
+
+### Same-Container Verified Benchmark Summary (`0.7.0 -> 0.8.0`)
+- **Open 11-dataset short-read mean (`avx2`, 16t):** SNV F1 `0.81659 -> 0.81826` (`+0.168 pp`), Indel F1 `0.61947 -> 0.62151` (`+0.204 pp`; excluding AmpliSeq, 10-dataset mean Indel F1 `0.6014 -> 0.5998`).
+- **NIST HG008-T tumor-exclusive truth (`avx512_vnni`, 16t; chr20: 215 SNVs / 123 indels; chr19: 111 SNVs / 115 indels):**
+  - Illumina full chr20: SNV `0.97156 -> 0.97387`, Indel `0.49398 -> 0.58889` (all alleles in tumor genotype: `0.57609`).
+  - PacBio HiFi full chr19: SNV `0.25175 -> 0.90830`, Indel `0.00000 -> 0.08333` (`0` FP; all alleles in tumor genotype: `0.08264`).
+  - PacBio HiFi full chr20: SNV `0.62963 -> 0.88699`, Indel `0.00000 -> 0.16418` (`0` FP; all alleles in tumor genotype: `0.15942`).
+  - PacBio HiFi chr20 15 Mb window: SNV `0.04255 -> 0.88421`, Indel `0.00000 -> 0.35294` (`0` FP).
+  - ONT R10.4.1 chr20 15 Mb window: SNV `0.28571 -> 0.90698`, Indel `0.00000 -> 0.13333` (`0` FP).
+- **Nulls & invariants:** All 6/6 bidirectional HiFi/ONT/FFPE nulls `0/0/0`; noisy BAM depth-gradient (`3,745` SNV + `13` del `k >= 2` loci) and 3-size noisy structureless BAMs (`39,680` SNV + `131` del `k >= 2` loci across `100k/600k/2.4M` both orders) `0` false calls; `0` mismatches on a 12-SNV synthetic BAM reverse-complement check (real `chr22` differs at 5 calls in `v0.7.0`); `0/20` empty-cell scCNV shuffle shifts; `0/120` diploid ploidy nulls; `172/172` `pytest -W error`.
+
+### Known Issues & Tradeoffs Disclosed in 0.8.0
+- **1-bp tile-edge boundary (`bam_scanner.hpp:5194`):** `rp >= t_hi` in `prescan_normal_indel_tile` stops before recording a normal germline indel anchored on the exact last base of a 2 Mb tile (1 base per 2 Mb); fix (`rp > t_hi`) queued for `v0.8.1`.
+- **Unmarked-duplicate sensitivity:** Duplicate-marked `COLO829BL` stays `0/0/0`, whereas unmarked `COLO829BL` emits `2/2/0` (A vs B) and `1/1/0` (B vs A) and fluctuates between ~4 and ~30 calls across rule toggles; always run `samtools markdup` on shotgun WGS/WES.
+- **Open FFPE fresh-vs-FFPE shift:** `wholebam_ffpe_vs_fresh` is unchanged at `2` SNVs; `wholebam_fresh_vs_ffpe` gains 1 SNV at `chrM:9377` (`0 -> 1` SNV, `1` SV unchanged).
+- **Allele-count scCNV runtime overhead:** Per-entry BLAKE2b hashing in `sccnv.py` slows allele-count calls `2.28x–8.79x` in same-container timing (`0.237 -> 0.540 s` at `500x2,200`, `0.527 -> 2.575 s` at `2,000x4,400`, `1.681 -> 14.774 s` at `5,000x11,000`; up to `11x` in pre-release verification; expression-only calls unaffected; vectorization queued for `v0.8.1`).
+- **Same-container BAM runtime overhead:** Total 12-BAM open wall time moved `871.6 s -> 1024.6 s` (`+17.6%`): `+2.3%` on `SEQC2 WES`, `+4%` to `+7%` on warm-cache `SEQC2 WGS chr16`, `+24%` to `+45%` on ctDNA, `+27%` on AmpliSeq, and `+70%` to `+87%` on ONT normal pairs.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added & Changed

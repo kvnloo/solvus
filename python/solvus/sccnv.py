@@ -2,6 +2,7 @@
 even/odd cross-fitted Student-t location, and exact quadrature Bayesian spike-and-slab ARD."""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from typing import Any
@@ -487,25 +488,80 @@ def call_sc_cnv(
     v_floor = np.maximum(med_scale * mr, _EPS)
     w_blue = np.where(keep, mr / (0.5 * (vr + vq) + v_floor + gene_extra_var * (mr ** 2)), 0.0)
 
-    # Aggregate phased allele counts per chromosome for cell EM if provided
-    adp_chr = None
-    aalt_chr = None
+    # Deterministic column-permutation-invariant even/odd SNP split per chromosome (mirrors gene cross-fitting!)
+    chr_al_even_idx: dict[str, np.ndarray] = {}
+    chr_al_odd_idx: dict[str, np.ndarray] = {}
+    adp_chr_e = aalt_chr_e = None
+    adp_chr_o = aalt_chr_o = None
+    adp_chr = aalt_chr = None
     if has_al:
-        adp_l, aalt_l = [], []
+        snp_dp_all = adp.sum(axis=0)
+        aalt_clip = np.clip(aalt, 0.0, adp)
+        snp_alt_all = aalt_clip.sum(axis=0)
+        # Cell-row-, gene-col-, and SNP-col-invariant per-cell signature for exact sparse 0/1 tie-breaking
+        Xq_obs = Xq[obs_q]
+        if Xq_obs.shape[1] > 0:
+            cell_e1 = np.asarray(Xq_obs.sum(axis=1), dtype=np.float64).ravel()
+            cell_e2 = np.asarray(Xq_obs.multiply(Xq_obs).sum(axis=1), dtype=np.float64).ravel() if hasattr(Xq_obs, "multiply") else (Xq_obs * Xq_obs).sum(axis=1)
+        else:
+            cell_e1 = np.zeros(adp.shape[0], dtype=np.float64)
+            cell_e2 = np.zeros(adp.shape[0], dtype=np.float64)
+        cell_a1 = adp.sum(axis=1)
+        cell_a2 = aalt_clip.sum(axis=1)
+        cell_a3 = (adp * adp).sum(axis=1)
+        cell_sig = [
+            int.from_bytes(
+                hashlib.blake2b(
+                    f"{round(float(cell_e1[i]), 4)}|{round(float(cell_e2[i]), 4)}|{round(float(cell_a1[i]), 4)}|{round(float(cell_a2[i]), 4)}|{round(float(cell_a3[i]), 4)}".encode(),
+                    digest_size=8,
+                ).digest(),
+                "little",
+            )
+            for i in range(adp.shape[0])
+        ]
+        adp_le, aalt_le, adp_lo, aalt_lo, adp_l, aalt_l = [], [], [], [], [], []
         for ch in chroms:
-            mk = achr == ch
-            if int(mk.sum()) >= 5 and float(adp[:, mk].sum()) >= 50.0:
-                d_c = adp[:, mk].sum(axis=1)
-                k_c = np.clip(aalt[:, mk].sum(axis=1), 0.0, d_c)
-                adp_l.append(d_c)
-                aalt_l.append(k_c)
+            idx_a = np.where(achr == ch)[0]
+            if idx_a.size > 0:
+                keys_a = []
+                for j_loc, j_col in enumerate(idx_a):
+                    nz = np.nonzero(adp[:, j_col] > 0.0)[0]
+                    entries = sorted(
+                        (int(round(float(adp[i, j_col]) * 1000.0)), int(round(float(aalt_clip[i, j_col]) * 1000.0)), cell_sig[int(i)])
+                        for i in nz
+                    )
+                    h_col = hashlib.blake2b(repr(entries).encode(), digest_size=8).digest()
+                    keys_a.append((round(float(snp_dp_all[j_col]), 6), round(float(snp_alt_all[j_col]), 6), h_col, j_loc))
+                keys_a.sort(key=lambda t: (t[0], t[1], t[2]))
+                idx_a = idx_a[np.array([t[3] for t in keys_a], dtype=np.int64)]
+            ie_a = idx_a[0::2]
+            io_a = idx_a[1::2]
+            chr_al_even_idx[ch] = ie_a
+            chr_al_odd_idx[ch] = io_a
+            if idx_a.size >= 5 and float(adp[:, idx_a].sum()) >= 50.0:
+                d_c = adp[:, idx_a].sum(axis=1)
+                k_c = np.clip(aalt[:, idx_a].sum(axis=1), 0.0, d_c)
+                adp_l.append(d_c); aalt_l.append(k_c)
+                if ie_a.size >= 2 and float(adp[:, ie_a].sum()) >= 25.0:
+                    de_c = adp[:, ie_a].sum(axis=1)
+                    ke_c = np.clip(aalt[:, ie_a].sum(axis=1), 0.0, de_c)
+                    adp_le.append(de_c); aalt_le.append(ke_c)
+                if io_a.size >= 2 and float(adp[:, io_a].sum()) >= 25.0:
+                    do_c = adp[:, io_a].sum(axis=1)
+                    ko_c = np.clip(aalt[:, io_a].sum(axis=1), 0.0, do_c)
+                    adp_lo.append(do_c); aalt_lo.append(ko_c)
         if adp_l:
-            adp_chr = np.column_stack(adp_l)
-            aalt_chr = np.column_stack(aalt_l)
+            adp_chr = np.column_stack(adp_l); aalt_chr = np.column_stack(aalt_l)
+        if adp_le:
+            adp_chr_e = np.column_stack(adp_le); aalt_chr_e = np.column_stack(aalt_le)
+        if adp_lo:
+            adp_chr_o = np.column_stack(adp_lo); aalt_chr_o = np.column_stack(aalt_lo)
 
     # Stage 2: Even/Odd Cross-Fitted Cell Mixture EM (eliminates dilution and double-dipping)
     gamma_even = np.ones(nq, dtype=np.float64)
     gamma_odd = np.ones(nq, dtype=np.float64)
+    gamma_even_al = np.ones(nq, dtype=np.float64)
+    gamma_odd_al = np.ones(nq, dtype=np.float64)
     gamma_full = np.ones(nq, dtype=np.float64)
     inv_lr = 1.0 / lr_raw
     inv_lq = 1.0 / lq_raw
@@ -519,12 +575,20 @@ def call_sc_cnv(
         ge, _, _, bic_e = _fit_cell_mixture_em(Yq_e, mu_re, var_qe, adp_chr, aalt_chr, ex, nq)
         if float(np.sum(ge[ex])) >= 3.0 and bic_e > 0.0:
             gamma_even = ge
+        if adp_chr_e is not None:
+            ge_a, _, _, bic_ea = _fit_cell_mixture_em(Yq_e, mu_re, var_qe, adp_chr_e, aalt_chr_e, ex, nq)
+            if float(np.sum(ge_a)) >= 3.0 and bic_ea > 0.0:
+                gamma_even_al = ge_a
 
         Yq_o, Yr_o = _build_blue_profiles(Xq_n, Xr_n, mr, w_blue, odd_lists)
         mu_ro, var_qo = _fit_hetero_var(Yr_o, inv_lr, inv_lq)
         go, _, _, bic_o = _fit_cell_mixture_em(Yq_o, mu_ro, var_qo, adp_chr, aalt_chr, ex, nq)
         if float(np.sum(go[ex])) >= 3.0 and bic_o > 0.0:
             gamma_odd = go
+        if adp_chr_o is not None:
+            go_a, _, _, bic_oa = _fit_cell_mixture_em(Yq_o, mu_ro, var_qo, adp_chr_o, aalt_chr_o, ex, nq)
+            if float(np.sum(go_a)) >= 3.0 and bic_oa > 0.0:
+                gamma_odd_al = go_a
 
         Yq_f, Yr_f = _build_blue_profiles(Xq_n, Xr_n, mr, w_blue, full_lists)
         mu_rf, var_qf = _fit_hetero_var(Yr_f, inv_lr, inv_lq)
@@ -533,6 +597,16 @@ def call_sc_cnv(
             gamma_full = gf
     elif n_expr == 0 and adp_chr is not None and nq >= 10:
         no_expr = np.empty((0, 0), dtype=np.float64)
+        if adp_chr_e is not None:
+            ge, _, _, bic_e = _fit_cell_mixture_em(no_expr, np.empty(0), no_expr, adp_chr_e, aalt_chr_e, ex, nq)
+            if float(np.sum(ge)) >= 3.0 and bic_e > 0.0:
+                gamma_even = ge
+                gamma_even_al = ge
+        if adp_chr_o is not None:
+            go, _, _, bic_o = _fit_cell_mixture_em(no_expr, np.empty(0), no_expr, adp_chr_o, aalt_chr_o, ex, nq)
+            if float(np.sum(go)) >= 3.0 and bic_o > 0.0:
+                gamma_odd = go
+                gamma_odd_al = go
         gf, _, _, bic_f = _fit_cell_mixture_em(no_expr, np.empty(0), no_expr, adp_chr, aalt_chr, ex, nq)
         if float(np.sum(gf)) >= 3.0 and bic_f > 0.0:
             gamma_full = gf
@@ -613,9 +687,20 @@ def call_sc_cnv(
     post_al_map: dict[str, float] = {ch: 0.0 for ch in chroms}
     al_p_hat_map: dict[str, float] = {ch: 0.5 for ch in chroms}
     if has_al:
-        gw = gamma_full if float(np.sum(gamma_full)) >= 3.0 else np.ones(nq, dtype=np.float64)
-        snp_dp_tot = gw @ adp
-        snp_alt_tot = gw @ aalt
+        # Cross-fitted phased allele aggregation (odd SNPs weighted by even-fit cells, and vice versa)
+        gw_e = gamma_even_al if float(np.sum(gamma_even_al)) >= 3.0 else np.ones(nq, dtype=np.float64)
+        gw_o = gamma_odd_al if float(np.sum(gamma_odd_al)) >= 3.0 else np.ones(nq, dtype=np.float64)
+        snp_dp_tot = np.zeros(adp.shape[1], dtype=np.float64)
+        snp_alt_tot = np.zeros(adp.shape[1], dtype=np.float64)
+        for ch in chroms:
+            ie_a = chr_al_even_idx.get(ch)
+            io_a = chr_al_odd_idx.get(ch)
+            if ie_a is not None and ie_a.size > 0:
+                snp_dp_tot[ie_a] = gw_o @ adp[:, ie_a]
+                snp_alt_tot[ie_a] = gw_o @ aalt[:, ie_a]
+            if io_a is not None and io_a.size > 0:
+                snp_dp_tot[io_a] = gw_e @ adp[:, io_a]
+                snp_alt_tot[io_a] = gw_e @ aalt[:, io_a]
         rho_al_list: list[float] = []
         for ch in chroms:
             mk = (achr == ch) & (snp_dp_tot >= 10)

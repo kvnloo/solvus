@@ -6,7 +6,44 @@ One C++20/Python engine exposes no tuning knobs or mode switches across WGS, exo
 
 ![Somatic SNV, indel, null-calibration, trap, large-indel, and ctDNA benchmarks (v0.4.0 baseline)](figures/fig1_somatic_benchmarks.png)
 
-*Figure 1 plots v0.4.0 baseline values; see the updated v0.7.0 tables below.*
+*Figure 1 plots v0.4.0 baseline values; see the updated v0.8.0 and v0.7.0 tables below.*
+
+## What's new in 0.8.0
+
+SOLVUS 0.8.0 extends the same unified zero-tuning C++20/Python caller to native PacBio HiFi and Oxford Nanopore R10.4.1 somatic calling alongside short-read sequencing, with zero platform flags and zero pretrained weights.
+
+- **Unified mismatch window & normal indel scan:** Replaces whole-read mismatch counts with a continuous ±150 bp window, smooth `bin_nm`, and a parallel <=2 Mb CIGAR-only normal germline-indel pre-scan with monotone allele-specific masking.
+- **Spanning deletions & diploid realignment:** High-quality tumor spanning deletions (`MAPQ >= 20`) enter `LocusCounts::t_del_span` continuously (`< 1e-10` Python twin parity), while indel realignment evaluates up to two diploid normal haplotypes.
+- **Indel denominator & normal-alt MAPQ:** Including `t_alt_tot` in the indel `other_alt` denominator drives the AmpliSeq gain (0.800 -> 0.839) and 7/12 extra HG008 Illumina indels; normal alt SNV reads count at any MAPQ while normal ref requires `MAPQ >= 5`.
+- **Cross-fitted scCNV alleles:** Deterministic BLAKE2b cross-fitting on filtered query rows cuts 330-seed mean-depth-2 diploid balanced-allele false runs from 88/330 to 0/330 (sparse 0/1: 12/200 -> 3/200 in pre-release verification; 0/20 empty-cell shifts; depth >=1 holds 40/40).
+- **Sparse scCNV tradeoffs & ploidy prior:** Sparse 0/1 recall moves 25->16/40 (BAF 0.90) and 30->18/40 (BAF 0.85; 22->8/40 in pre-release verification) at 20%, and per-entry hashing slows allele-count scCNV 2.3x–8.8x (up to 11x in verification; vectorization queued for 0.8.1). `ploidy.py` maintains `COLO829` ploidy at 3.23269 (0/120 nulls).
+
+### Paired 0.7.0 -> 0.8.0 Benchmark Summary (Same-Container Apples-to-Apples)
+
+| Benchmark | Metric | 0.7.0 | 0.8.0 | Change |
+| --- | --- | ---: | ---: | ---: |
+| Open 11-dataset short-read mean | SNV F1 | 0.81659 | 0.81826 | +0.168 pp |
+| Open 11-dataset short-read mean | Indel F1 | 0.61947 | 0.62151 | +0.204 pp |
+| SEQC2 WGS chr16 | SNV / Indel F1 | 0.93300 / 0.83784 | 0.94177 / 0.83784 | +0.88 / +0.00 pp |
+| SEQC2 AmpliSeq | SNV / Indel F1 | 0.95344 / 0.80000 | 0.95344 / 0.83871 | +0.00 / +3.87 pp |
+| HG008-T Illumina full chr20 | SNV / Indel F1 | 0.97156 / 0.49398 | 0.97387 / 0.58889 | +0.23 / +9.49 pp |
+| HG008-T PacBio HiFi full chr19 | SNV / Indel F1 | 0.25175 / 0.00000 | 0.90830 / 0.08333 | +65.65 / +8.33 pp |
+| HG008-T PacBio HiFi full chr20 | SNV / Indel F1 | 0.62963 / 0.00000 | 0.88699 / 0.16418 | +25.74 / +16.42 pp |
+| HG008-T PacBio HiFi chr20 15 Mb window | SNV / Indel F1 | 0.04255 / 0.00000 | 0.88421 / 0.35294 | +84.17 / +35.29 pp |
+| HG008-T ONT R10.4.1 chr20 15 Mb window | SNV / Indel F1 | 0.28571 / 0.00000 | 0.90698 / 0.13333 | +62.13 / +13.33 pp |
+| Bidirectional HiFi / ONT / FFPE N-vs-N nulls (6 pairs) | False calls (SNV/IND/SV) | 0/0/0 | 0/0/0 | Clean |
+| Diploid balanced-allele scCNV (mean depth 2, 330 seeds) | False runs | 88 / 330 | 0 / 330 | -88 runs |
+| Sparse 0/1 scCNV 20%-clone recall (BAF 0.90, 40 seeds) | Recall | 0.6250 | 0.4000 | -22.5 pp |
+| Sparse 0/1 scCNV 20%-clone recall (BAF 0.85, 40 seeds) | Recall | 0.7500 | 0.4500 | -30.0 pp |
+| Allele-count scCNV wall time (5,000 cells x 11k SNPs) | Wall time | 1.681 s | 14.774 s | 8.79x |
+
+HG008-T rows score tumor-exclusive truth alleles (chr20: 215 SNVs / 123 indels; chr19: 111 SNVs / 115 indels). Evaluated against all alleles in the tumor genotype (127 chr20 / 116 chr19 indels), indel F1 is 0.57609 (Illumina chr20), 0.15942 (HiFi chr20), and 0.08264 (HiFi chr19); outside AmpliSeq, the other 10 open indel sets move 0.6014 -> 0.5998.
+
+Same-container 16-thread wall time across the 12 open BAMs rose +17.6% (871.6 s -> 1024.6 s): +2.3% on WES, +24% to +45% on ctDNA, +27% on AmpliSeq, and +70% to +87% on ONT normal pairs (single-run eval chr16 moved 80.1 -> 75.3 s, while repeated warm-cache timing in pre-release verification ran +4% to +7% slower).
+
+Unmarked-duplicate `COLO829BL` emits 2/2/0 (A vs B; pre-release verification measured 1/1/0 B vs A, ~4–30 calls across rule toggles, and <=0.0045 allele-only scCNV tie jitter with 0 call flips), while duplicate-marked stays 0/0/0; whole-BAM FFPE vs Fresh stays at 2 SNVs (Fresh vs FFPE: 0 -> 1 SNV at `chrM:9377`, 1 SV unchanged).
+
+Known issue queued for 0.8.1: `prescan_normal_indel_tile` stops at `rp >= t_hi`, skipping a germline indel anchored on the exact last base of a 2 Mb tile (1 bp per 2 Mb).
 
 ## What's new in 0.7.0
 
@@ -73,11 +110,11 @@ SOLVUS 0.5.0 makes full human whole-genome calling practical, rebuilds single-ce
 
 - **3.09-Gb adaptive PELT runtime & memory:** Adaptive PELT across 24 full contigs finishes in **577.6 s** (vs. 584.1 s in v0.6.0) at **31.95 GB** RSS (vs. 30.73 GB; `converged = true, cap_hit = false`, ploidy **3.10290**).
 - **Unmarked duplicates & extreme low-depth normals:** Markdup `COLO829BL` stays 0/0/0; unmarked `COLO829BL` emits 3/0/0 (`eval/solvus`, 6/1/0 B vs. A), 6/0/0 & 1/10/5 on the v0.5.0 split, and 4-start EM yields 0/0/19/24 SNVs (5/5 dedup nulls 0 spread). Thinned 5x emits 56/87 SNVs (from 69/240), 10x emits 6/14 (from 0/2), 16.5x stays 0/0.
-- **Low-purity & small-target limits:** Held-out 2 5% chr21 stays at 0.015 (2/0); `SEQC2 AmpliSeq` indels traded 1 FP (12/1 to 12/2, 0.8000); tumor-only `fd_30_40m` SNV shifted 0.112 to 0.101; mate-pair `CalNormalSlot` R1/R2 swap symmetry & multi-haplotype indel assembly are queued for v0.8.0.
+- **Low-purity & small-target limits:** Held-out 2 5% chr21 stays at 0.015 (2/0); `SEQC2 AmpliSeq` indels traded 1 FP (12/1 to 12/2, 0.8000); tumor-only `fd_30_40m` SNV shifted 0.112 to 0.101; two-haplotype indel realignment shipped in v0.8.0; mate-pair `CalNormalSlot` R1/R2 swap symmetry & full local indel assembly remain queued for a future release.
 
 ## Key capabilities
 
-- **Unified 17-hypothesis locus caller:** Scores SNVs and indels symmetrically under a shared-overdispersion null, exact Binomial shared-artifact model, germline het/hom, orientation damage (FFPE/8-oxoG), strand, read-end, soft-clip, quality, mismatch, multi-allelic, duplex-discordance, and untruncated `H_shared_abs` hypotheses.
+- **Unified 17-hypothesis locus caller:** Scores SNVs and indels under one unified 17-hypothesis model (with an indel-only multi-allelic other-allele denominator at `models.hpp:814`) using a shared-overdispersion null, exact Binomial shared-artifact model, germline het/hom, orientation damage (FFPE/8-oxoG), strand, read-end, soft-clip, quality, mismatch, multi-allelic, duplex-discordance, and untruncated `H_shared_abs` hypotheses.
 - **LOH-invariant dispersion and region-robust `kappa_sub`:** Estimates baseline SNV `kappa_sub` from the matched normal via centered chunk-level Student-t4 IRLS (paired with `fit_rtbb_tumor_2d_bma` tumor-channel dispersion) right-truncated MAP (invariant to tumor LOH), and fits 10 of 12 repeat-bin SNV/indel dispersions via pooled normal-only 2- and 3-component RT-BB MAP.
 - **Hierarchical-Bayes VAF prior:** Replaces fixed pseudo-count shrinkage with a 145-model `q`-marginalized 2-component Bayesian model average over Beta VAF priors under a unit-information KL prior and exact Gamma-Poisson thinned-process marginal evidence (Jeffreys rate prior).
 - **Indels and structural deletions up to 2,000 bp:** Combines CIGAR extraction (up to 250 bp), symmetric right/left soft-clip resolution (15 to 250 bp), banded affine-gap Viterbi local realignment, and supplementary `SA`-tag split-read plus discordant-pair deletion calling (251 to 2,000 bp) with exact normalized alleles.
@@ -262,7 +299,7 @@ On the 14 synthetic diploid-vs-WGD and clonal CCF suites (9 dev + 5 held-out), c
 - **Synthetic traps and duplex ctDNA:** 45/45 true variants (30 SNVs, 10 indels, 5 TiN, 0/30 traps, 0 bg); 48/48 duplex ctDNA (0 null FPs); 10/10 large indels (90–220 bp); 5/5 structural deletions (350–1,400 bp). Pooled `jointH` amplicon challenge: 0/96 traps in both orders; `ampNA/ampNB`: 0/0/0 in both orders.
 - **Ploidy & base-quality nulls:** 0/960 synthetic ploidy nulls (0/400 Uniform-LRR up to `S = 1,280`, 0/180 `sigma_p` up to 0.35, 0/240 `_SIGMA_P_HI_MULT`, 0/60 `Beta`/ramp, 0/80 hypermutated diploid; max log-BF -1.39), 0/20 replicate `f00` nulls, 0/16 real bidirectional nulls, and 0/6 NovaSeq Q30/Q37/Q10 base-quality shift nulls.
 - **Single-cell CNV:** 0 false calls across all 45+ null checks (PBMC 3k random/cross-lineage, Poisson redraws, 3x/5x depth shifts, linear ramps, deepest-vs-shallowest, 16/16 `log1p`/binary nulls, `DCIS1` `N_epi` vs. `N_nonepi` 0/0, `gene_chr` shuffle 0/5), and 4/4 spiked events recovered (TPR 1.0, FPR 0.0).
-- **Determinism, CRAM, and RC parity:** Zero RNG calls in `src/` or `python/`. Byte-identical 1t vs. 4t and 40-interval CRAM vs. BAM; `tied`/`high`/`low_pooled` hold 58/0 (`first = 68`). Full-`chr22` RC: 639 vs. 638 SNVs (636 shared, 5 diff; 8.03% `kappa_sub` drift); R1/R2 swap diffs (27 / 5 / 9) are queued for v0.8.0.
+- **Determinism, CRAM, and RC parity:** Zero RNG calls in `src/` or `python/`. Byte-identical 1t vs. 4t and 40-interval CRAM vs. BAM; `tied`/`high`/`low_pooled` hold 58/0 (`first = 68`). Full-`chr22` RC: 639 vs. 638 SNVs (636 shared, 5 diff; 8.03% `kappa_sub` drift); R1/R2 swap diffs (27 / 5 / 9) remain queued for a future release.
 
 ### CPU scaling and peak memory (paired v0.6.0 vs. v0.7.0)
 
@@ -286,6 +323,6 @@ Paired isolated interleaved runs (live `v0.6.0` `9460a778` vs. `v0.7.0`; 3 repea
 
 - **Structural state-space limits:** Copy-number states cap at CN <= 8, ploidy search spans 1.40–4.70 (refined to <= 6.0), purity >= 1.5%, <= 5 clones, `pi_som <= 2e-3`, human germline priors 7e-4/3e-4, >= 2 alt molecules, VAF >= 0.0005, and `alpha_TiN <= 0.25`.
 - **Whole-genome runtime & unmarked duplicates:** 3.09-Gb adaptive PELT runs in 577.6 s (32t, `OPENBLAS=1`) at 31.95 GB RSS; unmarked duplicates (no `0x400` flags) emit a warning and require `samtools markdup` on shotgun WGS/WES.
-- **Deferred v0.8.0 symmetry, realignment & priors:** Mate-pair `CalNormalSlot` template collapse (`giab_05` R1/R2 swap), `B >= 0.5` contact-direction math, and a non-spike `str_t_max` prior are queued for v0.8.0.
-- **Open C3 constants:** **24** measured open cliffs/edges (20 call-level, 4 cell-level); all **420** literal rows are classified verbatim in `docs/c3_v070_literal_classification.tsv`.
+- **Deferred symmetry, realignment & priors:** Mate-pair `CalNormalSlot` template collapse (`giab_05` R1/R2 swap), `B >= 0.5` contact-direction math, full local indel assembly, and a non-spike `str_t_max` prior remain queued for a future release.
+- **Open C3 constants:** **24** baseline v0.7.0 measured open cliffs/edges (420 rows in `docs/c3_v070_literal_classification.tsv`) plus **22** newly added v0.8.0 heuristic literals inventoried in `C3_CONSTANT_AUDIT.md`.
 - **Indels & SV span:** Structural deletions cover 51–2,000 bp (larger SVs, inversions, and translocations are out of scope); very long microhomology indels (>50 bp) have lower recall than <=50 bp indels.

@@ -280,3 +280,30 @@ In `v0.5.0`, `python/solvus/sccnv.py:586-594` changed the chromosome-level call 
 - **Low-depth SNV RT-BB sweep (`v070_30bin_c3_sweep.json`):** `med_dp` is computed from interior, overlap-merged sites (`>= 8` reads), not nominal BAM coverage, so `40x–50x` nominal datasets with interior `med_dp < 39` shift fitted `kappa_sub` by `-15%` to `-61%` (`chr20 -15%`, `NC chr15 -22%`, `b69_out -38%`, `NS chr19 null -48%`, `tumor-only chr20 30-40 Mb -61%`; `50x chr20` moves `1000..1017` TP across `floor 4/8/16` and `mult 0.325/0.65/1.0`) while deeper libraries (`>= 39` interior merged depth) reduce `dp_lo` to `25`.
 - **Indel precision decay sweep (`v070_rc2_a3_sweep_verified.json`):** Forced-rebuild sweep of `exp(-c * n_ind_any)` over `c in {0.5, 1.0, 2.0}` on full `SEQC2 WGS chr16` yields distinct VCF SHA-256s (`f4d048dd` / `749e1085` / `fdafea22`) with `31/8 (0.83784)` HC indel F1 across all three, while a synthetic grid moves `183/2,256` PASS decisions; filed honestly as `CLIFF/HEURISTIC` (`#24`).
 - **scRNA `se_bulk_med` & OR `0.1` filter (`python/solvus/sccnv.py:370,530`–`535`):** Changes the `0.1` gene filter from `(mr > 0.1) & (mq_bulk > 0.1)` to `(mr > 0.1) | (mq_bulk > 0.1)` (retaining the `0.1` threshold and `<200`-gene fallback; sweep `0.03–0.3` keeps `ATC3` `0.9675–0.9723`, `ATC2` `0.9395–0.9437`, and `0/0` normal splits, while losing 4 chr calls and gaining 8 outside `ATC3` on the original split) and adds `se_bulk_med` reusing the existing `15`-gene guard and `0.05` MAD floor.
+
+## v0.8.0 New & Updated Numeric Literals (`edaf11b9..HEAD`)
+
+Every numeric literal introduced or modified between `v0.7.0` and `v0.8.0` is inventoried below (22 newly added `HEURISTIC` literals across 15 rows; removed legacy calibration rates `150 / 75 / 30` no longer exist in `src/`):
+
+| Literal(s) | Location | Role | Classification |
+| --- | --- | --- | --- |
+| `55`, `35` | `bam_scanner.hpp` (`realign_bam`) | Haplotype realignment flank padding (bp) | `HEURISTIC` |
+| `4`, `0.25` (`* 4 >= n_dp`) | `bam_scanner.hpp` (`realign_bam`) | Normal indel haplotype admission floor & fraction | `HEURISTIC` |
+| `2` | `bam_scanner.hpp` (`realign_bam`) | Maximum normal germline indel haplotypes (diploid genome) | `DERIVED` |
+| `25`, `20` | `bam_scanner.hpp:5566` (`realign_bam`) | Minimum aligned read length (bp) and MAPQ for normal indel haplotype harvest | `HEURISTIC` |
+| `-6`, `+16`, `+20` | `bam_scanner.hpp:5579,5592,5600` (`realign_bam`) | Relative search window bounds around candidate anchor for normal indels (bp) | `HEURISTIC` |
+| `16` | `bam_scanner.hpp:5614` (`realign_bam`) | Minimum normal depth floor for haplotype indel frequency estimate | `HEURISTIC` |
+| `8` | `bam_scanner.hpp:5623` (`realign_bam`) | Haplotype boundary margin inside reference slice (bp) | `INFRA/TILE` |
+| `30` | `bam_scanner.hpp:6935` (`process_chunk`) | Assigned base quality for spanning-deletion placeholder observation | `HEURISTIC` |
+| `4` | `bam_scanner.hpp` (Pass 1 candidate gate) | Minimum tumor indel reads to admit a site with `>= 30%` normal indel support | `HEURISTIC` |
+| `200`, `2000000`, `500` | `bam_scanner.hpp` (`prescan_normal_indel_tile`, `scan_and_call_htslib`) | Normal indel scan pad (bp), parallel tile size (bp), max tracked indel length (bp) | `INFRA/TILE` |
+| `5` | `bam_scanner.hpp` (`prescan_normal_indel_tile`, `n_del_span`, `L7000`) | Minimum MAPQ for normal pre-scan indels, normal spanning deletions, and normal ref SNV reads (normal alt SNV reads count at any MAPQ) | `HEURISTIC` |
+| `2.0` (`1 - 2*frac`), `4` | `bam_scanner.hpp` (`germ_indel_keep_weight`) | Linear germline het (`0.5 -> 0`) mask slope (`DERIVED`) & min normal depth `4` (`HEURISTIC`) | `DERIVED` / `HEURISTIC` |
+| `150` | `bam_scanner.hpp` (`scan_local_nm_ci`, `realign_bam`) | Local mismatch window half-width (bp) | `HEURISTIC` |
+| `50` | `bam_scanner.hpp` (`bin_nm`) | Minimum effective aligned-length floor (bp) | `INFRA/TILE` |
+| `25`, `75` | `bam_scanner.hpp` (`bin_nm`, unified across scoring & `CalStats`) | Excess mismatch rate bin thresholds (`4%` and `2.67%`) | `HEURISTIC` |
+| `3` | `bam_scanner.hpp` (`process_chunk` soft-clip distance) | Minimum soft-clip length for local clip flag (bp) | `HEURISTIC` |
+| `20` | `bam_scanner.hpp` (`t_del_span`) | Minimum MAPQ for high-quality tumor spanning deletion trial (aligned with `n_q[2]`) | `HEURISTIC` |
+| `5e-2` | `bam_scanner.hpp` (EM update) | Upper bound on `pi_art_shared_indel` / `pi_art_shared_abs_indel` | `HEURISTIC` |
+| `2`, `25` | `sccnv.py` (`call_sc_cnv`) | Minimum SNPs & phased reads per cross-fitted allele half | `HEURISTIC` |
+| `0.5` | `ploidy.py` (`-log(max(psi, 0.5))`) | Log guard for Jeffreys `1/psi` prior (ploidy grid starts at `1.4`) | `INFRA/TILE` |

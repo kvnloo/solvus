@@ -459,7 +459,8 @@ struct LocusCounts {
     // Summary counts (SS only)
     int32_t t_ss_ref = 0;
     int32_t t_ss_alt = 0;
-    int32_t t_other_alt = 0;  // 2nd/3rd non-ref non-germline alt alleles (SS + duplex)
+    int32_t t_other_alt = 0;
+    int32_t t_del_span = 0;
 
     // Orientation & strand (SS only)
     int32_t t_alt_f1r2 = 0;
@@ -697,10 +698,11 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
     const double k_q_kap[3] = {20.0, 100.0, std::min(kap, 400.0)};
     (void)k_q_kap[2];
 
-    const int32_t n_hi = c.n_q3_f1r2 + c.n_q3_f2r1 + c.n_q[2];
+    const int32_t n_q2_eff = c.n_q[2] + std::max<int32_t>(0, c.t_del_span);
+    const int32_t n_hi = c.n_q3_f1r2 + c.n_q3_f2r1 + n_q2_eff;
     const int32_t k_hi = c.k_q3_f1r2 + c.k_q3_f2r1 + c.k_q[2];
     // Binomial coefficients for the 3 high-Q bins
-    const double lc_hi_sub = log_binom_coeff(c.n_q[2], c.k_q[2])
+    const double lc_hi_sub = log_binom_coeff(n_q2_eff, c.k_q[2])
                            + log_binom_coeff(c.n_q3_f1r2, c.k_q3_f1r2)
                            + log_binom_coeff(c.n_q3_f2r1, c.k_q3_f2r1);
     double e_f1_bar = e_f1;
@@ -746,10 +748,10 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
         };
         e_f1_bar = accum_orient(c.k_q3_f1r2, c.n_q3_f1r2, c.k_q3_f1_g, c.n_q3_f1_g, e_f1);
         e_f2_bar = accum_orient(c.k_q3_f2r1, c.n_q3_f2r1, c.k_q3_f2_g, c.n_q3_f2_g, e_f2);
-        if (c.n_q[2] > 0) {
+        if (n_q2_eff > 0) {
             double eff_e2 = std::clamp(e_q[2], e_lo_eff, 0.50);
             double mc2 = eff_e2 / e_base;
-            M += static_cast<double>(c.n_q[2]) * mc2;
+            M += static_cast<double>(n_q2_eff) * mc2;
             if (c.k_q[2] > 0) sum_lm += static_cast<double>(c.k_q[2]) * std::log(mc2);
         }
         double kap_eff = kap;
@@ -779,7 +781,7 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
     const double t3_q[3] = {
         (c.n_q[0] > 0) ? (lgamma_int(c.n_q[0] + 500) - lg500) : 0.0,
         (c.n_q[1] > 0) ? (lgamma_int(c.n_q[1] + 500) - lg500) : 0.0,
-        (c.n_q[2] > 0) ? (lgamma_int(c.n_q[2] + 500) - lg500) : 0.0
+        (n_q2_eff > 0) ? (lgamma_int(n_q2_eff + 500) - lg500) : 0.0
     };
     const double t3_f1 = (c.n_q3_f1r2 > 0) ? (lgamma_int(c.n_q3_f1r2 + 500) - lg500) : 0.0;
     const double t3_f2 = (c.n_q3_f2r1 > 0) ? (lgamma_int(c.n_q3_f2r1 + 500) - lg500) : 0.0;
@@ -787,14 +789,14 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
     const int64_t kq_c[3] = {
         std::clamp<int64_t>(c.k_q[0], 0, std::max<int32_t>(0, c.n_q[0])),
         std::clamp<int64_t>(c.k_q[1], 0, std::max<int32_t>(0, c.n_q[1])),
-        std::clamp<int64_t>(c.k_q[2], 0, std::max<int32_t>(0, c.n_q[2]))
+        std::clamp<int64_t>(c.k_q[2], 0, std::max<int32_t>(0, n_q2_eff))
     };
     const int64_t kf1_c = std::clamp<int64_t>(c.k_q3_f1r2, 0, std::max<int32_t>(0, c.n_q3_f1r2));
     const int64_t kf2_c = std::clamp<int64_t>(c.k_q3_f2r1, 0, std::max<int32_t>(0, c.n_q3_f2r1));
     const double comb_q_c[3] = {
         (c.n_q[0] > 0) ? log_binom_coeff(c.n_q[0], kq_c[0]) : 0.0,
         (c.n_q[1] > 0) ? log_binom_coeff(c.n_q[1], kq_c[1]) : 0.0,
-        (c.n_q[2] > 0) ? log_binom_coeff(c.n_q[2], kq_c[2]) : 0.0
+        (n_q2_eff > 0) ? log_binom_coeff(n_q2_eff, kq_c[2]) : 0.0
     };
     const double comb_f1_c = (c.n_q3_f1r2 > 0) ? log_binom_coeff(c.n_q3_f1r2, kf1_c) : 0.0;
     const double comb_f2_c = (c.n_q3_f2r1 > 0) ? log_binom_coeff(c.n_q3_f2r1, kf2_c) : 0.0;
@@ -809,7 +811,7 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
         : 0.0;
     out.n_ll_null = n_ll_null;
 
-    int32_t n_non_alt1 = t_ref_tot + c.t_other_alt;
+    int32_t n_non_alt1 = (c.is_indel ? t_alt_tot : 0) + t_ref_tot + c.t_other_alt;
     double e_other = std::clamp(e_f1 + e_f2, 8e-4, 0.25);
     double ll_other_shared = (n_non_alt1 > 0)
         ? log_betabinom(c.t_other_alt, n_non_alt1, kap * e_other, kap * (1.0 - e_other))
@@ -964,9 +966,10 @@ inline void build_somatic_cache(const LocusCounts& c, const ChannelModel& ch, So
         double f = kVafPts[i];
         double s = -lc_hi_sub;
         for (int b = 0; b < 3; ++b) {
-            if (c.n_q[b] > 0) {
+            const int32_t nb = (b == 2) ? n_q2_eff : c.n_q[b];
+            if (nb > 0) {
                 double p = f * (1.0 - e_q[b]) + (1.0 - f) * e_q[b];
-                s += log_betabinom_kap500(kq_c[b], c.n_q[b], p, comb_q_c[b], t3_q[b]);
+                s += log_betabinom_kap500(kq_c[b], nb, p, comb_q_c[b], t3_q[b]);
             }
         }
         if (c.n_q3_f1r2 > 0) {
@@ -1192,8 +1195,12 @@ inline LocusScore score_from_cache_impl(
         FilterCode::ARTIFACT_SHARED,
     };
 
-    double logZ = logsumexp_arr(unnorm, 17);
-    double log_non_som = logsumexp_arr(unnorm + 1, 16);
+    double u_sym[17];
+    for (int k = 0; k < 17; ++k) u_sym[k] = unnorm[k];
+    if (u_sym[4] > u_sym[5]) std::swap(u_sym[4], u_sym[5]);
+    if (u_sym[6] > u_sym[7]) std::swap(u_sym[6], u_sym[7]);
+    double logZ = logsumexp_arr(u_sym, 17);
+    double log_non_som = logsumexp_arr(u_sym + 1, 16);
     double post = std::isfinite(logZ) ? std::exp(std::clamp(unnorm[0] - logZ, -700.0, 0.0)) : 0.0;
 
     int best_i = 0;

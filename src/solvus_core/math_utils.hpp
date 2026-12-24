@@ -115,12 +115,12 @@ inline double log_betabinom(int64_t k, int64_t n, double alpha, double beta) {
     double dnr = static_cast<double>(n - k);
     double comb = 0.0;
     if (k > 0 && k < n) {
-        comb = lgamma_int(n + 1) - lgamma_int(k + 1) - lgamma_int(n - k + 1);
+        comb = lgamma_int(n + 1) - (lgamma_int(k + 1) + lgamma_int(n - k + 1));
     }
     double t1 = (k > 0) ? (std::lgamma(dk + a) - std::lgamma(a)) : 0.0;
     double t2 = (k < n) ? (std::lgamma(dnr + b) - std::lgamma(b)) : 0.0;
     double t3 = std::lgamma(dn + ab) - std::lgamma(ab);
-    double out = comb + t1 + t2 - t3;
+    double out = comb + (t1 + t2) - t3;
     if (!std::isfinite(out)) {
         return log_binom_pmf(k, n, a / ab);
     }
@@ -145,12 +145,12 @@ inline double log_betabinom_pre(
     double dnr = static_cast<double>(n - k);
     double comb = 0.0;
     if (k > 0 && k < n) {
-        comb = lgamma_int(n + 1) - lgamma_int(k + 1) - lgamma_int(n - k + 1);
+        comb = lgamma_int(n + 1) - (lgamma_int(k + 1) + lgamma_int(n - k + 1));
     }
     double t1 = (k > 0) ? (std::lgamma(dk + a) - lg_a) : 0.0;
     double t2 = (k < n) ? (std::lgamma(dnr + b) - lg_b) : 0.0;
     double t3 = std::isnan(t3_pre) ? (std::lgamma(dn + ab) - lg_ab) : t3_pre;
-    double out = comb + t1 + t2 - t3;
+    double out = comb + (t1 + t2) - t3;
     if (!std::isfinite(out)) {
         return log_binom_pmf(k, n, a / ab);
     }

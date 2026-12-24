@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "license": "Apache-2.0",
-  "source_sha256": "0f5f89aecbb5bcd68a24ec38286a3f3d71be7ce62cc7fc33ae11f384347d5ca3",
+  "source_sha256": "e651b774b278f433c68a94f5cbf4dffb43c5a867f1b0796eb991000fd98b9b12",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -12298,5 +12298,27 @@
       "scrna_label_circularity_caveat": "Some reference labels derive partly from expression CNV and every negative cell is immune or stromal, so cell-type markers alone can separate the groups.",
       "generalization_gap_sealed_only_v050_se": "cumulative SNV gap still exceeds 2 SE under the earlier v0.5.0 sealed-only SE definition"
     }
+  },
+  "v080_release": {
+    "version": "0.8.0",
+    "code_sha": "048996caba6a22799e3e8d2c3d919c71a5243508",
+    "base_sha": "edaf11b9faea7385a9ea6047273b830a69dfe35d",
+    "source_sha256": "e651b774b278f433c68a94f5cbf4dffb43c5a867f1b0796eb991000fd98b9b12",
+    "open_11ds_mean_snv_f1": 0.81826,
+    "open_11ds_mean_indel_f1": 0.62151,
+    "open_12bam_total_wall_sec": 1024.59,
+    "open_12bam_base_total_wall_sec": 871.61,
+    "hg008_ill_full_chr20_snv_f1": 0.97387,
+    "hg008_ill_full_chr20_indel_f1": 0.58889,
+    "hg008_hifi_full_chr19_snv_f1": 0.9083,
+    "hg008_hifi_full_chr20_snv_f1": 0.88699,
+    "hg008_hifi_c20_15m_snv_f1": 0.88421,
+    "hg008_ont_c20_15m_snv_f1": 0.90698,
+    "bidir_lr_ffpe_false_calls_6pairs": 0,
+    "sccnv_balanced_allele_330runs_false": 0,
+    "sccnv_sparse01_20pct_recall_base": 0.625,
+    "sccnv_sparse01_20pct_recall_head": 0.4,
+    "sccnv_sparse01_30pct_recall_base": 1.0,
+    "sccnv_sparse01_30pct_recall_head": 0.925
   }
 }

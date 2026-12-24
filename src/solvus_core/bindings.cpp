@@ -69,6 +69,7 @@ solvus::LocusCounts counts_from_dict(const py::dict& d) {
     c.t_ss_ref = get_i32(d, "t_ss_ref", 0);
     c.t_ss_alt = get_i32(d, "t_ss_alt", 0);
     c.t_other_alt = get_i32(d, "t_other_alt", 0);
+    c.t_del_span = get_i32(d, "t_del_span", 0);
     c.t_alt_f1r2 = get_i32(d, "t_alt_f1r2", 0);
     c.t_alt_f2r1 = get_i32(d, "t_alt_f2r1", 0);
     c.t_ref_f1r2 = get_i32(d, "t_ref_f1r2", 0);

@@ -314,6 +314,7 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
     t_ss_ref = gi("t_ss_ref")
     t_ss_alt = gi("t_ss_alt")
     t_other_alt = gi("t_other_alt")
+    t_del_span = max(0, gi("t_del_span"))
     t_alt_f1 = gi("t_alt_f1r2")
     t_alt_f2 = gi("t_alt_f2r1")
     t_ref_f1 = gi("t_ref_f1r2")
@@ -407,10 +408,11 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
     k_q_kap = (20.0, 100.0, min(kap, 400.0))
     kap_som = 500.0
 
-    n_hi = n_q3_f1 + n_q3_f2 + n_q[2]
+    n_q_eff = [n_q[0], n_q[1], n_q[2] + t_del_span]
+    n_hi = n_q3_f1 + n_q3_f2 + n_q_eff[2]
     k_hi = k_q3_f1 + k_q3_f2 + k_q[2]
     lc_hi_sub = (
-        _log_binom_coeff(n_q[2], k_q[2])
+        _log_binom_coeff(n_q_eff[2], k_q[2])
         + _log_binom_coeff(n_q3_f1, k_q3_f1)
         + _log_binom_coeff(n_q3_f2, k_q3_f2)
     )
@@ -453,10 +455,10 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
 
         e_f1_bar = accum_orient(k_q3_f1, n_q3_f1, k_q3_f1_g, n_q3_f1_g, e_f1)
         e_f2_bar = accum_orient(k_q3_f2, n_q3_f2, k_q3_f2_g, n_q3_f2_g, e_f2)
-        if n_q[2] > 0:
+        if n_q_eff[2] > 0:
             eff_e2 = max(e_lo_eff, min(0.50, e_q[2]))
             mc2 = eff_e2 / e_base
-            M_tot += float(n_q[2]) * mc2
+            M_tot += float(n_q_eff[2]) * mc2
             if k_q[2] > 0:
                 sum_lm += float(k_q[2]) * math.log(mc2)
         kap_eff = kap
@@ -483,9 +485,9 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
     def ss_ll_at_f(f: float) -> float:
         s = -lc_hi_sub
         for b in range(3):
-            if n_q[b] > 0:
+            if n_q_eff[b] > 0:
                 p = f * (1.0 - e_q[b]) + (1.0 - f) * e_q[b]
-                s += log_betabinom(k_q[b], n_q[b], kap_som * p, kap_som * (1.0 - p))
+                s += log_betabinom(k_q[b], n_q_eff[b], kap_som * p, kap_som * (1.0 - p))
         if n_q3_f1 > 0:
             p = f * (1.0 - e_f1_bar) + (1.0 - f) * e_f1_bar
             s += log_betabinom(k_q3_f1, n_q3_f1, kap_som * p, kap_som * (1.0 - p))
@@ -497,7 +499,7 @@ def score_somatic_locus(counts: dict[str, Any], channel: dict[str, Any]) -> tupl
     dup_ll_null = log_betabinom(t_k_dup, t_n_dup, kap_dup * eps_dup, kap_dup * (1.0 - eps_dup)) if t_n_dup > 0 else 0.0
     n_ll_null = log_betabinom(n_alt, n_dp, kap_n * e_n, kap_n * (1.0 - e_n)) if (has_normal and n_dp > 0) else 0.0
 
-    n_non_alt1 = t_ref_tot + t_other_alt
+    n_non_alt1 = (t_alt_tot if is_indel else 0) + t_ref_tot + t_other_alt
     e_other = max(8e-4, min(0.25, e_f1 + e_f2))
     ll_other_shared = log_betabinom(t_other_alt, n_non_alt1, kap * e_other, kap * (1.0 - e_other)) if n_non_alt1 > 0 else 0.0
     ll_other_multi = log_betabinom(t_other_alt, n_non_alt1, 1.0, 4.0) if n_non_alt1 > 0 else 0.0

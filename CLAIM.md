@@ -1,3 +1,16 @@
+# SOLVUS v0.8.0 — Verification Claims & Provenance
+
+- **Release:** `v0.8.0` (base `v0.7.0` `edaf11b9faea7385a9ea6047273b830a69dfe35d`)
+- **Locked `16`-file `source_sha256` (`numbers.json` recipe):** `e651b774b278f433c68a94f5cbf4dffb43c5a867f1b0796eb991000fd98b9b12`
+- **Measured code commit:** `048996caba6a22799e3e8d2c3d919c71a5243508` (`0`-byte diff in `src/`/`python/`/`tests/` to release commit)
+
+### v0.8.0 Falsifiable Claims
+1. **Paired NIST `HG008-T` (`avx512_vnni`, 16t, same container; tumor-exclusive truth):** HiFi full chr19 SNV **0.25175 -> 0.90830** (Indel **0.00000 -> 0.08333**, 0 FP); HiFi full chr20 SNV **0.62963 -> 0.88699** (Indel **0.00000 -> 0.16418**, 0 FP); HiFi chr20 15 Mb window SNV **0.04255 -> 0.88421** (Indel **0.00000 -> 0.35294**, 0 FP); ONT chr20 15 Mb window SNV **0.28571 -> 0.90698** (Indel **0.00000 -> 0.13333**, 0 FP); Illumina full chr20 SNV **0.97156 -> 0.97387** / Indel **0.49398 -> 0.58889** (all-tumor-genotype indel **0.57609**).
+2. **Same-container open-tier 15-dataset suite (`eval/solvus` rev 2, `avx2`, 16t):** Mean 11-dataset SNV F1 **0.81659 -> 0.81826** (`+0.168` pp), mean Indel F1 **0.61947 -> 0.62151** (`+0.204` pp; 10 datasets excluding AmpliSeq `0.6014 -> 0.5998`), total 12-BAM wall time **871.6 s -> 1024.6 s** (`+17.6%`), COLO829 ploidy **3.23269** / purity **0.99491**, `GSE148673` **0.9813 / 0.9982 / 0.9969** (`0/0` normal CNAs).
+3. **All 5 null classes & non-vacuous regression tests:** `0` noisy BAM 2x depth-gradient FPs (`3,745` SNV + `13` del `k >= 2` loci), `0/0/0` scCNV 3-size depth-gradient FPs, `88/330 -> 0/330` mean-depth-2 diploid balanced-allele runs (sparse `0/1` `lam=0.1` recall `25 -> 16/40` / `40 -> 37/40` at BAF 0.90 and `30 -> 18/40` / `38 -> 35/40` at BAF 0.85; allele-count scCNV timing `2.28x–8.79x`), `0` mismatches on a 12-SNV synthetic BAM reverse-complement check (real `chr22` differs at 5 calls in `v0.7.0`), `0/20` scCNV empty-cell row+SNP shuffle flips, `0.000%` 5-run real-data determinism flip rate, `0/0/0` on all 6/6 bidirectional HiFi/ONT/FFPE nulls, `0/0/0` on 3-size noisy structureless BAMs (`100k / 600k / 2.4M` bp, both orders, `39,680` SNV + `131` del `k >= 2` loci), `0/120` diploid ploidy nulls (`max_dll = -0.11`), `wholebam_ffpe_vs_fresh` `2 -> 2` SNVs (`wholebam_fresh_vs_ffpe` `0 -> 1` SNV at `chrM:9377`), and **172/172** `pytest -W error` (all 5 new tests in `tests/test_v080.py` verified non-vacuous).
+
+---
+
 # SOLVUS v0.7.0 — Verification Claims & Provenance
 
 - **Release:** `v0.7.0` (single squashed commit atop published `v0.6.0` `9460a778d8c57ef6194703197e8051f23f10ec30`)
