@@ -95,8 +95,9 @@ def some_edit(rng, ref, p, gap):
     return Edit(p, n, "") if rng.random() < 0.5 else Edit(p, 0, "".join("ACGT"[b] for b in rng.integers(0, 4, n)))
 
 
-def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, share=0.5, in_normal=0.0, read=150, insert=(380, 60), error=1e-3, stutter=0.12, extra=(), het=1e-3):
-    """share: of the tumour's molecules, those with a planted variant; in_normal: of the normal's molecules, those of the tumour"""
+def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, share=0.5, in_normal=0.0, read=150, insert=(380, 60), error=1e-3, stutter=0.12, extra=(), het=1e-3, kept=(1.0, 1.0)):
+    """share: of the tumour's molecules, those with a planted variant; in_normal: of the normal's molecules, those of the tumour;
+    kept: of the molecules of the second copy, those that the tumour and the normal still have"""
     rng = np.random.default_rng(seed)
     ref, where, born, taken = person(rng, size, repeats, het)
     planted = [left_most(ref, e) for e in extra]
@@ -117,6 +118,8 @@ def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, shar
     for library in (0, 1):
         n = int(depth[library] * size / (2 * read))
         for at, long, copy, tumour in zip(np.sort(rng.integers(0, size - 700, n)).tolist(), np.clip(rng.normal(*insert, n), read + 10, 650).astype(int).tolist(), rng.integers(0, 2, n).tolist(), (rng.random(n) < (1.0 if library == 0 else in_normal)).tolist()):
+            if copy and kept[library] < 1 and rng.random() >= kept[library]:
+                continue
             end = at + long
             edits = [e for e in copies[copy] if at < e.at and e.at + e.out < end]
             if tumour:  # the planted ones are on copy 0

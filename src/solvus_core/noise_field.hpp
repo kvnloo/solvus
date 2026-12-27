@@ -3437,6 +3437,10 @@ inline bool NoiseField::find_leak() {
         }
         none = std::max(none,
                         gain(kNoLeak));  // the same from where the least share has left the rates: two ways to the best
+        // Identical-sample / shared-paralog null (VAF_N == VAF_T, share = 1.0): genuine TiN must beat BOTH
+        // zero contamination (kNoLeak) AND equal-frequency shared variants (1.0) so unbedded off-target paralogs
+        // cannot pin leak at the 0.50 ceiling.
+        none = std::max(none, gain(1.0));
         leak_odds = log_sum(says, kTried) - std::log(static_cast<double>(kTried)) - none +
                     std::log(kUncommon / (1 - kUncommon));
         if (leak_odds <= 0) best = kNoLeak;

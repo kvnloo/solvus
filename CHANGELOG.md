@@ -2,6 +2,19 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.11.0] - 2026-12-27
+
+### Phased Small-Indel Engine & AVX-512F Edit Solver
+- **New unified, phased, repeat-aware small-indel engine (`<=50 bp`, `src/solvus_core/gap_text.hpp`, `gap_places.hpp`, `gap_reads.hpp`, `gap_laws.hpp`, `gap_model.hpp`, `indel_caller.cpp`)** replacing `indel_alleles.hpp`, `indel_model.hpp`, and `indel_reads.hpp`, with `>50 bp` structural deletions routed seamlessly to `bam_scanner.hpp` (`_LONGEST_GAP = 50`).
+- **Runtime-CPUID AVX-512F anti-diagonal edit solver (`gap_text.hpp`)** with portable scalar fallback (zero global AVX flags; verified identical across 81.2M paths and 5.7B arcs; compiled `-DSOLVUS_HAVE_HTSLIB=1 -Wall -Wextra -Werror` across 8 `g++`/`clang++` portable, `-fopenmp`, `-mavx2`, `-mavx2 -mfma`, and `-mavx512f` configs plus `-ftrivial-auto-var-init=pattern -fsanitize=undefined`).
+- **Major long-read & short-read indel gains:** HG008 PacBio HiFi chr19 `0.5604 -> 0.8372` (+27.68 pp, 90 TP / 10 FP), HiFi chr20 `0.6825 -> 0.8368` (+15.44 pp, 100 TP / 16 FP), HiFi chr20 15 Mb `0.7917 -> 0.9020` (+11.03 pp, 23 TP / 0 FP), ONT 15 Mb `0.2791 -> 0.3636` (+8.46 pp), ONT full chr20 `0.1196 -> 0.1677` (+4.82 pp, 50 -> 19 FPs). Open 11-dataset short-read indel mean rises `0.5871 -> 0.5908` (+0.37 pp: SEQC2 WES `0.7500 -> 0.8000`, SEQC2 chr16 `0.5833 -> 0.6286`, ctDNA 2/5/10% all up); honest short-read dips on HG008 Illumina chr20 (`0.9262 -> 0.8917`), COLO829 chr20 (`0.2903 -> 0.2373`), COLO829 25% (`0.3750 -> 0.3429`), ctDNA 1% (`0.4189 -> 0.3964`), FFPE (`0.6250 -> 0.6136`), AmpliSeq (`0.8485 -> 0.8421`), and SEQC2 chr16 SNV (`0.8549 -> 0.8533`, 610 -> 608 TP).
+
+### Speed, Memory, BGZF Invariance & Null Calibration
+- **1.47x warm-cache AB/BA speedup across all 12 open BAMs (`908.7 -> 618.5 s`) and 1.70x across all 20 paired BAM runs (`2,085.9 -> 1,228.4 s`)**: all 20 runs accelerate (`1.02x` to `2.34x`; 11-dataset Illumina total `580.3 s` is 1.13x faster in total than `0.8.1`'s `653.3 s` (linked via `0.10.0` whose 11-set total agrees within 0.15%; faster on 7 of 11, tied on COLO829 chr22 [+0.26 s], slower on SEQC2 chr16, amplicon, and COLO829 25%; open 11-set indel mean `0.5908` remains below `0.8.1`'s `0.6201`); multi-chr CNV 1.97x faster `75.3 -> 38.2 s`).
+- **Pure genomic-coordinate BGZF tiling & glibc `mallopt(M_MMAP_THRESHOLD, 512 KiB)`:** Removes compressed-byte tile splitting in `noise_reads.hpp` and bounds glibc arenas (`bindings.cpp`), reducing peak memory by up to 40% (1.68x on ONT chr20) in 15 of 20 runs (`1,866 -> 1,321 MiB` COLO829 chr20, `1,687 -> 1,029 MiB` CNV, `1,835 -> 1,146 MiB` HiFi chr19, `2,911 -> 1,733 MiB` ONT chr20) while rising by up to 17% in the 5 deep ctDNA/exome runs (`1,403–1,422 -> 1,636–1,656 MiB` ctDNA) and proving bit-identical PASS calls under lossless BGZF level-1 vs level-9 recompression on full-chr HG008 HiFi chr19 (`127` SNVs, `135` indels, `sha256 = d3faf9f5ccfc118d`).
+- **Unbedded WES normal-vs-normal null fix (`NoiseField::find_leak()`):** Adds the equal-share `share = 1.0` shared-paralog null alongside `kNoLeak`, cutting unbedded WES false SNVs from 59 to 0 on N1 vs N2 (N2 vs N1 was already 0); all 16 normal-vs-normal runs return `0 SNV / 0 IND / 0 SV`.
+- **Zero-constant Venter $n^{2/3}$ scCNV baseline (`sccnv.py`), participant-only gaps (`noise_reads.hpp`), & complete C3 audit (`0` unswept constants):** Replaces the `0.40 * C` diploid fraction with `min(C, max(3, ceil(C^(2/3))))` (exact `GSE148673` `0.9982 / 0.9969 / 0.9813`, `0/0` normal-split false CNAs), keeps participant-only gaps in SNV reads, and sweeps all remaining constants (`docs/c3_v011_literal_classification.tsv`, `0` unswept).
+
 ## [0.10.0] - 2026-12-26
 
 ### Performance & Portability

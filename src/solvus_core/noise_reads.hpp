@@ -1485,7 +1485,6 @@ struct WindowEvidence {
 constexpr size_t kWindowBases = 2000000;  // bases of one library held at a time
 constexpr int64_t kIndexCell = 16384,
                   kShortest = 500;    // cell of the alignment index; no window is cut shorter than kShortest
-constexpr int64_t kPileUp = 1 << 25;  // compressed bytes above which a stretch is shared out between threads
 inline double trials() {
     return 100000;
 }  // chance may make one shared event in so many positions
@@ -1599,16 +1598,20 @@ class Window {
             counter.begin(wide);
             each_molecule(w, [&](const Fragment* f, int n) { counter.add(sets[w], f, n, s0, e0, ref, counts[w]); });
             counter.end(s0, ref, counts[w], &shown[w]);
-            for (const Gap& g : sets[w].gaps) {
-                const int64_t p = static_cast<int64_t>(g.key >> 16),
-                              len = g.key & 1 ? 0 : static_cast<int64_t>((g.key >> 1) & 32767);
-                const int64_t a = std::clamp<int64_t>(p - gap_reach(), s0, e0),
-                              b = std::clamp<int64_t>(p + len + gap_reach(), s0, e0);
-                if (b > a) {
-                    ++gap_cover[at(a)];
-                    --gap_cover[at(b)];
+            // Stream::take may have decoded later reads. The gap buffer also
+            // holds their events; only the reads in this window are evidence.
+            for (const Read& r : sets[w].reads)
+                for (uint32_t k = r.gap[0]; k < r.gap[1]; ++k) {
+                    const Gap& g = sets[w].gaps[k];
+                    const int64_t p = static_cast<int64_t>(g.key >> 16),
+                                  len = g.key & 1 ? 0 : static_cast<int64_t>((g.key >> 1) & 32767);
+                    const int64_t a = std::clamp<int64_t>(p - gap_reach(), s0, e0),
+                                  b = std::clamp<int64_t>(p + len + gap_reach(), s0, e0);
+                    if (b > a) {
+                        ++gap_cover[at(a)];
+                        --gap_cover[at(b)];
+                    }
                 }
-            }
         }
         for (size_t i = 1; i <= wide; ++i) gap_cover[i] += gap_cover[i - 1];
     }
@@ -1659,8 +1662,11 @@ class Window {
             std::unordered_map<uint64_t, std::array<int, 2>> seen;
             double bases = 1, once = 0;
             for (int w = 0; w < 2; ++w) {
-                for (const Read& r : sets[w].reads) bases += static_cast<double>(r.end - r.start);
-                for (const Gap& g : sets[w].gaps) ++seen[g.key][static_cast<size_t>(w)];
+                for (const Read& r : sets[w].reads) {
+                    bases += static_cast<double>(r.end - r.start);
+                    for (uint32_t k = r.gap[0]; k < r.gap[1]; ++k)
+                        ++seen[sets[w].gaps[k].key][static_cast<size_t>(w)];
+                }
             }
             for (const auto& g : seen) once += g.second[0] + g.second[1] == 1;
             const double e = once / bases / 4;
@@ -2585,18 +2591,10 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         for (const Interval& r : regions)
             for (int64_t s = r.start, e, step = length; s < r.end;
                  s = e) {  // cut at multiples of the length: whole cells of the alignment index are read
-                for (e = std::min(r.end, (s / step + 1) * step);;
-                     e = std::min(r.end,
-                                  (s / step + 1) * step)) {  // a pile-up in smaller pieces, down to a quarter of a cell
-                    const Interval iv{r.chrom, s, e};
-                    if (weigh && e - s > kIndexCell / 4 && step > kIndexCell / 4 && stored(iv) > kPileUp) {
-                        step = step > kIndexCell ? kIndexCell : kIndexCell / 4;
-                        continue;
-                    }
-                    t.window.push_back(iv);
-                    alone.push_back(step < length);
-                    break;
-                }
+                // Pure genomic-coordinate tile boundaries (strictly independent of BGZF compression & .bai chunk layout)
+                e = std::min(r.end, (s / step + 1) * step);
+                t.window.push_back(Interval{r.chrom, s, e});
+                alone.push_back(false);
                 if (e % length == 0) step = length;
             }
         for (size_t i = 0; i < t.window.size();) {

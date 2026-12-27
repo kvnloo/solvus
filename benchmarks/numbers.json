@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "license": "Apache-2.0",
-  "source_sha256": "7a46c777ae90c517cbb1ef500ab0cefa64b283a3d6e3d98948a935fbf5bb2059",
+  "source_sha256": "c0fcb1618535c149df5bb17162094ea22b565a2a32e22af835f28e42210c9b78",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -13198,5 +13198,74 @@
     "reverse_complement_snv_2mb_sym_diff": 0,
     "bidirectional_nulls_14_snv_ind": "0/0",
     "timing_protocol": "warm-cache symmetric AB/BA (16t c3d-highcpu-16)"
+  },
+  "v011_release": {
+    "version": "0.11.0",
+    "base_version": "0.10.0",
+    "base_sha": "a1d0cb4c4e90c2b485c050dfe3d984c0c3d2a112",
+    "source_sha256": "c0fcb1618535c149df5bb17162094ea22b565a2a32e22af835f28e42210c9b78",
+    "open_sr11_snv_mean_v010": 0.855222,
+    "open_sr11_snv_mean_v011": 0.855138,
+    "open_sr11_indel_mean_v010": 0.587109,
+    "open_sr11_indel_mean_v011": 0.59081,
+    "open_sr11_wall_v081_s": 653.33,
+    "open_sr11_wall_v010_s": 833.32,
+    "open_sr11_wall_v011_s": 580.28,
+    "open_12bam_wall_v010_s": 908.66,
+    "open_12bam_wall_v011_s": 618.47,
+    "all_20bam_wall_v010_s": 2085.92,
+    "all_20bam_wall_v011_s": 1228.42,
+    "peak_sr11_rss_v010_mb": 1866.1,
+    "peak_sr11_rss_v011_mb": 1656.5,
+    "hg008_hifi_chr19_indel_f1": [
+      0.56044,
+      0.83721
+    ],
+    "hg008_hifi_chr20_indel_f1": [
+      0.68246,
+      0.83682
+    ],
+    "hg008_hifi_c20_15m_indel_f1": [
+      0.79167,
+      0.90196
+    ],
+    "hg008_ont_chr20_indel_f1": [
+      0.11957,
+      0.16774
+    ],
+    "hg008_ont_c20_15m_indel_f1": [
+      0.27907,
+      0.36364
+    ],
+    "hg008_ill_chr20_indel_f1": [
+      0.92623,
+      0.89167
+    ],
+    "normal_vs_normal_16runs_false_calls": {
+      "snv": 0,
+      "indel": 0,
+      "sv": 0
+    },
+    "bgzf_hifi_chr19_l1_vs_l9": {
+      "l1": {
+        "sha": "d3faf9f5ccfc118d",
+        "snv": 127,
+        "ind": 135
+      },
+      "l9": {
+        "sha": "d3faf9f5ccfc118d",
+        "snv": 127,
+        "ind": 135
+      },
+      "exact_match": true
+    },
+    "c3_unswept_count": 0,
+    "c3_total_constants": 123,
+    "c3_breakdown": {
+      "HARMLESS_FLAT": 14,
+      "INFRA/TILE": 69,
+      "CLIFF/HEURISTIC": 22,
+      "DERIVED": 18
+    }
   }
 }

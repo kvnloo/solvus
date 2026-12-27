@@ -1,3 +1,6 @@
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <pybind11/numpy.h>
 #include <cstring>
 #include <pybind11/pybind11.h>
@@ -785,6 +788,9 @@ static py::array_t<double> ordered_clone_counts(
 }
 
 PYBIND11_MODULE(_core, m) {
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 512 * 1024);
+#endif
     m.doc() = "SOLVUS C++20 collapsed variational Bayes and joint EM core";
     m.def("_ordered_clone_counts", &ordered_clone_counts);
     m.def("sccnv_column_stats_and_hashes", &sccnv_column_stats_and_hashes_cpp);

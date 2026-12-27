@@ -6787,7 +6787,7 @@ inline void process_chunk(
                 const int64_t anc = rp - 1;
                 if (mq >= 5 && anc >= iv.start0 && anc < iv.start0 + Lext) {
                     if (t_indel[anc - iv.start0] < 65535) ++t_indel[anc - iv.start0];
-                    if (t_long_del && ln > 250 && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
+                    if (t_long_del && ln > 50 && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
                 }
                 rp += ln;
             } else if (op == BAM_CSOFT_CLIP) {
@@ -7536,7 +7536,7 @@ inline void process_chunk(
                         if (idiff_a < kMinClipIndelLen) continue;
                         NormIndelKey nk;
                         if (!make_norm_key(anc, is_del, dlen, iseq, nk)) continue;
-                        if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 250) continue;
+                        if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 50) continue;
                         auto& ri = raw_indels[nk];
                         ri.is_del = is_del;
                         ri.t_alt_raw += t_raw_cnt[static_cast<std::size_t>(a)];
@@ -7608,7 +7608,7 @@ inline void process_chunk(
             const std::string iseq = hit.is_del ? std::string{} : sc.cseq_buf.substr(static_cast<std::size_t>(slen - hit.len), static_cast<std::size_t>(hit.len));
             NormIndelKey nk;
             if (!make_norm_key(anc, hit.is_del, hit.is_del ? hit.len : 0, iseq, nk)) return true;
-            if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 250) return true;
+            if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 50) return true;
             if (!is_tumor && !cache.active && raw_indels.find(nk) == raw_indels.end()) return true;
             bool has_mi = false; Hash128 mih{}; uint8_t mis = 0;
             Hash128 qh{}, mol_h{}; uint8_t mq = 0, f1r2 = 0, is_rev = 0, is_r2 = 0;

@@ -29,7 +29,7 @@ from solvus.ploidy import _infer_cnv_ploidy_impl, segment_bins_joint
 
 
 # Deletions of more bases than this come from split reads, which only the scanner follows.
-_LONGEST_GAP = 250
+_LONGEST_GAP = 50
 
 
 def _weigh_lost_copy_call(c: tuple, lost: list[tuple[str, int, int]], chance: float) -> tuple:
@@ -68,7 +68,7 @@ def _merge_paired_calls(
     chance: float,
     contig_order: dict[str, int],
 ) -> list[tuple]:
-    """Combine scanner >250 bp deletions (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
+    """Combine scanner >50 bp deletions (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
     merged: dict[tuple[str, int, str, str], tuple] = {}
     for c in paired_calls:
         key = (c[0], int(c[1]), c[2], c[3])

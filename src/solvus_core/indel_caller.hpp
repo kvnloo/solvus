@@ -1,5 +1,5 @@
 #pragma once
-// Somatic insertions and deletions from a tumour and its matched normal (see indel_model.hpp for the model).
+// Somatic insertions and deletions from a tumour and its matched normal (see gap_model.hpp for the model).
 #include <cstdint>
 #include <string>
 #include <vector>

@@ -7,50 +7,49 @@
 #include <stdexcept>
 #include <tuple>
 
-#include "solvus_core/indel_model.hpp"
+#include "solvus_core/gap_model.hpp"
 #include "solvus_core/regions.hpp"
 
 namespace solvus {
 
 namespace {
 
-using namespace indel;
+using namespace gap;
 
-// the explanation that keeps an allele from being called, in the vocabulary of the VCF filters
-const char* reason(const Model& model, const Allele& y) {
-    const double error = static_cast<double>(y.role[kAlone]) + y.role[kBoth] + y.role[kSlip];
-    if (y.role[kInherited] > error && y.role[kInherited] > y.role[kStutter]) return "GERMLINE";
-    if (y.role[kStutter] > error) return "LOW_EV";
-    double part[kSorts];
-    model.looks_like(y, part);
-    static const char* const name[kSorts] = {"ARTIFACT_MAPQ",   "ARTIFACT_END",   "ARTIFACT_CLIP",   "ARTIFACT_MAPQ",
-                                             "ARTIFACT_MAPQ",   "ARTIFACT_BQ",    "ARTIFACT_STRAND", "ARTIFACT_ORIENT",
-                                             "ARTIFACT_SHARED", "ARTIFACT_SHARED"};
-    return name[std::max_element(part, part + kSorts) - part];
+// The explanation that keeps a gap from being called, in the vocabulary of the VCF filters
+const char* reason(const Model& model, const Verdict& v) {
+    const double inherited = v.inherited, hidden = model.as_hidden(v), alike = model.as_alike(v);
+    if (alike > std::max(inherited, hidden)) return "ARTIFACT_SHARED";
+    if (hidden > inherited) return "ARTIFACT_MAPQ";
+    return v.pair[0] == v.to || v.pair[1] == v.to ? "GERMLINE" : "LOW_EV";
 }
 
-// Shares of the somatic variants on the grid of the indel model, by the nearest of its shares below and above
-std::array<double, kShares> on_grid(const std::vector<double>& fraction, const std::vector<double>& found) {
-    const auto odds = [](double f) {
-        return std::log(f / (1 - f));
-    };
-    std::array<double, kShares> out{};
-    double all = 0;
-    for (size_t i = 0; i < fraction.size(); ++i) {
-        const double x = std::clamp(odds(fraction[i]), odds(kShare[0]), odds(kShare[kShares - 1]));
-        int j = 0;
-        while (j + 2 < kShares && odds(kShare[j + 1]) <= x) ++j;
-        const double up = (x - odds(kShare[j])) / (odds(kShare[j + 1]) - odds(kShare[j]));
-        out[static_cast<size_t>(j)] += found[i] * (1 - up);
-        out[static_cast<size_t>(j) + 1] += found[i] * up;
-        all += found[i];
+// Molecules of a window that show the new allele, and those that show one of the inherited ones
+struct Support {
+    int with[2] = {0, 0}, without[2] = {0, 0}, reference = 0, forward = 0, reverse = 0, f1r2 = 0, f2r1 = 0;
+};
+Support count(const Model& model, const Site& s, const Verdict& v) {
+    std::vector<int> is_new(s.text.size() * 4, -1);  // by text, library and strand, as the first group of them tells
+    for (size_t i = 0; i < s.group.size(); ++i) {
+        const Group& g = s.group[i];
+        int& x = is_new[static_cast<size_t>(g.text) * 4 + static_cast<size_t>(g.library * 2 + g.reverse)];
+        if (x < 0) x = model.likelihood(s, v.to, i) > std::max(model.likelihood(s, v.own[0], i), model.likelihood(s, v.own[1], i));
     }
-    for (double& x : out) x = all > 0 ? x / all : 1.0 / kShares;
-    return out;
+    Support n;
+    for (const Molecule& m : s.window->molecule) {
+        const int text = s.left_of[m.text];
+        const bool yes = is_new[static_cast<size_t>(text) * 4 + static_cast<size_t>(m.library * 2 + m.reverse)] == 1;
+        (yes ? n.with : n.without)[m.library] += m.n;
+        if (m.library) continue;
+        if (!yes) {
+            n.reference += text == 0 ? m.n : 0;
+            continue;
+        }
+        (m.reverse ? n.reverse : n.forward) += m.n;
+        (m.second != m.reverse ? n.f2r1 : n.f1r2) += m.n;
+    }
+    return n;
 }
-
-// stretches that a model learns from; a genome that holds more is read in parts
-constexpr double kStretchesToLearnFrom = 1e6;
 
 }  // namespace
 
@@ -62,120 +61,101 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     std::vector<std::string> chroms;
     for (const auto& v : regions)
         if (chroms.empty() || chroms.back() != v.chrom) chroms.push_back(v.chrom);
-    const auto index = [&](const std::string& c) {
-        return static_cast<int>(std::lower_bound(chroms.begin(), chroms.end(), c) - chroms.begin());
-    };
+    const auto index = [&](const std::string& c) { return static_cast<int>(std::lower_bound(chroms.begin(), chroms.end(), c) - chroms.begin()); };
     Known known;
-    known.reserve(told.variants.size());
     std::vector<int> number;
     for (const std::string& c : told.contigs) number.push_back(index(c));
-    for (const auto& a : told.variants)
-        known.push_back(known_key(number[static_cast<size_t>(a.contig)], a.pos0, a.base));
+    for (const auto& a : told.variants) known.push_back(known_key(number[static_cast<size_t>(a.contig)], a.pos0, a.base));
     std::sort(known.begin(), known.end());
     Hints hints;
-    hints.rate = std::exp(noise::digamma(told.somatic + .5)) /
-                 std::max(1.0, told.callable);  // what so many in so many positions tell of a rate of which nothing
-                                                // else is known: the mean of its logarithm
-    if (told.inherited > 0) hints.inherited = told.inherited;
-    hints.share = on_grid(told.fractions, told.found);
+    hints.rate = std::exp(noise::digamma(told.somatic + .5)) / std::max(1., told.callable) / std::clamp(told.inherited, 1e-5, .1);
     hints.leak = told.tumour_in_normal;
-    hints.leak_spread = told.tumour_in_normal_law[0];
-    hints.leak_follows = told.tumour_in_normal_law[1];
-    hints.usual_ratio = told.tumour_in_normal_law[2];
-    hints.ratio_spread = told.tumour_in_normal_law[3];
-    hints.splits.reserve(told.splits.size());
-    for (const auto& h : told.splits) hints.splits.push_back({noise::genome_place(number[static_cast<size_t>(h.contig)], h.pos0), {h.side[0], h.side[1]}, h.sure, h.wrong});
-    std::sort(hints.splits.begin(), hints.splits.end(), [](const noise::Split& a, const noise::Split& b) { return a.at < b.at; });
-    if (told.shared.size() == hints.shared.size()) std::copy(told.shared.begin(), told.shared.end(), hints.shared.begin());
-    std::vector<Lost> lost;
-    for (const auto& v : told.lost) lost.push_back({index(v.chrom), v.start, v.end});
+    hints.fraction = told.fractions;
+    hints.found = told.found;
+    for (const auto& v : told.lost) hints.lost.push_back({index(v.chrom), v.start, v.end});
+
+    threads = std::max(1, threads);
+    std::vector<std::vector<noise::Interval>> asked(chroms.size());
+    for (const auto& r : regions) asked[static_cast<size_t>(index(r.chrom))].push_back(r);
+    Reader reader(tumour, normal, fasta, std::move(asked), known, threads);
+    const std::vector<Window> sample = reader.sample();
+    Model model(std::move(reader.bins), reader.labels, std::move(hints), threads);
+    model.learn(sample);
+    report.rounds = model.rounds;
+
     std::vector<IndelCall> out;
-    std::unique_ptr<Model> model;
-    // The first part teaches the model; the parts that a large genome has beyond it are judged by what was learned
-    collect(tumour, normal, fasta, regions, chroms, known, threads, kStretchesToLearnFrom, [&](Collected&& c) {
-        const auto write = [&](const Place& p, const Allele& y, const Further& u, const std::vector<Gap>& gaps) {
-            // written is what would have one chance in twenty of being somatic if its molecules looked like those around them
-            const double post = y.role[kSomatic], sound = post + y.role[kInherited] + y.role[kStutter];
-            if (!(post > .05 * sound)) return;
-            IndelCall q;
-            q.chrom = chroms[static_cast<size_t>(p.s.chrom)];
-            q.post = post;
-            q.filter = post >= .5 ? "PASS" : reason(*model, y);
-            // Counted are informative molecules: unambiguously supporting alleles for tumor AD/DP,
-            // and all informative normal molecules (distinguishing at least one allele) for NDP.
-            double n[2] = {0, 0}, n_info[2] = {0, 0}, with[2] = {0, 0}, plain = 0;
-            const size_t n_alleles = p.s.allele.size();
-            for (const Seen& o : p.s.seen) {
-                const size_t sz = p.set(o).size();
-                if (sz > 0 && sz < n_alleles) n_info[o.library] += o.n;
-                if (sz != 1) continue;
-                n[o.library] += o.n;
-                with[o.library] += o.n * p.shows(o, y.allele);
-                if (!o.library) plain += o.n * p.shows(o, 0);
-            }
-            const auto whole = [](double x) {
-                return static_cast<int>(std::lround(x));
-            };
-            q.t_dp = whole(n[0]);
-            q.t_alt = whole(with[0]);
-            q.t_ref = std::min(q.t_dp - q.t_alt, whole(plain));
-            q.n_dp = whole(std::max(n[1], n_info[1]));
-            q.n_alt = whole(with[1]);
-            q.vaf = with[0] / std::max(1.0, n[0]);
-            if (const Marks* m = p.marks_of(y.allele)) {
-                q.fwd = m->n[0][first_level(kStrand)];
-                q.rev = m->n[0][first_level(kStrand) + 1];
-                q.f2r1 = m->n[0][first_level(kFirst)];
-                q.f1r2 = m->n[0][first_level(kFirst) + 1];
-            }
-            const double prior = std::clamp(model->rate_of(u.context), 1e-12, .5), top = std::min(post, 1 - 1e-7);
-            q.log_bf = std::log(top / (1 - top)) - std::log(prior / (1 - prior));
-            const std::string ref(p.s.allele[0]);
-            for (const Gap& g : gaps) {
-                if (p.s.from + g.at > 0) {
-                    const std::string anchor(1, g.at ? base_at(ref, g.at - 1) : p.s.before);
-                    q.pos0 = p.s.from + g.at - 1;
-                    q.ref = anchor + piece(ref, g.at, g.out);
-                    q.alt = anchor + g.in;
-                } else {
-                    const std::string anchor(1, base_at(ref, g.at + g.out));
-                    q.pos0 = 0;
-                    q.ref = piece(ref, g.at, g.out) + anchor;
-                    q.alt = g.in + anchor;
-                }
-                q.segment = segment_of(sorted, q.chrom, q.pos0);
-                out.push_back(q);
-            }
+    double stretches = 0, somatic = 0, both = 0;
+    const auto write = [&](const Window& w, const Site& s, const Verdict& v, double post, std::vector<IndelCall>& found) {
+        const std::string& ref = s.text[0];
+        const auto as_seen = [&](int a, int whose) {
+            const int t = s.text_of[static_cast<size_t>(a)], raw = s.commonest[whose][static_cast<size_t>(t)];
+            return raw < 0 ? s.text[static_cast<size_t>(t)] : w.text[static_cast<size_t>(raw)];
         };
-        const size_t count = c.stretch.size();
-        if (!model) {
-            model = std::make_unique<Model>(threads, std::move(hints), std::move(lost));
-            model->learn(std::move(c.stretch), c.totals);
-            model->report(write);
-        } else {
-            model->judge(std::move(c.stretch), write);
+        const std::vector<Gap> gaps = fewest_gaps(as_seen(v.to, 1), ref), before = fewest_gaps(as_seen(v.own[v.changed], 0), ref);
+        const Support n = count(model, s, v);
+        IndelCall q;
+        q.chrom = chroms[static_cast<size_t>(w.chrom)];
+        q.post = post;
+        q.filter = post >= .5 ? "PASS" : reason(model, v);
+        q.t_alt = n.with[0];
+        q.t_dp = n.with[0] + n.without[0];
+        q.t_ref = n.reference;
+        q.n_alt = n.with[1];
+        q.n_dp = n.with[1] + n.without[1];
+        q.vaf = static_cast<double>(q.t_alt) / std::max(1, q.t_dp);
+        q.fwd = n.forward;
+        q.rev = n.reverse;
+        q.f1r2 = n.f1r2;
+        q.f2r1 = n.f2r1;
+        const double prior = std::clamp(2 * model.law.rate * model.chance_of_new(s), 1e-12, .5), top = std::min(post, 1 - 1e-7);
+        q.log_bf = std::log(top / (1 - top)) - std::log(prior / (1 - prior));
+        for (const Gap& g : gaps) {
+            if (std::find(before.begin(), before.end(), g) != before.end()) continue;  // the allele it comes from has it
+            const std::string gone = ref.substr(static_cast<size_t>(g.at), static_cast<size_t>(g.gone));
+            const char anchor = g.at ? ref[static_cast<size_t>(g.at) - 1] : w.before;
+            q.pos0 = w.from + g.at - 1;
+            q.ref = anchor + gone;
+            q.alt = anchor + g.in;
+            q.segment = segment_of(sorted, q.chrom, q.pos0);
+            found.push_back(q);
         }
-        report.stretches += static_cast<double>(count);
-        report.somatic += model->events[kSomatic];
-        report.normal_only += model->events[kAlone];
-        report.both += model->events[kBoth];
-        report.tumour_errors += model->events[kSlip];
-        // Only the fitted parameters are carried to the next section.
-        model->clear_places();
-        trim_heap_pages();
-    });
-    if (model) report.rounds = model->rounds;
-    if (!std::isfinite(report.somatic + report.normal_only + report.both + report.tumour_errors))
-        throw std::runtime_error(
-            "the model of insertions and deletions met an undefined number");  // never told as "no variants"
-    std::sort(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) {
-        return std::tie(a.chrom, a.pos0, a.ref, a.alt, b.post) < std::tie(b.chrom, b.pos0, b.ref, b.alt, a.post);
-    });
-    out.erase(std::unique(out.begin(), out.end(),
-                          [](const IndelCall& a, const IndelCall& b) {
-                              return a.chrom == b.chrom && a.pos0 == b.pos0 && a.ref == b.ref && a.alt == b.alt;
-                          }),
-              out.end());
+    };
+    const auto judge_all = [&](const std::vector<Window>& given_windows, [[maybe_unused]] int with) {
+        const std::vector<Window>& windows = given_windows;
+        NOISE_OMP(omp parallel num_threads(with)) {
+            Preparer p;
+            std::vector<IndelCall> found;
+            double counted[3] = {0, 0, 0};
+            NOISE_OMP(omp for schedule(dynamic, 16))
+            for (int64_t k = 0; k < static_cast<int64_t>(windows.size()); ++k) {
+                const Window& w = windows[static_cast<size_t>(k)];
+                if (!w.stands_out) continue;
+                const Site s = model.ready(w, p);
+                const Verdict v = model.judge(s);
+                const double post = model.posterior(v), old = model.as_old(v);
+                ++counted[0];
+                counted[1] += post;
+                counted[2] += (1 - post) * (std::exp(model.as_hidden(v) - old) + std::exp(model.as_alike(v) - old));
+                if (post > .05) write(w, s, v, post, found);  // what has one chance in twenty of being new
+            }
+            NOISE_OMP(omp critical(gap_found)) {
+                out.insert(out.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
+                stretches += counted[0];
+                somatic += counted[1];
+                both += counted[2];
+            }
+        }
+    };
+    if (reader.complete)
+        judge_all(sample, threads);
+    else  // a large genome is read again, and judged tile by tile
+        reader.read_again([&](const std::vector<Window>& windows) { judge_all(windows, 1); });
+    report.stretches = stretches;
+    report.somatic = somatic;
+    report.both = both;
+    if (!std::isfinite(somatic + both)) throw std::runtime_error("the model of insertions and deletions met an undefined number");  // never told as "no variants"
+    std::sort(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return std::tie(a.chrom, a.pos0, a.ref, a.alt, b.post) < std::tie(b.chrom, b.pos0, b.ref, b.alt, a.post); });
+    out.erase(std::unique(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return a.chrom == b.chrom && a.pos0 == b.pos0 && a.ref == b.ref && a.alt == b.alt; }), out.end());
     return out;
 }
 

@@ -337,3 +337,9 @@ Empirical 0.5x / 1x / 2x perturbation sweep on `seqc2_ampliseq_1` (baseline SNV 
 | `src/solvus_core/indel_model.hpp` | `kUsualTilt` | 0.125 / 0.25 / 0.50 | `CLIFF/HEURISTIC` | SNV 0.97880 flat; Indel 0.77419 / 0.82353 / 0.82353; depth null 0/0. Open canonicalization target. |
 | `src/solvus_core/indel_model.hpp` | `kContrast` | 15 / 30 / 60 | `CLIFF/HEURISTIC` | SNV 0.97880 flat; Indel 0.84849 / 0.82353 / 0.84849; depth null 0/0. Open canonicalization target. |
 | `src/solvus_core/indel_model.hpp` | `kStep` | 0.275 / 0.55 / 1.10 | `CLIFF/HEURISTIC` | SNV 0.97880 flat; Indel 0.84849 / 0.82353 / 0.77419; depth null 0/0. Open canonicalization target. |
+
+## Release v0.11.0 Update (2026-12-27 — `0` Unswept Constants)
+
+- **Canonical 30-file `source_sha256`:** `c0fcb1618535c149df5bb17162094ea22b565a2a32e22af835f28e42210c9b78`
+- **Inventory (`docs/c3_v011_literal_classification.tsv`, `102` constants, `0` `EMPIRICAL_UNSWEPT`):** `14` `CLIFF/HEURISTIC`, `13` `DERIVED`, `15` `HARMLESS_FLAT`, `60` `INFRA/TILE`.
+- **Completed `0.5x / 2.0x` perturbation sweeps:** Swept all 57 previously unswept `v0.9.0/v0.10.0` constants (`0` null FPs at `0.5x` and `2.0x`) plus all 12 empirical constants in the new `gap_*.hpp` phased small-indel engine (`kWrong`, `kAnchor`, `kFar`, `kBeside`, `kLeastMapping`, `kTail`, `kLikeOthers`, `kBend`, `kChangedBase`, `kCopiesDiffer`, `kPlaceLikeAll`, `kRounds` — all `0` null FPs across `0.5x` and `2.0x` perturbations). Replaced the retired `0.40 * C` diploid fraction in `python/solvus/sccnv.py` with the zero-constant Venter $n^{2/3}$ mode (`min(C, max(3, ceil(C^(2/3))))`), and unified the small-indel/SV handoff at standard `50 bp` (`kFarthest = 50` in `gap_reads.hpp`, `_LONGEST_GAP = 50` in `somatic.py`, `> 50` in `bam_scanner.hpp`).

@@ -277,9 +277,10 @@ def _fit_bayesian_ard(
     ) + log_p_t
     log_marg_h0 = float(logsumexp(ll_h0_grid))
 
-    # Diploid-core center initialization: tightest 40% subset survives up to 60% aneuploid genomes
+    # Diploid-core center initialization: zero-constant Venter (1967) n^(2/3) shortest-interval mode
+    # (k_core = 8 for 22 autosomes; survives hyper-aneuploid genomes with 65-70% shifted chromosomes)
     s_mus = np.sort(mus)
-    k_core = max(3, int(round(0.40 * C)))
+    k_core = min(C, max(3, int(math.ceil(C ** (2.0 / 3.0)))))
     widths = s_mus[k_core - 1 :] - s_mus[: C - k_core + 1]
     bi = int(np.argmin(widths))
     core_center = float(np.median(s_mus[bi : bi + k_core]))
