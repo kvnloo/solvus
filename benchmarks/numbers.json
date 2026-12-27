@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "license": "Apache-2.0",
-  "source_sha256": "86e38d8f94afaebc30f4455de84418759cdf08d1a70536c5daad85e2caecc17b",
+  "source_sha256": "7a46c777ae90c517cbb1ef500ab0cefa64b283a3d6e3d98948a935fbf5bb2059",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -13180,5 +13180,23 @@
       "CLIFF/HEURISTIC": 3
     },
     "platform": "Google Spot c3d-highcpu-16 (same-container paired per dataset, 16 threads, cap_memory=True)"
+  },
+  "v010_release": {
+    "version": "0.10.0",
+    "base_version": "0.9.0",
+    "base_sha": "1cee302385fcbe06ac28121ca9ca3ac8393455ea",
+    "source_sha256": "7a46c777ae90c517cbb1ef500ab0cefa64b283a3d6e3d98948a935fbf5bb2059",
+    "open_11ds_snv_mean": 0.855222,
+    "open_11ds_indel_mean": 0.587109,
+    "open_12bam_wall_base_s": 1136.54,
+    "open_12bam_wall_s": 909.92,
+    "open_12bam_speedup_vs_v090": 1.2491,
+    "all_18bam_wall_base_s": 1588.53,
+    "all_18bam_wall_s": 1308.92,
+    "all_18bam_speedup_vs_v090": 1.2136,
+    "peak_somatic_bam_rss_mb": 1861.83,
+    "reverse_complement_snv_2mb_sym_diff": 0,
+    "bidirectional_nulls_14_snv_ind": "0/0",
+    "timing_protocol": "warm-cache symmetric AB/BA (16t c3d-highcpu-16)"
   }
 }

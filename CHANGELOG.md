@@ -2,6 +2,20 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.10.0] - 2026-12-26
+
+### Performance & Portability
+- **1.25x warm-cache symmetric AB/BA 16-thread speedup across all 12 open BAMs** (`1,136.5 -> 909.9 s`; 18-BAM total `1,588.5 -> 1,308.9 s`, `1.21x`, max AB/BA order drift `3.5%`) with **exact original 0.9.0 EM tolerances** in both `NoiseField::run()` (`kWatch = 24`, full `it % 4 == 3` `fit_shapes()`, `1e-3 * found + 0.05`) and indel `Model::fit()` (`kTimes = 4`, `1e-6 * |f| + 0.05`, `2e-3`), accelerating all 18 paired runs by **1.03x to 1.47x** (SEQC2 WES `1.47x`, FFPE 24h `1.38x`, COLO829 chr22 `1.35x`, SEQC2 chr16 `1.30x`, COLO829 25% `1.24x`, COLO829 chr20 `1.22x`, HG008 Illumina `1.19x`, multi-chr CNV `1.16x`, HG008 ONT 15 Mb `1.15x`).
+- **Portable runtime-CPUID AVX2+FMA dispatch:** Degree-11 `quick_log4_avx2` (`0.000e+00` diff vs scalar `noise::quick_log`), `mix_wide`, `mix_further_wide` (`static_assert(kFine == 21)`), `quick_log_vec`, and `quick_exp_shift_vec` guarded consistently under `#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && !defined(__AVX2__)` checking `__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")` (verified `-DSOLVUS_HAVE_HTSLIB=1 -Wall -Wextra -Werror` clean under both `g++` and `clang++`, with and without `-fopenmp` and `-mavx2`).
+- **Parallel per-group `NoiseField::fit_shapes()` & `O(probes.size())` duplicate probing:** Mean peak memory stays within `1.6%` across all 18 runs (`1,865 -> 1,862 MiB` peak somatic BAM RSS) with bounded `~300`-slot probe arrays on 3.1-Gb WGS.
+- **Paired `bam_scanner` fast-mode:** Skips redundant `<=250 bp` realignments and calibrates one representative chunk per bucket when `known != nullptr`, preserving exact multi-chr CNV purity/ploidy (`0.99491 / 3.23269`).
+
+### Accuracy, Symmetry & Robustness
+- **Exact reverse-complement SNV symmetry for any contig length (`2 Mb sym_diff: 1 -> 0`, `46/46`):** Symmetric probe, drawn-block (`(min(p, chrom_len - 1 - p) / 64) % apart == 0`, exact even on non-multiple-of-64 human chromosomes `chr1`/`chr19`/`chr20`), and tile selection plus complement-invariant all-3-alt copy probing in `noise_reads.hpp`.
+- **Exact normal-copy-loss `teach()` shares (`indel_model.hpp`):** Includes normal-copy-loss states in `teach()` conditional expectations `of_a[0..1]` matching `joint()` (eliminating bogus `+1` normal stutter attribution under `p.lost > 0`; mutant-verified `30.0 -> 0.0` in `tests/test_v010_guards.py`). Open 11-dataset indel mean holds/rises `0.5870 -> 0.5871` (ctDNA 1% `0.4167 -> 0.4189`, ctDNA 10% `0.8582 -> 0.8574`, all other 13 open/HG008 indel sets match `0.9.0` F1 exactly); open 11-dataset SNV mean holds at `0.8552` (SEQC2 chr16 `0.8533 -> 0.8549`, SEQC2 WES `0.9015 -> 0.9023`, honest single-dataset dip on HG008 HiFi 15 Mb SNV `0.9647 -> 0.9535`, `-1.12 pp`, 1 extra FP). PASS-call position/allele checksums match between AB/BA repeats across the 17 variant runs (and purity/ploidy match on the multi-chromosome CNV run); 7 of 18 match `0.9.0` exactly (4 variant call lists, 2 empty normal-vs-normal lists, and 1 purity/ploidy).
+- **Null calibration preserved (`14/14` normal-vs-normal runs [7 pairs in both orders] = `0 SNV / 0 IND`, and `1 -> 0` false large deletions across the 12 short-read normal runs)** alongside `0` BED-shuffle diffs (`303/303`), `0` BAM-order diffs (`53/53`), `0` 5-repeat flips (`303/303`), and `0/0/0` structureless 3-size calls.
+- **Housekeeping & regression guards:** Explicit member loops in `NoiseField::Tally::operator+=` (zero pointer-provenance UB), updated unswept constant count (`57`), real `300,000 bp` `kTile = 262,144` boundary guard in `tests/test_v090_guards.py`, and `tests/test_v010_guards.py` (`mix_wide`/`mix_further_wide` `< 1e-10` parity + mutant-verified `teach()` `bs.step` guard + non-mod-64 RC drawn-block symmetry).
+
 ## [0.9.0] - 2026-12-25
 
 ### Added

@@ -26,6 +26,9 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cstdint>
 #include <map>
 #include <numeric>
@@ -390,6 +393,25 @@ NOISE_INLINE double quick_log(double x) {  // x > 0, normal
     const double r = z * (2. / 3 + z * (2. / 5 + z * (2. / 7 + z * (2. / 9 + z * (2. / 11)))));  // to 2e-11
     return n * 6.93147180369123816490e-01 - ((h - (s * (h + r) + n * 1.90821492927058770002e-10)) - f);
 }
+NOISE_INLINE void quick_log_vec_body(double* __restrict__ p, int n) {
+    for (int i = 0; i < n; ++i) p[i] = quick_log(p[i]);
+}
+NOISE_INLINE void row_axpy_body(double* __restrict__ dst, const double* __restrict__ src, double alpha, int n) {
+    for (int i = 0; i < n; ++i) dst[i] += alpha * src[i];
+}
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && !defined(__AVX2__)
+__attribute__((target("avx2"))) inline void quick_log_vec_avx2(double* __restrict__ p, int n) { quick_log_vec_body(p, n); }
+__attribute__((target("avx2"))) inline void row_axpy_avx2(double* __restrict__ dst, const double* __restrict__ src, double alpha, int n) { row_axpy_body(dst, src, alpha, n); }
+inline bool noise_has_avx2() {
+    static const bool yes = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return yes;
+}
+inline void quick_log_vec(double* __restrict__ p, int n) { noise_has_avx2() ? quick_log_vec_avx2(p, n) : quick_log_vec_body(p, n); }
+inline void row_axpy(double* __restrict__ dst, const double* __restrict__ src, double alpha, int n) { noise_has_avx2() ? row_axpy_avx2(dst, src, alpha, n) : row_axpy_body(dst, src, alpha, n); }
+#else
+inline void quick_log_vec(double* __restrict__ p, int n) { quick_log_vec_body(p, n); }
+inline void row_axpy(double* __restrict__ dst, const double* __restrict__ src, double alpha, int n) { row_axpy_body(dst, src, alpha, n); }
+#endif
 NOISE_INLINE double quick_exp(double x) {  // x <= 700; anything below -700 counts as -700
     const double y = x < -700 ? -700.0 : x, k = y * 1.44269504088896338700 + 6755399441055744.0,
                  n = k - 6755399441055744.0, r = (y - n * 6.93147180369123816490e-01) - n * 1.90821492927058770002e-10;
@@ -400,6 +422,49 @@ NOISE_INLINE double quick_exp(double x) {  // x <= 700; anything below -700 coun
                                                   r * (1. / 720 + r * (1. / 5040 + r * (1. / 40320))))))));  // to 2e-10
     return p * std::bit_cast<double>((std::bit_cast<uint64_t>(k) + 1023) << 52);
 }
+NOISE_INLINE void quick_exp_shift_body(double* __restrict__ v, double peak, int n) {
+    for (int g = 0; g < n; ++g) v[g] = quick_exp(v[g] - peak);
+}
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && !defined(__AVX2__)
+__attribute__((target("avx2,fma")))
+inline void quick_exp_shift_avx2(double* __restrict__ v, double peak, int n) {
+    const __m256d vpeak = _mm256_set1_pd(peak);
+    const __m256d vmin = _mm256_set1_pd(-700.0);
+    const __m256d inv_ln2 = _mm256_set1_pd(1.44269504088896338700);
+    const __m256d magic = _mm256_set1_pd(6755399441055744.0);
+    const __m256d ln2_hi = _mm256_set1_pd(6.93147180369123816490e-01);
+    const __m256d ln2_lo = _mm256_set1_pd(1.90821492927058770002e-10);
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d c2 = _mm256_set1_pd(1.0 / 2.0), c3 = _mm256_set1_pd(1.0 / 6.0);
+    const __m256d c4 = _mm256_set1_pd(1.0 / 24.0), c5 = _mm256_set1_pd(1.0 / 120.0);
+    const __m256d c6 = _mm256_set1_pd(1.0 / 720.0), c7 = _mm256_set1_pd(1.0 / 5040.0), c8 = _mm256_set1_pd(1.0 / 40320.0);
+    const __m256i bias = _mm256_set1_epi64x(1023);
+    int g = 0;
+    for (; g + 4 <= n; g += 4) {
+        const __m256d x = _mm256_sub_pd(_mm256_loadu_pd(v + g), vpeak);
+        const __m256d y = _mm256_max_pd(x, vmin);
+        const __m256d k = _mm256_add_pd(_mm256_mul_pd(y, inv_ln2), magic);
+        const __m256d fn = _mm256_sub_pd(k, magic);
+        const __m256d r = _mm256_sub_pd(_mm256_sub_pd(y, _mm256_mul_pd(fn, ln2_hi)), _mm256_mul_pd(fn, ln2_lo));
+        __m256d p = _mm256_add_pd(c7, _mm256_mul_pd(r, c8));
+        p = _mm256_add_pd(c6, _mm256_mul_pd(r, p));
+        p = _mm256_add_pd(c5, _mm256_mul_pd(r, p));
+        p = _mm256_add_pd(c4, _mm256_mul_pd(r, p));
+        p = _mm256_add_pd(c3, _mm256_mul_pd(r, p));
+        p = _mm256_add_pd(c2, _mm256_mul_pd(r, p));
+        p = _mm256_add_pd(one, _mm256_mul_pd(r, p));
+        p = _mm256_add_pd(one, _mm256_mul_pd(r, p));
+        const __m256i ki = _mm256_slli_epi64(_mm256_add_epi64(_mm256_castpd_si256(k), bias), 52);
+        _mm256_storeu_pd(v + g, _mm256_mul_pd(p, _mm256_castsi256_pd(ki)));
+    }
+    for (; g < n; ++g) v[g] = quick_exp(v[g] - peak);
+}
+inline void quick_exp_shift_vec(double* __restrict__ v, double peak, int n) {
+    noise_has_avx2() ? quick_exp_shift_avx2(v, peak, n) : quick_exp_shift_body(v, peak, n);
+}
+#else
+inline void quick_exp_shift_vec(double* __restrict__ v, double peak, int n) { quick_exp_shift_body(v, peak, n); }
+#endif
 // sum in four lanes, so that the rounding does not depend on the vector width
 NOISE_INLINE double lane_sum(const double* v, int n) {
     double s[4] = {0, 0, 0, 0};
@@ -1238,9 +1303,37 @@ class NoiseField {
                available[kNoiseClasses][kShares] = {}, some_n[4] = {}, some_d[4] = {}, more_n[4] = {}, more_d[4] = {},
                stack[kStacks] = {}, errors[3] = {}, hom = 0, gain = 0, som_all = 0;
         Tally& operator+=(const Tally& o) {
-            double* a = reinterpret_cast<double*>(this);
-            const double* b = reinterpret_cast<const double*>(&o);
-            for (size_t i = 0; i < sizeof(Tally) / sizeof(double); ++i) a[i] += b[i];
+            for (size_t i = 0; i < ctx_s.size(); ++i) {
+                ctx_s[i] += o.ctx_s[i];
+                ctx_g[i] += o.ctx_g[i];
+                ctx_a[i] += o.ctx_a[i];
+            }
+            auto add_spec = [](Spectrum& a, const Spectrum& b) {
+                for (size_t i = 0; i < a.size(); ++i) a[i] += b[i];
+            };
+            add_spec(som, o.som); add_spec(found, o.found); add_spec(priv, o.priv);
+            add_spec(both_t, o.both_t); add_spec(mos, o.mos); add_spec(het, o.het); add_spec(half, o.half);
+            for (int s = 0; s < kStates; ++s)
+                for (int c = 0; c < kNoiseClasses; ++c) add_spec(art[s][c], o.art[s][c]);
+            for (int k = 0; k < kClasses6; ++k) {
+                cls_s[k] += o.cls_s[k]; cls_n[k] += o.cls_n[k]; cls_m[k] += o.cls_m[k]; cls_g[k] += o.cls_g[k];
+                for (int s = 0; s < kStates; ++s)
+                    for (int c = 0; c < kNoiseClasses; ++c) cls_a[s][c][k] += o.cls_a[s][c][k];
+            }
+            for (int c = 0; c < kNoiseClasses; ++c) {
+                for (int l = 0; l < kMaxLevels; ++l) { num[c][l] += o.num[c][l]; den[c][l] += o.den[c][l]; }
+                for (int j = 0; j < kShares; ++j) available[c][j] += o.available[c][j];
+            }
+            for (int l = 0; l < 2; ++l)
+                for (int c = 0; c < kLocusCells; ++c)
+                    for (int j = 0; j < 3; ++j) locus[l][c][j] += o.locus[l][c][j];
+            for (int i = 0; i < 4; ++i) {
+                some_n[i] += o.some_n[i]; some_d[i] += o.some_d[i];
+                more_n[i] += o.more_n[i]; more_d[i] += o.more_d[i];
+            }
+            for (int i = 0; i < kStacks; ++i) stack[i] += o.stack[i];
+            for (int i = 0; i < 3; ++i) errors[i] += o.errors[i];
+            hom += o.hom; gain += o.gain; som_all += o.som_all;
             return *this;
         }
     };
@@ -2389,7 +2482,7 @@ NOISE_INLINE double sum_rows(Row* r, int rows, double& peak, bool any = true) {
             for (int g = 0; g < kRow; ++g) r[i][g] = 0;
             continue;
         }
-        for (int g = 0; g < kRow; ++g) r[i][g] = quick_exp(r[i][g] - peak);
+        quick_exp_shift_vec(r[i].v, peak, kRow);
         sum += lane_sum(r[i].v, kRow);
     }
     return peak < -1e299 ? peak : peak + std::log(sum);
@@ -2497,7 +2590,7 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
                 if (t <= 0) continue;
                 m += t * prefer[cls][y];
                 const Row& q = log_prefer[cls][y];
-                for (int g = 0; g < kRow; ++g) silent[g] += t * q[g];
+                row_axpy(silent.v, q.v, t, kRow);
             }
             seen_by[v] += m;
             for (int g = 0; g < kRow; ++g) shows[g] = silent[g] - honest;
@@ -2505,8 +2598,7 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
                 const int x = ax < 0 ? 0 : level(q.code, ax);
                 const Row& add = gain[static_cast<size_t>(q.bin * kFirstRow[kNoiseClasses] + kFirstRow[cls] +
                                                           (kFlip[v] ? 1 - x : x))];
-                const double many = q.n;
-                for (int g = 0; g < kRow; ++g) shows[g] += many * add[g];
+                row_axpy(shows.v, add.v, q.n, kRow);
             }
             // The copy likelihood reads the correction at just one fraction.
             if (!v && n[1] > 0) {
@@ -2536,7 +2628,7 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
                 prob[g + kRow] = 1 - p;
                 prob[g + 2 * kRow] = attenuate[g] = 1.0 / (1.0 + n[l] * (W * W / 12) / (p * (1 - p)));
             }
-            for (double& value : prob) value = quick_log(value);
+            quick_log_vec(prob, 3 * kRow);
             for (int g = 0; g < kRow; ++g) {
                 const double b = k[l] * prob[g] + r[l] * prob[g + kRow];
                 out[g] = (out[g] - b) * worth[v] + top + (b - top) * attenuate[g] + .5 * prob[g + 2 * kRow];
@@ -4137,12 +4229,17 @@ inline void NoiseField::fit_shapes() {
     // Only indices and the four old log probabilities are new data. Storing
     // every count, exposure and posterior a second time costs hundreds of MB
     // on a genome. The observations below are read-only throughout this fit.
-    struct Seen {
-        size_t i;
-        double now[4];
-    };
     struct Case {
         double k, even, expect, steady, probability;
+    };
+    struct Seen {
+        size_t i;
+        Case u[4];
+        double now[4];
+        double log_p[4];
+        double log_z;
+        uint8_t mask;
+        bool has_z;
     };
     const auto cases = [&](size_t i) -> std::array<Case, 4> {
         const auto& s = ev->sites[i];
@@ -4172,15 +4269,14 @@ inline void NoiseField::fit_shapes() {
             const size_t i = static_cast<size_t>(x);
             const double up = i + 1 < rise.size() ? rise[i] + (x - static_cast<double>(i)) * (rise[i + 1] - rise[i])
                                                   : gamma_log(a + 1 + k) - gamma_log(a + 1);
-            return up + std::log(a / (a + k)) + head - (a + k) * std::log(a + expect);
+            return up + quick_log(a / (a + k)) + head - (a + k) * quick_log(a + expect);
         }
     };
     const auto chance = [](const Table& t, const Case& q, double e) {
         return t(std::max(0.0, q.k - e * q.even), std::max(0.0, q.expect - e * q.steady)) - e * q.steady;
     };
-    std::array<std::vector<Seen>, kErrorKinds> seen;
-    // Interpolation stops at exactly the original boundary. Omit only the
-    // unused high end: every query is max(0, k - e * even), 0 <= e <= 1.
+    // Store only uint32_t site indices across all kinds (4 B/site), materializing precomputed Seen ONLY one 6-class group at a time!
+    std::array<std::vector<uint32_t>, kErrorKinds> seen_idx;
     std::array<double, kErrorKinds> largest{};
     double weight[3] = {}, mean[3] = {};
     for (size_t i = 0; i < ev->sites.size(); ++i) {
@@ -4189,69 +4285,91 @@ inline void NoiseField::fit_shapes() {
         if (s.k[0] + s.r[0] < callable_depth() || s.k[1] + s.r[1] < callable_depth() || 1.0 - p[kHet] - p[kHom] <= 1e-6)
             continue;
         const int e = error_kind(s.group, s.cls);
-        seen[static_cast<size_t>(e)].push_back({i, {}});
+        seen_idx[static_cast<size_t>(e)].push_back(static_cast<uint32_t>(i));
         weight[s.group] += p[kError];
         mean[s.group] += p[kError] * std::log(shape[e]);
         for (const Case& q : cases(i)) largest[e] = std::max({largest[e], q.k, q.k - q.even});
     }
-    // Fit independent substitution classes concurrently, not individual
-    // quadrature points inside thousands of small, nested reductions.
-    NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(nt))
-    for (int k = 0; k < kErrorKinds; ++k) {
-        const Table old(shape[k], largest[k]);
-        for (Seen& x : seen[static_cast<size_t>(k)]) {
-            const auto u = cases(x.i);
-            for (size_t j = 0; j < u.size(); ++j) x.now[j] = chance(old, u[j], even[k / kClasses6]);
-        }
-    }
-    const auto explained = [&](int kind, double a, double e) {
-        const auto& v = seen[static_cast<size_t>(kind)];
-        const Table now(a, largest[kind]);
-        return block_sum(static_cast<int64_t>(v.size()), nt, Sum{},
-                         [&](int64_t lo, int64_t hi, Sum& o) {
-                             for (int64_t i = lo; i < hi; ++i) {
-                                 const Seen& q = v[static_cast<size_t>(i)];
-                                 const auto u = cases(q.i);
-                                 const double z = std::max(0.0, 1.0 - u[0].probability - u[1].probability -
-                                                                        u[2].probability - u[3].probability);
-                                 double lp_terms[5];
-                                 int n_terms = 0;
-                                 if (z > 0.0) lp_terms[n_terms++] = std::log(z);
-                                 for (size_t j = 0; j < u.size(); ++j)
-                                     if (u[j].probability > 0.0)
-                                         lp_terms[n_terms++] = std::log(u[j].probability) + (chance(now, u[j], e) - q.now[j]);
-                                 o.v += n_terms > 0 ? log_sum(lp_terms, n_terms) : std::log(1e-300);
-                             }
-                         })
-                   .v -
-               expected_errors(kind, a, e);
-    };
-    NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(nt))
-    for (int kind = 0; kind < kErrorKinds; ++kind) {
-        if (null_cells[kind].empty()) continue;
-        const int group = kind / kClasses6;
-        const double centre = mean[group] / (weight[group] + prior_weight());
-        shape[kind] = std::exp(golden_max(
-            [&](double x) {
-                return explained(kind, std::exp(x), even[group]) - (x - centre) * (x - centre) / 2 - x * x / 8;
-            },
-            std::log(.02), std::log(1e4), 14));
-    }
-    // The group update follows all its shape updates. Keep the original
-    // left-to-right sum, regardless of which class finishes first.
     for (int group = 0; group < 3; ++group) {
         const int first = group * kClasses6;
         const auto cells = null_cells + first;
         if (std::all_of(cells, cells + kClasses6, [](const auto& v) { return v.empty(); })) continue;
+        std::array<std::vector<Seen>, kClasses6> gseen;
+        for (int j = 0; j < kClasses6; ++j) {
+            const int k = first + j;
+            const auto& idxv = seen_idx[static_cast<size_t>(k)];
+            if (idxv.empty()) continue;
+            auto& vk = gseen[static_cast<size_t>(j)];
+            vk.resize(idxv.size());
+            const Table old(shape[k], largest[k]);
+            const double ek = even[group];
+            [[maybe_unused]] const int use_t = vk.size() >= 2048 ? nt : 1;
+            NOISE_OMP(omp parallel for schedule(static) num_threads(use_t))
+            for (int64_t ii = 0; ii < static_cast<int64_t>(vk.size()); ++ii) {
+                Seen& x = vk[static_cast<size_t>(ii)];
+                x.i = idxv[static_cast<size_t>(ii)];
+                const auto u = cases(x.i);
+                const double z = std::max(0.0, 1.0 - u[0].probability - u[1].probability - u[2].probability - u[3].probability);
+                x.has_z = (z > 0.0);
+                x.log_z = x.has_z ? std::log(z) : 0.0;
+                uint8_t m = 0;
+                for (size_t qj = 0; qj < 4; ++qj) {
+                    x.u[qj] = u[qj];
+                    x.now[qj] = chance(old, u[qj], ek);
+                    if (u[qj].probability > 0.0) {
+                        m |= static_cast<uint8_t>(1u << qj);
+                        x.log_p[qj] = std::log(u[qj].probability);
+                    }
+                }
+                x.mask = m;
+            }
+        }
+        const auto explained = [&](int j, double a, double e, int eval_threads) {
+            const int kind = first + j;
+            const auto& v = gseen[static_cast<size_t>(j)];
+            const Table now(a, largest[kind]);
+            return block_sum(static_cast<int64_t>(v.size()), eval_threads, Sum{},
+                             [&](int64_t lo, int64_t hi, Sum& o) {
+                                 for (int64_t i = lo; i < hi; ++i) {
+                                     const Seen& q = v[static_cast<size_t>(i)];
+                                     double lp_terms[5];
+                                     int n_terms = 0;
+                                     if (q.has_z) lp_terms[n_terms++] = q.log_z;
+                                     for (size_t qj = 0; qj < 4; ++qj)
+                                         if (q.mask & (1u << qj))
+                                             lp_terms[n_terms++] = q.log_p[qj] + (chance(now, q.u[qj], e) - q.now[qj]);
+                                     o.v += n_terms > 0 ? log_sum(lp_terms, n_terms) : std::log(1e-300);
+                                 }
+                             })
+                       .v -
+                   expected_errors(kind, a, e);
+        };
+        const double centre = mean[group] / (weight[group] + prior_weight());
+        for (int j = 0; j < kClasses6; ++j) {
+            const int kind = first + j;
+            if (cells[j].empty() || gseen[static_cast<size_t>(j)].size() < 4096) continue;
+            shape[kind] = std::exp(golden_max(
+                [&](double x) {
+                    return explained(j, std::exp(x), even[group], nt) - (x - centre) * (x - centre) / 2 - x * x / 8;
+                },
+                std::log(.02), std::log(1e4), 14));
+        }
+        NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(nt))
+        for (int j = 0; j < kClasses6; ++j) {
+            const int kind = first + j;
+            if (cells[j].empty() || gseen[static_cast<size_t>(j)].size() >= 4096) continue;
+            shape[kind] = std::exp(golden_max(
+                [&](double x) {
+                    return explained(j, std::exp(x), even[group], 1) - (x - centre) * (x - centre) / 2 - x * x / 8;
+                },
+                std::log(.02), std::log(1e4), 14));
+        }
         even[group] = golden_max(
             [&](double x) {
-                std::array<double, kClasses6> term{};
-                NOISE_OMP(omp parallel for schedule(dynamic, 1) num_threads(nt))
-                for (int j = 0; j < kClasses6; ++j)
-                    if (!cells[j].empty()) term[j] = explained(first + j, shape[first + j], x);
                 double sum = 0;
                 for (int j = 0; j < kClasses6; ++j)
-                    if (!cells[j].empty()) sum += term[j];
+                    if (!cells[j].empty())
+                        sum += explained(j, shape[first + j], x, gseen[static_cast<size_t>(j)].size() >= 4096 ? nt : 1);
                 return sum;
             },
             0.0, 1.0, 14);

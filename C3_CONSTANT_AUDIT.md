@@ -325,7 +325,7 @@ All 3 newly introduced algorithmic literals in `v0.8.1` were swept at `0.5×/2×
 | `1e4`, `1000.0`, `1e6`, `256`, `16384`, 64-bit mixing constants | `bindings.cpp`, `sccnv.py`, `bam_scanner.hpp` | Quantization scales matching `v0.8.0`, fallback chunk size (`256`), pre-scan vector reserve (`16384`), and 64-bit mixing constants (`SplitMix64` + `0xD6E8...`/`0xA5A3...`/`0x517C...`) | `INFRA/TILE` |
 ---
 
-## v0.9.0 Pair-Learned EM Engines Constant Audit (`faab88108e792968...`)
+## v0.10.0 (`source_sha256 = 7a46c777ae90`, 117 audited constants: 113 v0.9.0 + 4 v0.10.0 INFRA/TILE literals)
 
 All 113 named constants across the eight new v0.9.0 C++ core files (`noise_field.hpp`, `noise_reads.hpp`, `indel_model.hpp`, `indel_reads.hpp`, `indel_alleles.hpp`, `snv_caller.cpp`, `indel_caller.cpp`, `periodic_intervals.hpp`) are inventoried in `docs/c3_v090_literal_classification.tsv`: **52 INFRA/TILE**, **57 EMPIRICAL_UNSWEPT**, **1 HARMLESS_FLAT**, and **3 CLIFF/HEURISTIC**.
 

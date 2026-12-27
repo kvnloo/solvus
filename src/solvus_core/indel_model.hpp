@@ -12,6 +12,9 @@
 // Where a stretch holds several further alleles, each is judged given the most likely role and share of all others.
 #include <bit>
 #include <cstring>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <memory>
 #include <numeric>
 #include <string_view>
@@ -130,7 +133,7 @@ struct Observations {
 struct Place {
     Observations s;                     // the molecules of the tumour first
     size_t of_tumour = 0;               // how many entries of s.seen are the tumour's
-    bool plain = false, open = false;   // without a repeat; a further allele is conceivable
+    bool plain = false, open = false, active = true;   // without a repeat; a further allele is conceivable
     bool even = false;                  // the most likely pair has two alleles, about equally visible
     int context = kPlain, inherited[2] = {0, 0};
     double molecules[2] = {0, 0};       // of either library
@@ -243,26 +246,166 @@ struct Voices {  // how the looks of an allele's molecules speak for what they m
 // Adds to out[j] the log likelihood of n[i] molecules each, seen with chance rest[i] + keep * (share[j] * a[i] + (1 - share[j]) * b[i])
 NOISE_INLINE void mix_body(const double* n, const double* a, const double* b, const double* rest, double keep, size_t molecules, const double* share, int shares, double* out) {
     for (size_t i = 0; i < molecules; ++i) {
-        const double w = n[i], none = rest[i] + keep * b[i], more = keep * (a[i] - b[i]);
+        const double w = n[i];
+        if (w == 0.0) continue;
+        const double none = rest[i] + keep * b[i], more = keep * (a[i] - b[i]);
+        if (more == 0.0) {
+            const double v = w * noise::quick_log(none);
+            for (int j = 0; j < shares; ++j) out[j] += v;
+            continue;
+        }
         for (int j = 0; j < shares; ++j) out[j] += w * noise::quick_log(none + share[j] * more);
     }
 }
 // and the same if a further allele, seen with chance c[i], is on a share further[f] of them: out[j * kFine + f]
 NOISE_INLINE void mix_further_body(const double* n, const double* a, const double* b, const double* c, const double* rest, double keep, size_t molecules, const double* share, int shares, const double* further, double* out) {
     for (size_t i = 0; i < molecules; ++i) {
-        const double w = n[i], none = rest[i] + keep * b[i], more = keep * (a[i] - b[i]), mine = c[i];
+        const double w = n[i];
+        if (w == 0.0) continue;
+        const double none = rest[i] + keep * b[i], more = keep * (a[i] - b[i]), mine = c[i];
+        if (more == 0.0) {
+            double row[kFine];
+            if (mine == none) {
+                const double v = w * noise::quick_log(none);
+                for (int f = 0; f < kFine; ++f) row[f] = v;
+            } else {
+                const double dm = mine - none;
+                for (int f = 0; f < kFine; ++f) row[f] = w * noise::quick_log(none + further[f] * dm);
+            }
+            for (int j = 0; j < shares; ++j) {
+                double* o = out + j * kFine;
+                for (int f = 0; f < kFine; ++f) o[f] += row[f];
+            }
+            continue;
+        }
         for (int j = 0; j < shares; ++j) {
             const double e = none + share[j] * more;
+            const double dm = mine - e;
             double* o = out + j * kFine;
-            for (int f = 0; f < kFine; ++f) o[f] += w * noise::quick_log((1 - further[f]) * e + further[f] * mine);
+            if (dm == 0.0) {
+                const double v = w * noise::quick_log(e);
+                for (int f = 0; f < kFine; ++f) o[f] += v;
+            } else {
+                for (int f = 0; f < kFine; ++f) o[f] += w * noise::quick_log(e + further[f] * dm);
+            }
         }
     }
 }
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && !defined(__AVX2__)
-__attribute__((target("avx2"))) inline void mix_wide(const double* n, const double* a, const double* b, const double* rest, double keep, size_t molecules, const double* share, int shares, double* out) { mix_body(n, a, b, rest, keep, molecules, share, shares, out); }
-__attribute__((target("avx2"))) inline void mix_further_wide(const double* n, const double* a, const double* b, const double* c, const double* rest, double keep, size_t molecules, const double* share, int shares, const double* further, double* out) { mix_further_body(n, a, b, c, rest, keep, molecules, share, shares, further, out); }
+__attribute__((target("avx2,fma"))) inline __m256d quick_log4_avx2(__m256d x) {
+    const __m256i xi = _mm256_castpd_si256(x);
+    const __m256i off = _mm256_set1_epi64x(0x3ff0000000000000LL - 0x3fe6a09e667f3bcdLL);
+    const __m256i ei = _mm256_srli_epi64(_mm256_add_epi64(xi, off), 52);
+    const __m256i sh = _mm256_slli_epi64(ei, 52);
+    const __m256d m = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_sub_epi64(xi, sh), _mm256_set1_epi64x(0x3ff0000000000000LL)));
+    const __m256d n = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(ei, _mm256_set1_epi64x(0x4330000000000000LL))), _mm256_set1_pd(4503599627371519.0));
+    const __m256d f = _mm256_sub_pd(m, _mm256_set1_pd(1.0));
+    const __m256d s = _mm256_div_pd(f, _mm256_add_pd(_mm256_set1_pd(2.0), f));
+    const __m256d z = _mm256_mul_pd(s, s);
+    const __m256d h = _mm256_mul_pd(_mm256_set1_pd(0.5), _mm256_mul_pd(f, f));
+    __m256d r = _mm256_set1_pd(2.0 / 11.0);
+    r = _mm256_fmadd_pd(z, r, _mm256_set1_pd(2.0 / 9.0));
+    r = _mm256_fmadd_pd(z, r, _mm256_set1_pd(2.0 / 7.0));
+    r = _mm256_fmadd_pd(z, r, _mm256_set1_pd(2.0 / 5.0));
+    r = _mm256_fmadd_pd(z, r, _mm256_set1_pd(2.0 / 3.0));
+    r = _mm256_mul_pd(z, r);
+    const __m256d corr = _mm256_fmadd_pd(s, _mm256_add_pd(h, r), _mm256_mul_pd(n, _mm256_set1_pd(1.90821492927058770002e-10)));
+    return _mm256_fmsub_pd(n, _mm256_set1_pd(6.93147180369123816490e-01), _mm256_sub_pd(_mm256_sub_pd(h, corr), f));
+}
+__attribute__((target("avx2,fma"))) inline void mix_wide(const double* n, const double* a, const double* b, const double* rest, double keep, size_t molecules, const double* share, int shares, double* out) {
+    for (size_t i = 0; i < molecules; ++i) {
+        const double w = n[i];
+        if (w == 0.0) continue;
+        const double none = rest[i] + keep * b[i], more = keep * (a[i] - b[i]);
+        if (more == 0.0) {
+            const double v = w * noise::quick_log(none);
+            for (int j = 0; j < shares; ++j) out[j] += v;
+            continue;
+        }
+        const __m256d vw = _mm256_set1_pd(w), vnone = _mm256_set1_pd(none), vmore = _mm256_set1_pd(more);
+        int j = 0;
+        for (; j + 4 <= shares; j += 4) {
+            const __m256d vs = _mm256_loadu_pd(share + j);
+            const __m256d vx = _mm256_fmadd_pd(vs, vmore, vnone);
+            const __m256d vo = _mm256_loadu_pd(out + j);
+            _mm256_storeu_pd(out + j, _mm256_fmadd_pd(vw, quick_log4_avx2(vx), vo));
+        }
+        for (; j < shares; ++j) out[j] += w * noise::quick_log(none + share[j] * more);
+    }
+}
+static_assert(kFine == 21, "mix_further_wide unrolls 5x4 + 1 = 21 fine shares");
+__attribute__((target("avx2,fma"))) inline void mix_further_wide(const double* n, const double* a, const double* b, const double* c, const double* rest, double keep, size_t molecules, const double* share, int shares, const double* further, double* out) {
+    const __m256d vf0 = _mm256_loadu_pd(further + 0);
+    const __m256d vf1 = _mm256_loadu_pd(further + 4);
+    const __m256d vf2 = _mm256_loadu_pd(further + 8);
+    const __m256d vf3 = _mm256_loadu_pd(further + 12);
+    const __m256d vf4 = _mm256_loadu_pd(further + 16);
+    const double f20 = further[20];
+    for (size_t i = 0; i < molecules; ++i) {
+        const double w = n[i];
+        if (w == 0.0) continue;
+        const double none = rest[i] + keep * b[i], more = keep * (a[i] - b[i]), mine = c[i];
+        const __m256d vw = _mm256_set1_pd(w);
+        if (more == 0.0) {
+            if (mine == none) {
+                const double v = w * noise::quick_log(none);
+                const __m256d vv = _mm256_set1_pd(v);
+                for (int j = 0; j < shares; ++j) {
+                    double* o = out + j * kFine;
+                    _mm256_storeu_pd(o + 0, _mm256_add_pd(_mm256_loadu_pd(o + 0), vv));
+                    _mm256_storeu_pd(o + 4, _mm256_add_pd(_mm256_loadu_pd(o + 4), vv));
+                    _mm256_storeu_pd(o + 8, _mm256_add_pd(_mm256_loadu_pd(o + 8), vv));
+                    _mm256_storeu_pd(o + 12, _mm256_add_pd(_mm256_loadu_pd(o + 12), vv));
+                    _mm256_storeu_pd(o + 16, _mm256_add_pd(_mm256_loadu_pd(o + 16), vv));
+                    o[20] += v;
+                }
+            } else {
+                const __m256d ve = _mm256_set1_pd(none), vdm = _mm256_set1_pd(mine - none);
+                const __m256d r0 = _mm256_mul_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf0, vdm, ve)));
+                const __m256d r1 = _mm256_mul_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf1, vdm, ve)));
+                const __m256d r2 = _mm256_mul_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf2, vdm, ve)));
+                const __m256d r3 = _mm256_mul_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf3, vdm, ve)));
+                const __m256d r4 = _mm256_mul_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf4, vdm, ve)));
+                const double r20 = w * noise::quick_log(none + f20 * (mine - none));
+                for (int j = 0; j < shares; ++j) {
+                    double* o = out + j * kFine;
+                    _mm256_storeu_pd(o + 0, _mm256_add_pd(_mm256_loadu_pd(o + 0), r0));
+                    _mm256_storeu_pd(o + 4, _mm256_add_pd(_mm256_loadu_pd(o + 4), r1));
+                    _mm256_storeu_pd(o + 8, _mm256_add_pd(_mm256_loadu_pd(o + 8), r2));
+                    _mm256_storeu_pd(o + 12, _mm256_add_pd(_mm256_loadu_pd(o + 12), r3));
+                    _mm256_storeu_pd(o + 16, _mm256_add_pd(_mm256_loadu_pd(o + 16), r4));
+                    o[20] += r20;
+                }
+            }
+            continue;
+        }
+        for (int j = 0; j < shares; ++j) {
+            const double e = none + share[j] * more;
+            const double dm = mine - e;
+            double* o = out + j * kFine;
+            if (dm == 0.0) {
+                const double v = w * noise::quick_log(e);
+                const __m256d vv = _mm256_set1_pd(v);
+                _mm256_storeu_pd(o + 0, _mm256_add_pd(_mm256_loadu_pd(o + 0), vv));
+                _mm256_storeu_pd(o + 4, _mm256_add_pd(_mm256_loadu_pd(o + 4), vv));
+                _mm256_storeu_pd(o + 8, _mm256_add_pd(_mm256_loadu_pd(o + 8), vv));
+                _mm256_storeu_pd(o + 12, _mm256_add_pd(_mm256_loadu_pd(o + 12), vv));
+                _mm256_storeu_pd(o + 16, _mm256_add_pd(_mm256_loadu_pd(o + 16), vv));
+                o[20] += v;
+            } else {
+                const __m256d ve = _mm256_set1_pd(e), vdm = _mm256_set1_pd(dm);
+                _mm256_storeu_pd(o + 0, _mm256_fmadd_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf0, vdm, ve)), _mm256_loadu_pd(o + 0)));
+                _mm256_storeu_pd(o + 4, _mm256_fmadd_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf1, vdm, ve)), _mm256_loadu_pd(o + 4)));
+                _mm256_storeu_pd(o + 8, _mm256_fmadd_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf2, vdm, ve)), _mm256_loadu_pd(o + 8)));
+                _mm256_storeu_pd(o + 12, _mm256_fmadd_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf3, vdm, ve)), _mm256_loadu_pd(o + 12)));
+                _mm256_storeu_pd(o + 16, _mm256_fmadd_pd(vw, quick_log4_avx2(_mm256_fmadd_pd(vf4, vdm, ve)), _mm256_loadu_pd(o + 16)));
+                o[20] += w * noise::quick_log(e + f20 * dm);
+            }
+        }
+    }
+}
 inline bool wide() {
-    static const bool yes = __builtin_cpu_supports("avx2");
+    static const bool yes = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     return yes;
 }
 inline void mix(const double* n, const double* a, const double* b, const double* rest, double keep, size_t molecules, const double* share, int shares, double* out) { wide() ? mix_wide(n, a, b, rest, keep, molecules, share, shares, out) : mix_body(n, a, b, rest, keep, molecules, share, shares, out); }
@@ -1157,21 +1300,24 @@ class Model {
                 double of_a[2] = {1, 1};  // share of a among the molecules of either library
                 if (!g.one) {
                     of_a[0] = of_a[1] = 0;
+                    const double lost_all = 0.5 * p.lost * (g.n[k][kLeans] + g.n[k][kLeans + 1]);
+                    const double lost_a = 0.5 * p.lost * g.n[k][kLeans];
                     for (int j = 0; j < kLeans; ++j) {
-                        const double e = (1 - p.lost) * lean[g.sort][j] * g.n[k][j] / g.sum[k];
-                        if (e < 1e-14) continue;
-                        double all = 0;
+                        const double w_ret = (1 - p.lost) * g.n[k][j], w_tot = w_ret + lost_all;
+                        const double base_j = lean[g.sort][j] / g.sum[k];
+                        if (base_j * w_tot < 1e-14) continue;
+                        double all_ret = 0, all_base = 0;
                         for (int h = 0; h < kCopyRatios; ++h) {
-                            const double y = e * copies[h] * g.t[k][tumour_share(j, h)];
-                            all += y;
-                            of_a[0] += y * shares(0)[tumour_share(j, h)];
-                            // How visible alleles are, and how many copies the tumour has of them, is told away from
-                            // repeats: in these, stutter looks like a hardly visible allele
-                            if (p.plain) t.copies[h] += r * y;
+                            const double b_jh = base_j * copies[h] * g.t[k][tumour_share(j, h)];
+                            const double y_ret = w_ret * b_jh;
+                            all_ret += y_ret;
+                            all_base += b_jh;
+                            of_a[0] += (w_tot * b_jh) * shares(0)[tumour_share(j, h)];
+                            if (p.plain) t.copies[h] += r * y_ret;
                         }
                         if (p.plain && x.showing[1][g.a] > 0 && x.showing[1][g.b] > 0)
-                            t.lean[g.sort][j] += r * all;  // an allele that the normal does not show may be somatic
-                        of_a[1] += all * shares(1)[j];
+                            t.lean[g.sort][j] += r * all_ret;
+                        of_a[1] += all_ret * shares(1)[j] + lost_a * all_base;
                     }
                 }
                 for (int s = 0; p.plain && g.lacks && s < kStrange; ++s)
@@ -1193,13 +1339,16 @@ class Model {
                 double of_a[2] = {1, 1};
                 if (!g.one) {
                     of_a[0] = of_a[1] = 0;
-                    for (int j = 0; j < kLeans; ++j)
+                    const double lost_all = 0.5 * p.lost * (g.n[k][kLeans] + g.n[k][kLeans + 1]);
+                    const double lost_a = 0.5 * p.lost * g.n[k][kLeans];
+                    for (int j = 0; j < kLeans; ++j) {
+                        const double w_ret = (1 - p.lost) * g.n[k][j], w_tot = w_ret + lost_all;
                         for (int h = 0; h < kCopyRatios; ++h) {
-                            const double y = (1 - p.lost) * lean[g.sort][j] * g.n[k][j] / g.sum[k] * copies[h] *
-                                             g.t[k][tumour_share(j, h)];
-                            of_a[0] += y * shares(0)[tumour_share(j, h)];
-                            of_a[1] += y * shares(1)[j];
+                            const double b_jh = lean[g.sort][j] / g.sum[k] * copies[h] * g.t[k][tumour_share(j, h)];
+                            of_a[0] += (w_tot * b_jh) * shares(0)[tumour_share(j, h)];
+                            of_a[1] += (w_ret * shares(1)[j] + lost_a) * b_jh;
                         }
+                    }
                 }
                 t.spread[x.group] += r * kNode[k] * kNode[k];
                 t.seen[x.group] += r;
@@ -1328,6 +1477,7 @@ class Model {
         bool some[kMost] = {};
         p.open = false;
         p.settled = 1;
+        bool any_near = false;
         for (int c = 0; c < K; ++c) {
             if (x.showing[0][c] < 1.5 && x.showing[1][c] < 1.5) continue;
             int from = x.old[0];
@@ -1355,8 +1505,11 @@ class Model {
                 }
             }
             constexpr double kHopeless = 7;
-            if (best + std::log(born(kind_of(p, from, p.allele(c)))) > v.born - kHopeless) p.open = some[c] = true;
+            const double margin = best + std::log(born(kind_of(p, from, p.allele(c)))) - v.born;
+            if (margin > -kHopeless) p.open = some[c] = true;
+            if (margin > -25.0) any_near = true;
         }
+        p.active = any_near;
         if (!p.open) return;
         o.allele.reserve(static_cast<size_t>(K));
         for (int a = 0; a < K; ++a) {
@@ -1506,14 +1659,22 @@ class Model {
                     }
                     double fit = kNone;
                     if (f < kShares) {
-                        // Allow modest symmetric tumor/normal share shift (copy-number / library efficiency) in kBoth.
+                        // Allow modest symmetric tumor/normal share shift (copy-number / library efficiency) in kBoth (precomputed LUT).
+                        static const auto kBothLut = []() {
+                            std::array<std::array<double, 5>, kShares> lut{};
+                            for (int fi = 0; fi < kShares; ++fi) {
+                                const int lo = std::max(0, fi - 2), hi = std::min(kShares - 1, fi + 2);
+                                double ws = 0;
+                                for (int ft = lo; ft <= hi; ++ft) ws += std::exp(-std::abs(ft - fi) * kLogStep / kStep);
+                                const double lws = std::log(ws);
+                                for (int ft = lo; ft <= hi; ++ft) lut[static_cast<size_t>(fi)][static_cast<size_t>(ft - (fi - 2))] = -std::abs(ft - fi) * kLogStep / kStep - lws;
+                            }
+                            return lut;
+                        }();
                         const int lo_t = std::max(0, f - 2), hi_t = std::min(kShares - 1, f + 2);
-                        double wsum = 0;
-                        for (int ft = lo_t; ft <= hi_t; ++ft) wsum += std::exp(-std::abs(ft - f) * kLogStep / kStep);
-                        const double log_wsum = std::log(wsum);
                         for (int ft = lo_t; ft <= hi_t; ++ft) {
-                            const double lw = -std::abs(ft - f) * kLogStep / kStep - log_wsum;
-                            const double val = lw + y.w + best_n + best_t[ft] + std::log(std::max(1e-300, joint(p, g, by_n, by_t[ft])));
+                            const double lw = kBothLut[static_cast<size_t>(f)][static_cast<size_t>(ft - (f - 2))];
+                            const double val = lw + y.w + best_n + best_t[ft] + noise::quick_log(std::max(1e-300, joint(p, g, by_n, by_t[ft])));
                             fit = log_sum(fit, val);
                         }
                     } else {
@@ -1605,6 +1766,7 @@ class Model {
             for (int64_t i = 0; i < n; ++i) {
                 Kept& k = kept[static_cast<size_t>(i)];
                 k.place = static_cast<size_t>(i);
+                if (!places[k.place].active) { places[k.place].open = false; places[k.place].given.clear(); continue; }
                 find(places[k.place], x, k);
                 places[k.place].given = k.fixed;
             }
@@ -2287,7 +2449,7 @@ class Model {
             size_t voice;
             double gain_a, gain_b;
             uint32_t tells;
-        };
+                };
         struct Site {
             size_t priors, count;
             double best, quiet;

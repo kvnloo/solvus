@@ -5,6 +5,16 @@
 - **Same-container paired benchmark platform:** 16-thread Google Spot `c3d-highcpu-16` (`cap_memory=True`, `v0.8.1` and `v0.9.0` executed back-to-back inside the exact same container per dataset)
 - **Full unpacked-sdist test suite:** `22/22` files, `205/205` tests `100%` PASS (`python3 -W error -m build`, `twine check --strict`, UBSan C++ guards included)
 
+
+## Release v0.10.0 (2026-12-26)
+
+- **Canonical 28-file `source_sha256` (`benchmarks/numbers.json` recipe):** `7a46c777ae90c517cbb1ef500ab0cefa64b283a3d6e3d98948a935fbf5bb2059`
+- **12-BAM open warm-cache symmetric AB/BA 16-thread wall time:** `1,136.5 -> 909.9 s` (`1.25x` faster; 18-BAM total `1,588.5 -> 1,308.9 s`, `1.21x`; all 18 paired SR/LR/CNV/null runs accelerate `1.03x` to `1.47x`, max AB/BA order drift `3.5%`, exact original `0.9.0` EM tolerances in both SNV and indel models).
+- **Open 11-dataset short-read accuracy & honest trade-offs:** SNV mean `0.8554 -> 0.8552` (SEQC2 chr16 `0.8533 -> 0.8549`, SEQC2 WES `0.9015 -> 0.9023`), Indel mean `0.5870 -> 0.5871` (`ctDNA 1%` `0.4167 -> 0.4189`, `ctDNA 10%` `0.8582 -> 0.8574`, all other 9 open SR indel sets match `0.9.0` F1 exactly). Peak host memory stays within `1.5%` across all 18 runs (`1,865 -> 1,862 MiB` peak somatic BAM RSS), with identical PASS VCF checksums across AB/BA repeats on all 18 datasets (`7/18` bit-identical to `0.9.0`).
+- **GIAB HG008 SR/HiFi/ONT accuracy:** Illumina chr20 PASS call list matches `0.9.0` exactly (`0.9836 / 0.9262`), ONT 15 Mb PASS call list matches `0.9.0` exactly (`0.9157 / 0.2791`), HiFi chr19 truth-region F1 identical (`0.9772 / 0.5604`), HiFi 15 Mb indel truth-region F1 identical (`0.7917`) with one honest extra SNV FP (`0.9647 -> 0.9535`, `-1.12 pp`).
+- **Reverse-complement SNV symmetry:** Exact symmetric drawn-block/probe selection for any contig length (`2 Mb sym_diff: 1 -> 0`, `46/46`); `bed_shuffle = 0 (303/303)`, `bam_shuffle = 0 (53/53)`, `5-repeat = 0 flips (303/303)`.
+- **Null calibration:** `14/14` normal-vs-normal runs (7 pairs in both orders) return `0` false SNVs and `0` false indels, with `1 -> 0` false large deletions across the 12 short-read normal runs (`0/0/0` structureless 3-size scaling).
+
 ## Verified Claims
 
 1. **Short-read somatic SNV accuracy (`+3.71 pp` mean across 11 open benchmarks):**

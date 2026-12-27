@@ -782,7 +782,7 @@ int main() {
     pr = subprocess.run([str(bin_p)], capture_output=True, text=True)
     assert pr.returncode == 0, f"C++ guard failed (rc={pr.returncode}): {pr.stderr}"
 
-def test_v090_rc4_weigh_lost_copy_saturated_p0_and_span_overlap():
+def test_v090_weigh_lost_copy_saturated_p0_and_span_overlap():
     """Guard _weigh_lost_copy_call for saturated p0==1.0 log_bf (no -690 cliff) and full deleted-span overlap."""
     import math
     from solvus.somatic import _weigh_lost_copy_call
@@ -802,7 +802,7 @@ def test_v090_rc4_weigh_lost_copy_saturated_p0_and_span_overlap():
     assert w_span[4] == "GERMLINE" and abs(w_span[12] - 0.00285) < 1e-5
 
 
-def test_v090_rc4_ploidy_pure_binomial_closed_form():
+def test_v090_ploidy_pure_binomial_closed_form():
     """Guard _fit_snv_clones_bic pure Binomial mode (conc=0.0) uses exact closed-form update & empty-safe _counts."""
     import numpy as np
     from solvus.ploidy import _fit_snv_clones_bic
@@ -824,8 +824,8 @@ def test_v090_rc4_ploidy_pure_binomial_closed_form():
     assert np.isfinite(res_tiny["ll"])
 
 
-def test_v090_rc4_cpp_edge_guards(tmp_path: Path):
-    """Guard RC4 C++ fixes: indel_model TiN leak isolation on tumor-only artifacts, explicit operator+=, BamWindow >16kb limit, align_gaps boundary, and contig-start pos0==0."""
+def test_v090_cpp_edge_guards(tmp_path: Path):
+    """Guard v0.9.0 C++ fixes: indel_model TiN leak isolation on tumor-only artifacts, explicit operator+=, BamWindow >16kb limit, align_gaps boundary, and contig-start pos0==0."""
     import shutil as _sh
     gxx = _sh.which("g++")
     if gxx is None:
@@ -848,8 +848,8 @@ def test_v090_rc4_cpp_edge_guards(tmp_path: Path):
     if chk_hts.returncode != 0:
         pytest.skip("htslib headers not installed")
 
-    cpp = tmp_path / "test_rc4_indel_guards.cpp"
-    bin_p = tmp_path / "test_rc4_indel_guards"
+    cpp = tmp_path / "test_v090_indel_guards.cpp"
+    bin_p = tmp_path / "test_v090_indel_guards"
     cpp.write_text(
         r'''#include <algorithm>
 #include <array>
@@ -944,34 +944,35 @@ int main() {
     cp = subprocess.run([gxx, "-std=c++20", "-O2", "-fopenmp", "-fsanitize=undefined", f"-I{src_dir}", str(cpp), "-lhts", "-o", str(bin_p)], capture_output=True, text=True)
     assert cp.returncode == 0, f"g++ compile failed:\n{cp.stderr}"
     pr = subprocess.run([str(bin_p)], capture_output=True, text=True)
-    assert pr.returncode == 0, f"RC4 C++ guard failed (rc={pr.returncode}): {pr.stderr}"
+    assert pr.returncode == 0, f"v0.9.0 C++ guard failed (rc={pr.returncode}): {pr.stderr}"
 
 
-def test_v090_rc4_tile_boundary_and_contig_start_indel(tmp_path: Path):
-    """Guard Tile::align_gaps at exact tile boundary g.r==65536 and indel_caller right-anchor at contig start pos0==0 (never POS=0)."""
+def test_v090_tile_boundary_and_contig_start_indel(tmp_path: Path):
+    """Guard Tile::align_gaps at real indel::kTile boundary g.r==262144 (300 kb contig) and indel_caller right-anchor at contig start pos0==0 (never POS=0)."""
     import gzip, random
     pysam = pytest.importorskip("pysam")
     from solvus import call_somatic
 
     rng = random.Random(904)
-    seq = "".join(rng.choice("ACGT") for _ in range(140_000))
+    seq = "".join(rng.choice("ACGT") for _ in range(300_000))
     ref_fa = tmp_path / "ref.fa"
     ref_fa.write_text(f">chr1\n{seq}\n")
     pysam.faidx(str(ref_fa))
 
     t_bam = tmp_path / "t.bam"
     n_bam = tmp_path / "n.bam"
+    ktile = 262_144
 
     def _mk_bam(path: Path, is_tumor: bool):
         hdr = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
         recs = []
         r = random.Random(1001 if is_tumor else 2002)
-        for lo, hi in [(0, 2000), (64500, 66500)]:
+        for lo, hi, target in [(0, 2000, -1), (64500, 66500, 65536), (ktile - 1000, ktile + 1000, ktile)]:
             for pos in range(lo, hi - 150, 4):
                 is_alt = is_tumor and (r.random() < 0.48)
-                if lo == 64500 and is_alt and pos + 20 <= 65536 <= pos + 130:
-                    off = 65536 - pos
-                    s_read = seq[pos:65536] + seq[65539:pos + 153]
+                if target > 0 and is_alt and pos + 20 <= target <= pos + 130:
+                    off = target - pos
+                    s_read = seq[pos:target] + seq[target + 3:pos + 153]
                     cigar = [(0, off), (2, 3), (0, 150 - off)]
                 else:
                     s_read = seq[pos:pos + 150]
@@ -999,8 +1000,9 @@ def test_v090_rc4_tile_boundary_and_contig_start_indel(tmp_path: Path):
     vcf_lines = [l for l in gzip.open(out_dir / "somatic.vcf.gz", "rt") if not l.startswith("#")]
     for l in vcf_lines:
         assert int(l.split("\t")[1]) >= 1, f"Invalid VCF POS<=0: {l}"
-    found_boundary = any(
-        abs(int(l.split("\t")[1]) - 65536) <= 10 and len(l.split("\t")[3]) - len(l.split("\t")[4]) == 3
-        for l in vcf_lines
-    )
-    assert found_boundary, f"Tile-boundary deletion at g.r==65536 was dropped! VCF lines: {vcf_lines}"
+    for target in (65536, ktile):
+        found = any(
+            abs(int(l.split("\t")[1]) - target) <= 10 and len(l.split("\t")[3]) - len(l.split("\t")[4]) == 3
+            for l in vcf_lines
+        )
+        assert found, f"Tile-boundary deletion at g.r=={target} was dropped! VCF lines: {vcf_lines}"

@@ -87,9 +87,11 @@ struct Reference {  // sequence around a window; positions are genomic
     std::string text;
     std::vector<int8_t> code;
     std::vector<uint8_t> packed[2], four;  // two bases a byte as in BAM, from an even and from an odd position on
-    int64_t start = 0;
+    int64_t start = 0, chrom_len = 0;
     void fetch(const faidx_t* fa, const std::string& chrom, int64_t s, int64_t e) {
         start = std::max<int64_t>(0, s);
+        const hts_pos_t cl = faidx_seq_len64(fa, chrom.c_str());
+        chrom_len = cl > 0 ? static_cast<int64_t>(cl) : 0;
         hts_pos_t n = 0;
         char* q = faidx_fetch_seq64(fa, chrom.c_str(), start, e - 1, &n);
         if (!q || n <= 0) {
@@ -2030,14 +2032,38 @@ class Window {
         std::vector<int32_t> fix(length, 0);
         for (int w = 0; w < 2; ++w) {
             drawn[w].clear();
-            const int64_t apart = static_cast<int64_t>(every[w]), shift = static_cast<int64_t>(0);
-            for (int64_t t = (iv.start / kDrawn + shift + apart - 1) / apart * apart - shift; t * kDrawn < iv.end;
-                 t += apart) {
-                const int64_t from = std::max(iv.start, t * kDrawn), to = std::min(iv.end, (t + 1) * kDrawn);
+            // Exact reverse-complement-symmetric block selection for ANY chrom_len (incl. non-multiple-of-64 contigs):
+            // base p is drawn iff (min(p, chrom_len - 1 - p) / kDrawn) % apart == 0.
+            const int64_t apart = static_cast<int64_t>(every[w]);
+            const auto add_seg = [&](int64_t from, int64_t to) {
+                from = std::max(iv.start, from);
+                to = std::min(iv.end, to);
+                if (to <= from) return;
                 if (!drawn[w].empty() && drawn[w].back().second == from)
                     drawn[w].back().second = to;
                 else
                     drawn[w].emplace_back(from, to);
+            };
+            if (ref.chrom_len > 0) {
+                const int64_t L = ref.chrom_len, mid = L / 2;
+                // Left half [0, mid): p_sym = p, block t = [t*kDrawn, min(mid, (t+1)*kDrawn))
+                if (iv.start < mid) {
+                    const int64_t lo = iv.start / kDrawn, hi = (std::min(iv.end, mid) + kDrawn - 1) / kDrawn;
+                    for (int64_t t = lo; t < hi; ++t)
+                        if (t % apart == 0) add_seg(t * kDrawn, std::min(mid, (t + 1) * kDrawn));
+                }
+                // Right half [mid, L): p_sym = L - 1 - p, block t = [max(mid, L - (t+1)*kDrawn), L - t*kDrawn)
+                if (iv.end > mid) {
+                    const int64_t r_lo = std::max(iv.start, mid);
+                    const int64_t t_max = (L - 1 - r_lo) / kDrawn;
+                    const int64_t t_min = (L - iv.end) / kDrawn;
+                    for (int64_t t = t_max; t >= t_min; --t)
+                        if (t % apart == 0) add_seg(std::max(mid, L - (t + 1) * kDrawn), L - t * kDrawn);
+                }
+            } else {
+                const int64_t t_lo = iv.start / kDrawn, t_hi = (iv.end + kDrawn - 1) / kDrawn;
+                for (int64_t t = t_lo; t < t_hi; ++t)
+                    if (t % apart == 0) add_seg(t * kDrawn, (t + 1) * kDrawn);
             }
             good[w].assign(length, Count{});
             het_levels[w].assign(hets.size(), Levels{});
@@ -2319,13 +2345,18 @@ class Window {
                 ++callable_here[static_cast<size_t>((p >> kPlaceBits) - (iv.start >> kPlaceBits))];
                 ++tot.depth[static_cast<size_t>(depth_bin(dt) * kDepthBins + depth_bin(dn))];
                 ++tot.cell[static_cast<size_t>(locus_cell(p))];
-                if (p % stride == 0) probes.push_back(p);
-                if (p % stride == 0 && p - kHaplotype >= ref.start &&
-                    ref.at(p + kHaplotype) >= 0) {  // how often a random allele finds itself nearby
+                const int64_t p_sym = (ref.chrom_len > 0 && p < ref.chrom_len) ? std::min(p, ref.chrom_len - 1 - p) : p;
+                if (p_sym % stride == 0) probes.push_back(p);
+                if (p_sym % stride == 0 && p - kHaplotype >= ref.start &&
+                    ref.at(p + kHaplotype) >= 0) {  // how often a random allele finds itself nearby (all 3 alt bases -> complement-invariant!)
                     std::array<int8_t, 2 * kHaplotype + 1> h;
                     std::copy_n(ref.code.data() + (p - kHaplotype - ref.start), h.size(), h.data());
-                    h[kHaplotype] = static_cast<int8_t>((rb + 1 + (p / stride) % 3) & 3);
-                    ++tot.copy[static_cast<size_t>(repeat_at(p) * 3 + copies_near(p, h.data()))];
+                    const size_t rep_off = static_cast<size_t>(repeat_at(p) * 3);
+                    for (int alt_b = 0; alt_b < 4; ++alt_b) {
+                        if (alt_b == rb) continue;
+                        h[kHaplotype] = static_cast<int8_t>(alt_b);
+                        ++tot.copy[rep_off + static_cast<size_t>(copies_near(p, h.data()))];
+                    }
                 }
             }
             if (total(good[0][i]) + total(good[1][i]) == 0) continue;
@@ -2639,8 +2670,11 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
     // 1: are fragments with identical coordinates copies? Measured on some hundred stretches of 16 kb
     const Tiling probe = tile(kIndexCell, false);
     const int64_t skip = std::max<int64_t>(1, probe.size() / static_cast<int64_t>(300));
+    std::vector<int64_t> probes;
+    for (int64_t t = 0; t < probe.size(); ++t)
+        if (std::min(t, probe.size() - 1 - t) % skip == 0) probes.push_back(t);
     std::vector<std::array<PairCounts, kEnds>> pairs[2];
-    const size_t stretches = static_cast<size_t>((probe.size() + skip - 1) / skip);
+    const size_t stretches = probes.size();
     for (auto& p : pairs) p.resize(stretches);
     struct Seen {
         int64_t span[2] = {0, 0}, bases[2][8] = {}, wrong[2][8] = {};
@@ -2653,15 +2687,14 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         int64_t reads = 0, barcoded = 0;
     };
     int64_t reads = 0, barcoded = 0;
-    std::vector<int64_t> probes;
-    for (int64_t t = 0; t < probe.size(); t += skip) probes.push_back(t);
     in_parallel(
         probe, probes, true, [] { return std::make_unique<Scratch>(); },
         [&](Worker& w, const Interval& iv, size_t task, Scratch& mine_) {
             std::array<Counts, 2>& c = mine_.counts;
             mine_.reads = w.stream[0].reads;
             mine_.barcoded = w.stream[0].barcoded;
-            const size_t t = task / static_cast<size_t>(skip);
+            const size_t t = static_cast<size_t>(
+                std::lower_bound(probes.begin(), probes.end(), static_cast<int64_t>(task)) - probes.begin());
             std::vector<Fragment> f[2];
             Counter counter;
             for (int l = 0; l < 2; ++l) {
@@ -2739,7 +2772,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                 all.wrong[l][q] += x.wrong[l][q];
             }
         }
-    for (int64_t t = 0; t < probe.size(); t += skip)
+    for (const int64_t t : probes)
         for (size_t i = probe.task[static_cast<size_t>(t)].first; i < probe.task[static_cast<size_t>(t)].second; ++i)
             probed += probe.window[i].end - probe.window[i].start;
     // Which bases to believe. Independent mistakes alone may make candidates of one position in fifty: the more bases a
