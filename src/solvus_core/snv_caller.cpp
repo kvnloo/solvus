@@ -1,3 +1,6 @@
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #ifdef SOLVUS_HAVE_HTSLIB
 #include "solvus_core/snv_caller.hpp"
 
@@ -55,6 +58,25 @@ double sound(const noise::Posterior& q) {
     return p;
 }
 
+static_assert(sizeof(SnvCall::chance) / sizeof(float) == noise::kExplanations + noise::kNoiseClasses);
+
+// what the inherited copies of the molecules say for an explanation. Errors and artifacts follow one copy in half of all cases
+double said_for(int explanation, const CopyGain& g) {
+    using namespace noise;
+    const auto half = [&](float a) { return std::max(a, g.none) + std::log1p(std::exp(-std::abs(static_cast<double>(a) - static_cast<double>(g.none)))) - M_LN2; };
+    switch (explanation) {
+        case kSomatic:
+        case kMirrorT:
+        case kYoung: return g.fresh;
+        case kHet: return g.inherited;
+        case kHom: return g.none;
+        case kMosaic: return g.shared;
+        case kArtBoth:
+        case kCopies: return half(g.shared);
+        default: return half(g.fresh);
+    }
+}
+
 // candidate sites that a model learns from; a genome that holds more is read in parts
 constexpr double kSitesToLearnFrom = 4e6;
 
@@ -96,16 +118,14 @@ std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& nor
             if (const double sure = static_cast<double>(post[i].p[noise::kHet]); sure >= .5 && s.k[1] && s.r[1])
                 report.splits.push_back(
                     {s.pos, first_contig + s.chrom, {s.k[1], s.r[1]}, sure, 3 * c.evidence.error[1]});
-            // written is what would have one chance in twenty of being somatic if its reads looked like those around
-            // them; the filter says what speaks against it
-            if (!(p > .05 * sound(post[i]))) continue;
+            if (!(p > std::min(.001, .05 * sound(post[i])))) continue;
             SnvCall q;
             q.chrom = c.evidence.chroms[static_cast<size_t>(s.chrom)];
             q.pos0 = s.pos;
             q.ref = "ACGT"[s.ref];
             q.alt = "ACGT"[s.alt];
-            q.post = p;
-            q.filter = p >= .5 ? "PASS" : reason(post[i]);
+            std::copy_n(post[i].p, noise::kExplanations, q.chance.begin());
+            std::copy_n(post[i].kind, noise::kNoiseClasses, q.chance.begin() + noise::kExplanations);
             const Depth t = depth_of(c.evidence, s, 0), n = depth_of(c.evidence, s, 1);
             q.t_alt = t.alt;
             q.t_ref = t.ref;
@@ -113,13 +133,13 @@ std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& nor
             q.n_alt = n.alt;
             q.n_dp = n.alt + n.ref;
             q.vaf = static_cast<double>(q.t_alt) / std::max(1, q.t_dp);
-            const double top = std::min(p, 1 - 1e-7);
-            q.log_bf = std::log(top / (1 - top)) - std::log(prior / (1 - prior));
+            q.log_bf = -std::log(prior / (1 - prior));
             q.f1r2 = s.f1r2;
             q.f2r1 = s.f2r1;
             q.fwd = s.fwd;
             q.rev = s.rev;
             q.segment = segment_of(sorted, q.chrom, q.pos0);
+            report.doubtful.push_back({s.pos, first_contig + s.chrom, static_cast<int>(s.alt)});
             out.push_back(std::move(q));
         }
     });
@@ -157,7 +177,40 @@ std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& nor
     }
     const double somatic = fit.somatic / std::max(1.0, fit.positions);
     if (!lost.empty()) report.somatic_where_lost = somatic / (somatic + .5 * fit.heterozygous);
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
     return out;
+}
+
+void conclude(std::vector<SnvCall>& found, const std::vector<CopyGain>& copies) {
+    size_t kept = 0;
+    for (size_t i = 0; i < found.size(); ++i) {
+        SnvCall& c = found[i];
+        noise::Posterior q{};
+        std::copy_n(c.chance.begin(), noise::kExplanations, q.p);
+        std::copy_n(c.chance.begin() + noise::kExplanations, noise::kNoiseClasses, q.kind);
+        if (!copies.empty()) {
+            double w[noise::kExplanations], most = -1e300, had = 0, has = 0;
+            for (int e = 0; e < noise::kExplanations; ++e)
+                if (q.p[e] > 0) most = std::max(most, w[e] = said_for(e, copies[i]));
+            for (int e = 0; e < noise::kExplanations; ++e) {
+                had += static_cast<double>(q.p[e]);
+                has += w[e] = q.p[e] > 0 ? static_cast<double>(q.p[e]) * std::exp(w[e] - most) : 0;
+            }
+            for (int e = 0; e < noise::kExplanations; ++e) q.p[e] = static_cast<float>(w[e] * had / has);
+        }
+        c.post = static_cast<double>(q.p[noise::kSomatic]);
+        // written is what would have one chance in twenty of being somatic if its reads looked like those around them; the
+        // filter says what speaks against it
+        if (!(c.post > .05 * sound(q))) continue;
+        c.filter = c.post >= .5 ? "PASS" : reason(q);
+        const double top = std::min(c.post, 1 - 1e-7);
+        c.log_bf += std::log(top / (1 - top));
+        if (kept != i) found[kept] = std::move(c);
+        ++kept;
+    }
+    found.resize(kept);
 }
 
 }  // namespace solvus

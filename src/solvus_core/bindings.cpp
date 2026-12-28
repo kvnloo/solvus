@@ -427,7 +427,8 @@ std::tuple<double, double, double, double, double, double> py_score_somatic_locu
 
 #ifdef SOLVUS_HAVE_HTSLIB
 // Small somatic variants with models learned from the pair itself: single bases first, then insertions and deletions,
-// which are told what the single bases showed. Same tuple layout as the calls of scan_somatic_htslib.
+// which are told what the single bases showed and tell from which inherited copy the molecules at doubtful bases are.
+// Same tuple layout as the calls of scan_somatic_htslib.
 py::dict py_call_pair(
     const std::string& tumor_bam,
     const std::string& normal_bam,
@@ -446,6 +447,7 @@ py::dict py_call_pair(
         py::gil_scoped_release rel;
         found = solvus::call_snvs(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep);
         if (!rep.barcoded) indels = solvus::call_indels(tumor_bam, normal_bam, ref_fasta, ivs, threads, rep, ind);
+        solvus::conclude(found, ind.copies);
     }
     py::list calls;
     const auto append = [&](const auto& c, const std::string& ref, const std::string& alt, bool is_indel) {

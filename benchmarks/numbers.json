@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "license": "Apache-2.0",
-  "source_sha256": "c0fcb1618535c149df5bb17162094ea22b565a2a32e22af835f28e42210c9b78",
+  "source_sha256": "e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -13267,5 +13267,68 @@
       "CLIFF/HEURISTIC": 22,
       "DERIVED": 18
     }
+  },
+  "v012_release": {
+    "version": "0.12.0",
+    "base_version": "0.11.0",
+    "base_commit": "fa74ea8461b7e50c67e1a4c7da231c23e50e0ecc",
+    "source_sha256": "e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9",
+    "hardware": "Google Cloud Batch Spot c3d-highcpu-16 (16 vCPU, 24 GiB RAM, cap_memory=True, warm-cache symmetric AB/BA)",
+    "open_11_sr_snv_mean": {
+      "v011": 0.855138,
+      "v012": 0.855862
+    },
+    "open_11_sr_indel_mean": {
+      "v011": 0.59081,
+      "v012": 0.589589
+    },
+    "open_11_sr_wall_s": {
+      "v011": 580.46,
+      "v012": 608.68
+    },
+    "open_12_wall_s": {
+      "v011": 618.83,
+      "v012": 648.82
+    },
+    "all_20_wall_s": {
+      "v011": 1228.7,
+      "v012": 1214.29
+    },
+    "extra_lr5_wall_s": {
+      "v011": 1063.65,
+      "v012": 834.87
+    },
+    "nulls_19_of_19_zero_fp": true,
+    "bedded_fresh_vs_ffpe_69mb_sv": {
+      "v011": 1,
+      "v012": 0
+    },
+    "moltbook_long_indel_repro": {
+      "bins": {
+        "deletion <=1000": "26/29",
+        "deletion <=2000": "5/31",
+        "deletion <=250": "3/3",
+        "deletion <=300": "2/2",
+        "deletion <=500": "14/15",
+        "insertion <=100": "28/29",
+        "insertion <=200": "46/46",
+        "insertion <=250": "23/24",
+        "insertion <=300": "13/14",
+        "insertion <=50": "7/7",
+        "small": "38/40",
+        "snv": "58/60"
+      },
+      "longest_del": 1373,
+      "other_calls_fp": 1
+    },
+    "c3_inventory_v012": {
+      "total": 142,
+      "INFRA/TILE": 76,
+      "DERIVED": 25,
+      "CLIFF/HEURISTIC": 22,
+      "HARMLESS_FLAT": 19,
+      "unswept": 0
+    },
+    "pytest_count": 238
   }
 }

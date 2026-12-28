@@ -97,7 +97,7 @@ inline float size_within(int size, int unit) {  // share of one size among those
 // a power law, or to the law of inherited gaps for new ones. Sizes above four are told apart by that law alone: what is
 // counted is how many fall between one step and the next, each a third larger than the last
 struct Sizes {
-    static constexpr int kAny = 60, kWhole = 40;
+    static constexpr int kAny = 1000, kWhole = 40, kShort = 60;  // kShort: up to here new gaps start out from the sizes of inherited ones, beyond from a power law of their own
     double power_whole = 2.5, power_any = kTail;
     std::array<double, kKinds> any{};  // share of the gaps in a repeat that are of any size
     double p_any[2][kAny + 1] = {}, p_whole[kKinds][2][kWhole + 1] = {}, tail_any = 0, tail_whole[kKinds] = {};
@@ -197,8 +197,8 @@ struct Sizes {
         double total = 0;
         for (const auto& s : count.any)
             for (double x : s) total += x;
-        for (int s = 0; s < 2; ++s) draw(count.any[s], p_any[s], kAny, total, [&](int k) { return prior ? prior->p_any[s][k] : -M_LN2 - power_any * std::log(static_cast<double>(k)) - norm_any; });
-        tail_any = std::log(drawn / (total + drawn)) + (prior ? prior->tail_any : 0);
+        for (int s = 0; s < 2; ++s) draw(count.any[s], p_any[s], kAny, total, [&](int k) { return prior && k <= kShort ? prior->p_any[s][k] : -M_LN2 - power_any * std::log(static_cast<double>(k)) - norm_any; });
+        tail_any = std::log(drawn / (total + drawn));
         for (int c = 0; c < kPlain; ++c) {
             total = 0;
             for (const auto& s : count.whole[c])
@@ -239,6 +239,9 @@ struct Table {  // of several dimensions
 
 constexpr int kShares = 16;  // of the copies that carry an allele
 constexpr double kShare[kShares] = {.01, .018, .03, .05, .08, .12, .18, .25, .33, .42, .52, .63, .75, .87, .95, .997};
+// How often molecules at one place show the same long gap by mistake: joined in the library, or misplaced by the aligner
+constexpr int kMistakes = 8;
+constexpr double kMistake[kMistakes] = {1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2};
 constexpr int kKin = 8 * 5;  // looks without the distance to the end of the alignment
 inline int kin_of(int look) { return look % 8 + 8 * (look / 32); }
 
@@ -257,6 +260,8 @@ struct Laws {
     double hidden[kShares];                         // chance that a second place of the genome is mapped here and has this share in the normal
     double rate = 1e-3, prior_rate = 1e-3;          // new gaps for every inherited one; what the single bases say
     double leak = 0;                                // share of the tumour's DNA in the normal, as the single bases tell
+    double spliced = 0;                             // molecules without an intron for every long deletion, if new ones were as common as inherited ones
+    double mistake[kElsewhere][kMistakes];          // places with such a gap for every position of the genome, by how many reads there belong to no one place and by how often molecules show it
     double share[kShares], alike[3][kShares];       // how common each share is among new alleles; rate of what looks new in both libraries, in repeats and outside
 
     Laws() {
@@ -268,6 +273,7 @@ struct Laws {
             for (int n = 0; n < kCopies; ++n) born[c][n] = c == kPlain ? 1e-4 : std::min(.6, 3e-4 * std::exp(.4 * (n - 2)));
         }
         std::fill(share, share + kShares, 1. / kShares);
+        for (auto& a : mistake) std::fill(a, a + kMistakes, 1e-9);
         std::fill(hidden, hidden + kShares, 1e-3 / kShares);
         for (auto& a : alike) std::fill(a, a + kShares, 1e-4 / kShares);
         settle_turnover();

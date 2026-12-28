@@ -2,6 +2,27 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.12.0] - 2026-12-27
+
+### Added & Changed
+- **Phased-copy SNV base likelihood (`gap_copies.hpp`, `snv_caller.cpp`, `indel_caller.cpp`):** Uses linked inherited haplotype copies to separate somatic substitutions from sequencing and mapping errors across long and short reads:
+  - `HG008 ONT full chr20`: SNV F1 `0.8318 -> 0.8950` (**+6.32 pp**), Indel F1 `0.1677 -> 0.1863` (**+1.86 pp**), **1.13x faster** (`222.8 -> 196.5 s`).
+  - `HG008 ONT full chr19`: SNV F1 `0.7866 -> 0.8297` (**+4.31 pp**), Indel F1 `0.0500 -> 0.0508`, **1.06x faster** (`85.3 -> 80.1 s`).
+  - `HG008 ONT 15 Mb`: SNV F1 `0.9157 -> 0.9268` (**+1.11 pp**), Indel F1 `0.3636 -> 0.3810` (**+1.74 pp**).
+  - `HG008 HiFi 15 Mb`: SNV F1 `0.9535 -> 0.9647` (**+1.12 pp**), Indel F1 `0.9020` unchanged; `HG008 HiFi chr19` SNV `0.9772 -> 0.9817` (**+0.45 pp**).
+  - Open 11-dataset Illumina SNV mean: `0.8551 -> 0.8559` (**+0.07 pp**; `SEQC2 chr16 +0.40 pp`, `FFPE +0.33 pp`, `WES +0.22 pp`, `AmpliSeq +0.17 pp`).
+- **Unified `1–900 bp` phased gap & `901–2,000 bp` intra-read SV deletion engine (`gap_reads.hpp`, `gap_model.hpp`, `gap_laws.hpp`, `gap_text.hpp`, `bam_scanner.hpp`):**
+  - Unifies `1–900 bp` insertions and deletions under the phased generative model (`_LONGEST_GAP = 900`) and hands off `901–2,000 bp` unsplit intra-read HiFi/ONT CIGAR `D` deletions cleanly into `bam_scanner.hpp` (subtracting the deletion's own `NM` contribution and matching tumor & normal symmetrically).
+  - On 50x tumor (75% purity) / 30x normal simulated HiFi, restores `51–1,000 bp` coverage (`110/113` insertions of `51–289 bp` vs `1/113` in `0.11.0` and `110/113` in `0.10.0`; `42/46` deletions of `277–986 bp` vs `0/46` in `0.11.0` and `45/46` in `0.10.0`, still 3 behind `0.10.0`) and finds `5/31` deletions of `1,050–1,479 bp` (vs `0/31` in both `0.10.0` and `0.11.0`), with `1` other false call (vs `3` in `0.10.0`).
+  - Real-data gains: `HCC1395 HiFi chr20` Indel F1 `0.3498 -> 0.3900` (**+4.02 pp** @ `1.05x`), `HG008 HiFi chr20` Indel `0.8368 -> 0.8430` (**+0.62 pp** @ **`1.17x` faster**), `COLO829 HiFi chr20` **`1.72x` faster** (`357.1 -> 207.2 s`), `COLO829 ONT chr20` Indel `0.1562 -> 0.1639` (**+0.77 pp** @ `1.13x`), `AmpliSeq` Indel `0.8421 -> 0.8649` (**+2.28 pp** @ `1.16x` faster & `-160 MiB`), `COLO829 chr22` Indel `0.2727 -> 0.3000` (**+2.73 pp**), `ctDNA 1%` Indel `0.3965 -> 0.4140` (**+1.75 pp**).
+- **Participant-only sub-GiB substitution reader, `>= 65,536` depth overflow safety, and prior-domain ploidy consistency:**
+  - Ported participant-only streaming reader (`noise_reads.hpp`), widened `gap::Molecule::n` and `Library::shown` from `uint16_t` to `int` (eliminating silent wraparound at `>= 65,536` templates), and enforced mass-conserving prior-domain consistency in `ploidy.py` (capping gauge-twin seeds at `psi_grid[-1]` and filtering `cand_modes` strictly to `[psi_grid[0], psi_grid[-1]]` = `[1.40, 4.70]`), keeping `COLO829` multi-chromosome CNV exact at `purity 0.99491 / ploidy 3.23269`.
+  - Eliminated the `1 -> 0` false SV on bedded `ffpe_69mb` `fresh WES N1 vs FFPE N1` (`0/0/0` across all 19 normal-vs-normal runs including `COLO829 ONT Normal A vs B`).
+- **Build portability & non-silent `htslib` requirement (`setup.py`, `somatic.py`, `noise_reads.hpp`):**
+  - `setup.py` probes system prefixes, `pkg-config`, and `pysam`'s bundled `htslib`; if `htslib` is still absent, build fails loudly with install instructions instead of silently compiling a degraded SNV-only fallback (`call_somatic()` also raises `RuntimeError` if `HAVE_HTSLIB=False`).
+  - Guarded `faidx_seq_len64` with `#if defined(HTS_VERSION) && HTS_VERSION >= 101700` so source builds succeed cleanly on Debian 12 (`libhts-dev 1.16`) and newer.
+- **Honest trade-offs:** Small indel F1 dips on `SEQC2 WES` (`0.8000 -> 0.7692`), `SEQC2 chr16` (`0.6286 -> 0.6027`), `HG008 HiFi chr19` (`0.8372 -> 0.8241`), `COLO829 chr20 (25% tumor-file retention; 54.4% tumor reads, reused normal)` (`0.3429 -> 0.3333`), `ctDNA 5%/10%` (`-0.52 / -0.78 pp`), `FFPE 24h` (`-0.49 pp`), and `HG008 Illumina` (`-0.37 pp`), open 11-dataset indel mean dips `-0.12 pp` (`0.5908 -> 0.5896`), `COLO829 HiFi chr20` indel dips `-0.10 pp`, 8 SNV sets dip up to `-0.27 pp` (`COLO829 chr22`), peak RSS rises `0.3–31.7%` in 23 of 25 runs (largest: `SEQC2 chr16`, `1,118 -> 1,472 MiB`; falls `-19.1%` on `AmpliSeq`), and 10 of 11 Illumina runs are slightly slower (`0.1–13.6 s`; all 5 extra long-read runs and `HG008 HiFi/ONT chr20` are faster).
+
 ## [0.11.0] - 2026-12-27
 
 ### Phased Small-Indel Engine & AVX-512F Edit Solver

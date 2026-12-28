@@ -732,4 +732,16 @@ inline std::vector<Gap> fewest_gaps(const std::string& s, const std::string& ref
     return out;
 }
 
+// Libraries of DNA may hold molecules copied from messenger RNA. What such a one lacks is an intron: it begins with GT and ends
+// with AG, or with their complements on the other strand, at one of the places where the gap can be written
+constexpr int kLeastIntron = 30, kWays = 8;  // bases; gaps that can be written in more ways are changes of a repeat
+inline double ends_by_chance(int ways) { return 1 - std::pow(1 - 2. / 256, ways); }
+inline bool ends_like_intron(std::string_view s, int from, int to, int size) {  // whether one of the ways to take so many bases from between two places does
+    for (int p = from; p + size <= to; ++p) {
+        const char first = s[static_cast<size_t>(p)], last = s[static_cast<size_t>(p + size) - 1];
+        if (first == last && (first == 'G' || first == 'C') && s[static_cast<size_t>(p) + 1] == 'T' && s[static_cast<size_t>(p + size) - 2] == 'A') return true;
+    }
+    return false;
+}
+
 }  // namespace solvus::gap

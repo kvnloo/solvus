@@ -99,7 +99,7 @@ constexpr int kAlleles = 24;  // strings of a window that are looked at as allel
 
 struct Group {  // molecules that tell the same
     uint16_t text = 0;
-    uint8_t library = 0, copy = 0, reverse = 0, votes = 0, kin = 0;
+    uint8_t library = 0, copy = 0, reverse = 0, votes = 0, kin = 0, inside = 0;
     float n = 0;
 };
 struct Shares {  // the tumour's share of the first copy: at most two values and the logarithm of their chance
@@ -166,7 +166,7 @@ class Preparer {
         std::vector<uint8_t> tier(w.molecule.size() * s.tiers, 0);
         for (size_t i = 0; i < w.molecule.size(); ++i) {
             const Molecule& m = w.molecule[i];
-            one[i].g = {static_cast<uint16_t>(s.left_of[m.text]), m.library, m.copy, m.reverse, m.votes, static_cast<uint8_t>(kin_of(m.look)), static_cast<float>(m.n)};
+            one[i].g = {static_cast<uint16_t>(s.left_of[m.text]), m.library, m.copy, m.reverse, m.votes, static_cast<uint8_t>(kin_of(m.look)), m.inside, static_cast<float>(m.n)};
             one[i].number = static_cast<uint32_t>(i);
             for (size_t a = 0; a < s.allele.size(); ++a) {
                 uint8_t* t = &tier[i * s.tiers + s.tier_at[a]];
@@ -175,7 +175,7 @@ class Preparer {
                 lowest_qualities(s.allele[a], d, &w.quality[m.quality], [&](size_t slot, int kind, int q) { t[slot] = static_cast<uint8_t>(trust.tier(m.library, kind, q, m.look)); });
             }
         }
-        const auto key = [&](const One& x) { return std::make_tuple(x.g.library, x.g.reverse, x.g.copy, x.g.votes, x.g.text, x.g.kin); };
+        const auto key = [&](const One& x) { return std::make_tuple(x.g.library, x.g.reverse, x.g.copy, x.g.votes, x.g.text, x.g.kin, x.g.inside); };
         const auto tiers_of = [&](const One& x) { return std::string_view(reinterpret_cast<const char*>(&tier[x.number * s.tiers]), s.tiers); };
         std::sort(one.begin(), one.end(), [&](const One& a, const One& b) {
             const auto x = key(a), y = key(b);
@@ -211,7 +211,7 @@ class Preparer {
                 }
                 if (n < 8 || (!c && 20 * near < 13 * n)) continue;  // without a label only where they agree
                 for (const Molecule& m : w.molecule)
-                    if (m.library == l && m.copy == c && s.from(a, s.left_of[m.text]).n >= 0) f(m, a, s.from(a, s.left_of[m.text]));
+                    if (m.library == l && m.copy == c && !m.inside && s.from(a, s.left_of[m.text]).n >= 0) f(m, a, s.from(a, s.left_of[m.text]));
             }
     }
 

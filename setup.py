@@ -78,6 +78,42 @@ def probe_htslib(cxx: str) -> tuple[bool, str | None, str | None, list[str]]:
                 flags.append(f"-Wl,-rpath,{lib}")
             if _try_compile_and_link(cxx, code, flags):
                 return True, inc, lib, libs
+    # Fallback: try pkg-config --cflags/--libs htslib, then pysam bundled htslib headers + libchtslib
+    if shutil.which("pkg-config"):
+        try:
+            cf = subprocess.check_output(["pkg-config", "--cflags", "htslib"], text=True, stderr=subprocess.DEVNULL).split()
+            lf = subprocess.check_output(["pkg-config", "--libs", "htslib"], text=True, stderr=subprocess.DEVNULL).split()
+            if _try_compile_and_link(cxx, code, cf + lf + ["-lm", "-lpthread"]):
+                inc_d = next((x[2:] for x in cf if x.startswith("-I")), "/usr/include")
+                lib_d = next((x[2:] for x in lf if x.startswith("-L")), "/usr/lib")
+                libs_l = [x[2:] for x in lf if x.startswith("-l")] or ["hts", "z", "m", "pthread"]
+                return True, inc_d, lib_d, libs_l
+        except Exception:
+            pass
+    try:
+        import pysam
+        p_incs = [d for d in pysam.get_include() if os.path.isfile(os.path.join(d, "htslib", "sam.h")) and os.path.isfile(os.path.join(d, "htslib", "faidx.h"))]
+        all_plibs = pysam.get_libraries()
+        p_libs = [x for x in all_plibs if "chtslib" in os.path.basename(x)] or all_plibs
+        if p_incs and p_libs:
+            p_inc = p_incs[0]
+            p_lib_path = p_libs[0]
+            p_lib_dir = os.path.dirname(p_lib_path)
+            p_lib_file = os.path.basename(p_lib_path)
+            sh_code = (
+                "#include <htslib/sam.h>\n"
+                "#include <htslib/faidx.h>\n"
+                "extern \"C\" const char* solvus_hts_probe() { return hts_version(); }\n"
+            )
+            flags = ["-shared", "-fPIC", f"-I{p_inc}", p_lib_path, "-lz", "-lm", "-lpthread"]
+            if sys.platform.startswith("linux"):
+                flags.extend(["-Wl,--allow-shlib-undefined", f"-Wl,-rpath,{p_lib_dir}"])
+            elif sys.platform == "darwin":
+                flags.extend(["-undefined", "dynamic_lookup", f"-Wl,-rpath,{p_lib_dir}"])
+            if _try_compile_and_link(cxx, sh_code, flags):
+                return True, p_inc, p_lib_dir, [f":{p_lib_file}", "z", "m", "pthread"]
+    except Exception:
+        pass
     return False, None, None, []
 
 
@@ -113,6 +149,15 @@ class SolvusBuildExt(build_ext):
         omp_ok = has_openmp(cxx)
         hts_ok, hts_inc, hts_lib, hts_libs = probe_htslib(cxx)
         print(f"[solvus build] cxx={cxx} openmp={omp_ok} htslib={hts_ok} (inc={hts_inc}, lib={hts_lib})")
+        if not hts_ok and os.environ.get("SOLVUS_ALLOW_NO_HTSLIB") != "1":
+            raise RuntimeError(
+                "SOLVUS requires htslib development headers and library (libhts) to build the C++20 "
+                "somatic SNV/indel/CNV/SV engine. Install htslib first:\n"
+                "  Debian/Ubuntu: sudo apt-get install libhts-dev\n"
+                "  macOS:         brew install htslib\n"
+                "  Conda:         conda install -c bioconda htslib\n"
+                "Refusing to silently build a degraded fallback without htslib."
+            )
 
         for ext in self.extensions:
             ext.include_dirs.append(pybind11.get_include())
@@ -132,8 +177,17 @@ class SolvusBuildExt(build_ext):
                 ext.define_macros.append(("SOLVUS_HAVE_HTSLIB", "1"))
                 ext.include_dirs.append(hts_inc)
                 ext.library_dirs.append(hts_lib)
-                ext.libraries.extend(hts_libs)
-                if sys.platform.startswith("linux"):
+                for lb in hts_libs:
+                    if lb.startswith(":"):
+                        link_args.append(os.path.join(hts_lib, lb[1:]))
+                        if "chtslib" in lb:
+                            if sys.platform.startswith("linux"):
+                                link_args.append("-Wl,--allow-shlib-undefined")
+                            elif sys.platform == "darwin":
+                                link_args.extend(["-undefined", "dynamic_lookup"])
+                    else:
+                        ext.libraries.append(lb)
+                if sys.platform.startswith("linux") or sys.platform == "darwin":
                     link_args.append(f"-Wl,-rpath,{hts_lib}")
             ext.extra_compile_args = compile_args
             ext.extra_link_args = link_args

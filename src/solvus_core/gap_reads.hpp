@@ -29,17 +29,21 @@ constexpr int64_t kTile = 200000, kMargin = 1000;  // positions looked at in one
 constexpr int kAnchor = 5;                         // aligned bases that a molecule needs on either side of a window
 constexpr int kFar = 10;                           // the same beside a long deletion, and of what was cut off beside a gap
 constexpr int kLongestPlace = 600;                 // bases of a repeat that is told as one place
+constexpr int kLongestGap = 900;                   // bases of a gap in unique sequence: what is longer does not fit a tile with its margins
 constexpr int kBeside = 10;                        // gaps and changed bases so near to a window belong to it
 constexpr int kLeastMapping = 5;                   // mapping quality of the reads that are looked at
 constexpr int kLooks = 8 * 4 * 5;  // differences from the reference nearby, bases to the end of the alignment, sureness of the mapping
+constexpr int kElsewhere = 7;
 constexpr int kQualityLevels = 34;  // three phred units each; two mates that agree add theirs up
 
 struct Molecule {
-    uint16_t text = 0, n = 1;  // which of the window's strings it shows; how many are alike in all that follows
+    uint16_t text = 0;         // which of the window's strings it shows
     uint8_t library = 0;       // tumour or normal
     uint8_t copy = 0;          // of the chromosome: one or two as the phase block numbers them, 0: not known
     uint8_t reverse = 0, votes = 0, look = 0;  // strand; how clearly its bases name the copy, 0 to 2; one of kLooks
     uint8_t second = 0;        // the second mate of its pair
+    uint8_t inside = 0;        // whether it starts among bases that stand there twice with a long gap: it may be from either copy
+    int n = 1;                 // how many independent molecules are alike, in the same units as site depth
     uint32_t quality = 0;  // where its qualities begin in the window's array: one for each base and one more on either side
 };
 struct Window {
@@ -48,6 +52,8 @@ struct Window {
     char before = 'N';                 // the base in front of it
     bool stands_out = false;
     int sort = 0, zeros = 0;           // see Sampler
+    uint8_t elsewhere = 0;             // how much is mapped here that may belong elsewhere, one of kElsewhere levels
+    bool long_gap = false;             // whether it is about a long gap
     double weight = 0;                 // places for which it stands when the model learns; 0: for none
     int64_t block = -1;                // phase block that the labels refer to
     std::vector<std::string> text;     // what molecules show, the reference first
@@ -109,10 +115,19 @@ struct Span {
 using Known = std::vector<uint64_t>;  // variants of single bases, inherited or new, in order
 inline uint64_t known_key(int chrom, int64_t at, int base) { return static_cast<uint64_t>(chrom) << 40 | static_cast<uint64_t>(at) << 2 | static_cast<uint64_t>(base); }
 
+struct Alike {  // molecules at a base of which the same is known: library, copy (0: none), how sure that is, quality in steps
+                // of five, and whether they show the changed base
+    uint16_t library : 1, copy : 2, sure : 2, quality : 3, changed : 1, n : 7;
+};
+constexpr int kQualities = 8;
+
 struct Told {  // of one tile
     std::vector<Window> window;
     std::vector<Bin> bin;
     Labels labels;
+    std::vector<std::pair<size_t, std::vector<Alike>>> base;     // of doubtful bases, by their number
+    std::array<std::array<int64_t, 2>, kQualities> at_sites{};  // bases read at inherited sites, by quality: one of the two there, or a third
+    std::array<std::array<int64_t, kWays + 1>, 2> gone{};  // long deletions, those that end like introns second, by the ways to write them
 };
 
 // Memory for the bases of reads, in blocks that every tile takes and gives back
@@ -151,7 +166,7 @@ struct Worker {  // every thread opens its own files
 class Tile {
   public:
     // asked: the intervals of the chromosome that are to be looked at, in order
-    Tile(const Span& span, const std::vector<Interval>& asked, const Known& known, Worker& w, Blocks& memory) : span_(span), chrom_(asked[0].chrom), asked_(asked), known_(known), memory_(memory) {
+    Tile(const Span& span, const std::vector<Interval>& asked, const Known& known, const Known& doubtful, Worker& w, Blocks& memory) : span_(span), chrom_(asked[0].chrom), asked_(asked), known_(known), doubtful_(doubtful), memory_(memory) {
         ref_.fetch(w.fasta.get(), chrom_, std::max<int64_t>(0, span.from - kMargin), span.to + kMargin);
         width_ = static_cast<int>(ref_.code.size());
         first_ = static_cast<int>(span.from - ref_.start);
@@ -181,6 +196,9 @@ class Tile {
         if (sampler) {
             count_copies(told);
             check_labels(told);
+            count_at_bases(told);
+            told.at_sites = at_sites_;
+            count_introns(told);
         }
     }
 
@@ -196,11 +214,12 @@ class Tile {
     };
     struct Library {
         std::vector<Read> read;
+        std::vector<int32_t> unplaced;               // at every position: reads that the aligner could as well have put elsewhere
         std::vector<Blocks::Block> block, large;     // where the bases are; of reads longer than a block
         size_t used = Blocks::kSize;                 // of the last block
         std::vector<uint32_t> cigar;
         std::vector<int32_t> odd;                    // where reads differ from the reference, read by read
-        std::vector<std::array<uint16_t, 5>> shown;  // at every position: molecules with each base, and with none
+        std::vector<std::array<int, 5>> shown;  // at every position: molecules with each base, and with none
         int depth(int g) const {
             const auto& k = shown[static_cast<size_t>(g)];
             return k[0] + k[1] + k[2] + k[3] + k[4];
@@ -209,27 +228,41 @@ class Tile {
     struct Vote {  // of a molecule at an inherited site
         uint64_t name;
         int32_t site;
-        uint8_t side, sure;  // which of the two bases; whether it was read without doubt
+        uint8_t side, sure, normal;  // which of the two bases; whether it was read without doubt; library
+        float left = 0, right = 0;  // log odds that the molecule is from the first copy here, by the sites up to this one and by those from it on
     };
     struct Seen {
         int32_t from, to, size;  // places where the gap could stand, bases added or lost
         int library;
     };
+    // A long gap that molecules share: they leave the reference at one place and go on at another, with other bases in between
+    struct Joint {
+        int from, to, gone;  // where the gap could stand and mean the same, the bases that are gone included, and how many these are
+        std::string in;      // the bases that came in, for the left-most place
+        int n[2] = {0, 0};   // reads of either library that show it
+        int first = from, last = to;  // the same as from and to, where bases that stand there twice may differ here and there
+        int size() const { return static_cast<int>(in.size()) - gone; }
+        int longest() const { return std::max(static_cast<int>(in.size()), gone); }
+        int leaves() const { return to - gone; }      // how far a read agrees with the reference that comes from the left
+        int arrives() const { return from + gone; }  // and one that comes from the right
+        int slop() const { return 2 + longest() / 25; }  // sequencers and aligners do not tell the length of a long gap more exactly
+    };
     struct Place {
-        int from, to, state, sort, zeros, gone = 0;  // gone: length of a long deletion that the place is about
+        int from, to, state, sort, zeros, joint = -1;  // joint: the long gap that the place is about
     };
     struct Shown {  // a read, or two of one molecule, over a place
         int32_t place;
         uint8_t library;
         uint64_t name;
-        int32_t read, begin, end, mate = -1, mate_begin = 0;  // begin: -1 if it shows the reference without spanning the place
+        int32_t read, begin, end, mate = -1, mate_begin = 0;  // begin: at a long gap below zero, see tells
     };
 
     Span span_;
     std::string chrom_;
     const std::vector<Interval>& asked_;
-    const Known& known_;
+    const Known &known_, &doubtful_;
     Blocks& memory_;
+    decltype(Told::at_sites) at_sites_{};
     Reference ref_;
     int width_ = 0, first_ = 0, last_ = 0;
     std::vector<std::pair<int, int>> lit_;  // the parts of the tile that reads or intervals reach, and some more on either side
@@ -237,10 +270,14 @@ class Tile {
     std::vector<int32_t> site_;        // inherited sites: where the normal shows two bases
     std::vector<int8_t> site_base_;    // the one that is not the reference's
     std::vector<int> block_;           // of every site: phase block, -1: none
-    std::vector<uint8_t> phase_;       // whether the reference's base is on the second copy
+    std::vector<uint8_t> phase_;       // whether the reference's base is on the first copy
+    std::vector<std::array<float, 2>> says_;  // by the base shown: log odds that the molecule is from the first copy
+    static constexpr int kRounds = 5;
+    double change_ = 1e-7;  // chance that a molecule's copy changes over, for every base
     int blocks_ = 0;
     std::vector<Vote> vote_;
-    std::vector<Seen> seen_, long_;  // gaps; long deletions
+    std::vector<Seen> seen_;
+    std::vector<Joint> joint_;
     std::vector<Place> place_;
 
     int code(int g) const { return ref_.code[static_cast<size_t>(g)]; }
@@ -255,6 +292,7 @@ class Tile {
     static bool aligned(int op) { return op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF; }
     static int base_of(uint8_t x) { return x & 7; }
     static int quality_of(uint8_t x) { return x >> 3 << 1; }
+    static size_t step_of(int quality) { return static_cast<size_t>(std::min(quality / 5, kQualities - 1)); }
     static constexpr uint8_t kSeen = 10 / 2 << 3, kSure = 30 / 2 << 3;  // bases of quality 10 and 30 at the least are not under these
 
     // The aligner's word, but no more than twice the score by which the second best place falls short, and little if the
@@ -266,7 +304,7 @@ class Tile {
         const uint8_t *as = bam_aux_get(b, "AS"), *xs = bam_aux_get(b, "XS");
         if (as && xs) q = static_cast<int>(std::min<int64_t>(q, 2 * std::max<int64_t>(0, bam_aux2i(as) - bam_aux2i(xs))));
         const uint16_t f = b->core.flag;
-        const bool strange = (f & BAM_FMUNMAP) || b->core.mtid != b->core.tid || !(f & BAM_FREVERSE) == !(f & BAM_FMREVERSE) || std::llabs(static_cast<long long>(b->core.isize)) > 2000;
+        const bool strange = (f & BAM_FMUNMAP) || (b->core.mtid >= 0 && (b->core.mtid != b->core.tid || !(f & BAM_FREVERSE) == !(f & BAM_FMREVERSE) || std::llabs(static_cast<long long>(b->core.isize)) > 2000));
         if ((f & BAM_FPAIRED) && !(f & BAM_FPROPER_PAIR) && strange) q = std::min(q, 14);
         return q;
     }
@@ -284,6 +322,7 @@ class Tile {
     void load(Worker& w, int l) {
         Alignments& file = w.file[l];
         Library& L = lib_[l];
+        L.unplaced.assign(static_cast<size_t>(width_) + 1, 0);
         const int tid = bam_name2id(file.header.get(), chrom_.c_str());
         if (tid < 0) return;
         Handle<hts_itr_t> it(sam_itr_queryi(file.index.get(), tid, ref_.start, ref_.end()));
@@ -294,7 +333,12 @@ class Tile {
             const uint16_t flag = b->core.flag;
             if (flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY)) continue;
             if (next_asked(b->core.pos - kMargin) >= bam_endpos(b) + kMargin) continue;  // reads between the intervals tell nothing
-            if (b->core.qual < kLeastMapping || b->core.l_qseq <= 0 || *bam_get_qual(b) == 0xff) continue;  // without qualities a read does not say how sure it is
+            if (b->core.qual < kLeastMapping) {
+                ++L.unplaced[static_cast<size_t>(std::clamp<int64_t>(b->core.pos - ref_.start, 0, width_))];
+                --L.unplaced[static_cast<size_t>(std::clamp<int64_t>(bam_endpos(b) - ref_.start, 0, width_))];
+                continue;
+            }
+            if (b->core.l_qseq <= 0 || *bam_get_qual(b) == 0xff) continue;  // without qualities a read does not say how sure it is
             Read q{};
             q.cigar = static_cast<uint32_t>(L.cigar.size());
             int p = static_cast<int>(b->core.pos - ref_.start), at = 0, first = -1;  // position in the tile and in the read; first base that is kept
@@ -323,7 +367,7 @@ class Tile {
             q.middle = static_cast<int32_t>((b->core.pos + bam_endpos(b)) / 2 - ref_.start);
             uint64_t h = 1469598103934665603ULL;
             for (const char* c = bam_get_qname(b); *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 1099511628211ULL;
-            q.name = h ^ h >> 29;
+            q.name = ((h ^ h >> 29) << 1) | static_cast<uint64_t>(l);
             q.insert = static_cast<int32_t>(std::clamp<int64_t>(flag & BAM_FPROPER_PAIR ? b->core.isize : 0, -1000000, 1000000));
             q.flag = flag;
             q.mapping = static_cast<uint8_t>(std::min(255, sureness(b)));
@@ -338,6 +382,7 @@ class Tile {
             L.read.push_back(q);
         }
         if (r < -1) throw std::runtime_error("cannot read alignments of " + chrom_);
+        std::partial_sum(L.unplaced.begin(), L.unplaced.end(), L.unplaced.begin());
     }
 
     // op, position in the tile and in the read, length
@@ -354,80 +399,308 @@ class Tile {
         }
     }
 
-    // A read that ends soon behind a long gap is cut off there by the aligner. What was cut off fits the reference again:
-    // some bases further on, if these are deleted, or only behind some of its own, if these are inserted. Where two reads or
-    // more are cut off at one place, and one of them fits with one gap a thousand times better than chance, however many ways
-    // were tried, and than with any other or none, it is laid out with that gap
+    // a gap in unique sequence, or a copy beside its original, is no change of a repeat: molecules need not reach from one side of
+    // it to the other to tell it, for they show where they leave or come back
+    static bool is_long(int n, int from, int to) { return n > 50 && to - from < 2 * n; }
+
+    // from `at` on so many bases are gone and others came in: written with as few as possible, and as far to the left
+    Joint joint_of(int at, int gone, std::string in) const {
+        const auto letter = [&](int g) { return ref_.text[static_cast<size_t>(g)]; };
+        size_t skip = 0;
+        while (gone > 0 && skip < in.size() && in[skip] == letter(at)) ++at, --gone, ++skip;
+        in.erase(0, skip);
+        while (gone > 0 && !in.empty() && in.back() == letter(at + gone - 1)) --gone, in.pop_back();
+        if (gone && !in.empty()) return {at, at + gone, gone, std::move(in)};
+        std::vector<uint8_t> base(in.size());
+        for (size_t k = 0; k < in.size(); ++k) base[k] = static_cast<uint8_t>(code_of(in[k]));
+        const int n = gone + static_cast<int>(in.size());
+        if (!n) return {at, at, 0, ""};
+        const auto [from, to] = slide(gone > 0, at, n, base.data());
+        std::string first;
+        for (int g = from; g < at && first.size() < in.size(); ++g) first += letter(g);
+        for (size_t k = 0; first.size() < in.size(); ++k) first += in[k];
+        return {from, to, gone, std::move(first)};
+    }
+    static int code_of(char c) { return c == 'A' ? 0 : c == 'C' ? 1 : c == 'G' ? 2 : c == 'T' ? 3 : 4; }
+
+    void add_joint(const Joint& x, int library, int reads) {
+        if (x.from <= 0 || x.to >= width_) return;
+        auto y = std::find_if(joint_.begin(), joint_.end(), [&](const Joint& j) { return j.from == x.from && j.to == x.to && j.gone == x.gone && j.in == x.in; });
+        if (y == joint_.end()) {
+            y = joint_.insert(y, x);
+            y->n[0] = y->n[1] = 0;
+        }
+        y->n[library] += reads;
+    }
+
+    struct Cut {  // a read that the aligner cut off
+        int at, behind, library;
+        size_t read;
+        const uint8_t* near;  // the first base that was cut off
+        int all;              // how many were
+        bool told = false;    // whether a gap explains them
+    };
+    struct Base {  // of several reads that are cut off at one place and alike
+        int base;
+        float odds[2];  // against chance, if another base stands where it should come from, and if the same does
+    };
+    struct End {  // what follows where they are cut off
+        int at, behind;
+        std::vector<Base> says;
+        std::vector<Cut*> of;
+    };
+
+    // A read that ends soon behind a gap is cut off there by the aligner. What was cut off fits the reference again: some bases
+    // further on, if these are deleted; some bases back, if these stand there twice; right there, but only behind some bases of
+    // its own, if these are inserted; or any of these behind other bases. Reads that are cut off at one place and show the same
+    // bases there are read as one: all that they show has to fit, for bases from elsewhere may agree with the reference for a
+    // while. Where two or more do, and one gap makes that a thousand times likelier than chance, however many were tried, and
+    // than any other or none, they have that gap. What comes in may be longer than a read: then what follows from the left and
+    // what goes before on the right are joined where they overlap. A read that is alone where it was cut off has a gap that
+    // others have shown if that explains what follows there
     void lay_out_again() {
-        constexpr int kFarthest = 50;
-        struct Cut {
-            int at, behind, library;
-            size_t read;
-        };
         std::vector<Cut> cut;
-        const auto clip = [&](const Library& L, const Read& r, bool behind) {
-            const uint32_t c = L.cigar[r.cigar + (behind ? r.n_cigar - 1 : 0)];
-            return r.n_cigar > 1 && bam_cigar_op(c) == BAM_CSOFT_CLIP ? static_cast<int>(bam_cigar_oplen(c)) : 0;
-        };
         for (int l = 0; l < 2; ++l)
             for (size_t i = 0; i < lib_[l].read.size(); ++i)
-                for (int behind = 0; behind < 2; ++behind)
-                    if (const Read& r = lib_[l].read[i]; clip(lib_[l], r, behind) >= kFar) cut.push_back({behind ? r.to : r.from, behind, l, i});
-        std::sort(cut.begin(), cut.end(), [](const Cut& a, const Cut& b) { return std::tie(a.at, a.library, a.read, a.behind) < std::tie(b.at, b.library, b.read, b.behind); });
-        std::vector<std::array<float, 2>> odds;  // of every base cut off, nearest first: if it is not the reference's, and if it is
-        for (size_t i = 0, j; i < cut.size(); i = j) {
-            for (j = i; j < cut.size() && cut[j].at == cut[i].at;) ++j;
-            if (j - i < 2) continue;
-            for (size_t k = i; k < j; ++k) {
-                Library& L = lib_[cut[k].library];
-                Read& r = L.read[cut[k].read];
-                const bool behind = cut[k].behind;
-                const int all = clip(L, r, behind), n = std::min(all, 2 * kFarthest), p = cut[k].at, way = behind ? 1 : -1;
-                const uint8_t* near = r.shown + (behind ? r.length - all : all - 1);
-                odds.resize(static_cast<size_t>(n));
-                for (int d = 0; d < n; ++d) {
-                    const double e = std::clamp(std::pow(10., -.1 * quality_of(near[way * d])), 1e-3, .7);
-                    odds[static_cast<size_t>(d)] = {static_cast<float>(std::log(4 * e / 3)), static_cast<float>(std::log(4 * (1 - e)))};
+                for (int behind = 0; behind < 2; ++behind) {
+                    const Read& r = lib_[l].read[i];
+                    if (const int all = cut_off(lib_[l], r, behind); all >= kFar) cut.push_back({behind ? r.to : r.from, behind, l, i, r.shown + (behind ? r.length - all : all - 1), all});
                 }
-                const auto fit = [&](int deleted) {  // the best score of the bases next to the gap, and how many they are; inserted ones if negative
-                    float sum = 0;
-                    std::pair<float, int> best{0.f, 0};
-                    for (int d = std::max(0, -deleted), g = behind ? p + std::max(0, deleted) : p - 1 - std::max(0, deleted); d < n && g >= 0 && g < width_ && sum > best.first - 12; ++d, g += way) {
-                        const int b = base_of(near[way * d]);
-                        if (b < 4 && code(g) >= 0) sum += odds[static_cast<size_t>(d)][b == code(g)];
-                        if (sum > best.first) best = {sum, d + 1 + std::min(0, deleted)};
-                    }
-                    return best;
-                };
-                std::pair<float, int> best{0.f, 0};
-                float second = fit(0).first;
-                int gap = 0, tried = 0;
-                for (int size = 1; size <= kFarthest; ++size)
-                    for (const int d : {size, -size}) {
-                        if (-d > n - kFar) continue;
-                        ++tried;
-                        const auto x = fit(d);
-                        second = std::max(second, std::min(best.first, x.first));
-                        if (x.first > best.first) {
-                            best = x;
-                            gap = d;
-                        }
-                    }
-                if (!gap || best.second < kFar || best.first < std::log(1000.) + std::max(static_cast<double>(second), std::log(tried))) continue;
-                if (best.second > std::abs(gap) + kFar) continue;  // with so many bases behind it the aligner would have found the gap itself, if there were one
-                const int inserted = std::max(0, -gap), rest = all - inserted - best.second;
-                std::vector<uint32_t> ops(L.cigar.begin() + r.cigar, L.cigar.begin() + r.cigar + r.n_cigar);
-                if (behind) std::reverse(ops.begin(), ops.end());
-                ops[0] = gap > 0 ? bam_cigar_gen(static_cast<uint32_t>(gap), BAM_CDEL) : bam_cigar_gen(static_cast<uint32_t>(inserted), BAM_CINS);
-                ops.insert(ops.begin(), bam_cigar_gen(static_cast<uint32_t>(best.second), BAM_CMATCH));
-                if (rest) ops.insert(ops.begin(), bam_cigar_gen(static_cast<uint32_t>(rest), BAM_CSOFT_CLIP));
-                if (behind) std::reverse(ops.begin(), ops.end());
-                r.cigar = static_cast<uint32_t>(L.cigar.size());
-                r.n_cigar = static_cast<uint32_t>(ops.size());
-                L.cigar.insert(L.cigar.end(), ops.begin(), ops.end());
-                (behind ? r.to : r.from) += way * (std::max(0, gap) + best.second);
+        std::sort(cut.begin(), cut.end(), [](const Cut& a, const Cut& b) { return std::tie(a.at, a.behind) < std::tie(b.at, b.behind); });
+        std::vector<End> open;
+        std::vector<Joint> found;  // gaps that are no long ones
+        for (size_t i = 0, j; i < cut.size(); i = j) {
+            for (j = i; j < cut.size() && cut[j].at == cut[i].at && cut[j].behind == cut[i].behind;) ++j;
+            if (j - i < 2) continue;
+            for (End& e : ends_of(cut.begin() + static_cast<ptrdiff_t>(i), cut.begin() + static_cast<ptrdiff_t>(j)))
+                if (!explain(e, found)) open.push_back(std::move(e));
+        }
+        for (Cut& c : cut)
+            for (const Joint& x : found) {
+                if (c.told) break;
+                if (c.at < (c.behind ? x.from : x.from + x.gone) || c.at > (c.behind ? x.to - x.gone : x.to)) continue;
+                if (const Fits f = fits(c, x); f.with >= std::log(1000.) + std::max(0., f.without)) lay_out(c, x.gone, static_cast<int>(x.in.size()), c.all);
+            }
+        for (const End& a : open)
+            if (a.behind)
+                for (const End& b : open)
+                    if (!b.behind && std::abs(a.at - b.at) <= 50) join(a, b);
+    }
+    static int cut_off(const Library& L, const Read& r, bool behind) {
+        const uint32_t c = L.cigar[r.cigar + (behind ? r.n_cigar - 1 : 0)];
+        return r.n_cigar > 1 && bam_cigar_op(c) == BAM_CSOFT_CLIP && !beyond_its_molecule(r, behind) ? static_cast<int>(bam_cigar_oplen(c)) : 0;
+    }
+    // What a read shows behind the far end of its own pair is not from the molecule: it is the adapter
+    static bool beyond_its_molecule(const Read& r, bool behind) {
+        return behind ? !r.reverse() && r.insert > 0 && r.to >= r.from + r.insert - 3 : r.reverse() && r.insert < 0 && r.from <= r.to + r.insert + 3;
+    }
+
+    // Reads that are cut off at one place, those together that show the same bases there
+    template <class I>
+    static std::vector<End> ends_of(I first, I last) {
+        const int way = first->behind ? 1 : -1;
+        std::sort(first, last, [&](const Cut& a, const Cut& b) {  // longer ones first, then by what they show
+            if (a.all != b.all) return a.all > b.all;
+            for (int d = 0; d < a.all; ++d)
+                if (a.near[way * d] != b.near[way * d]) return a.near[way * d] < b.near[way * d];
+            return a.library < b.library;
+        });
+        struct Alike {
+            std::vector<std::array<int, 4>> weight;  // of each base, nearest first
+            std::vector<Cut*> of;
+        };
+        std::vector<Alike> alike;
+        for (I c = first; c != last; ++c) {
+            const int n = std::min(c->all, 2 * kLongestGap);
+            auto a = std::find_if(alike.begin(), alike.end(), [&](const Alike& x) {
+                int64_t yes = 0, all = 0;
+                for (int d = 0; d < n; ++d) {
+                    const int b = base_of(c->near[way * d]), q = quality_of(c->near[way * d]) + 1;
+                    if (b > 3) continue;
+                    const auto& w = x.weight[static_cast<size_t>(d)];
+                    yes += w[static_cast<size_t>(b)] == *std::max_element(w.begin(), w.end()) ? q : 0;
+                    all += q;
+                }
+                return 10 * yes >= 9 * all;
+            });
+            if (a == alike.end()) {
+                if (alike.size() == 32) continue;
+                alike.push_back({std::vector<std::array<int, 4>>(static_cast<size_t>(n)), {}});
+                a = alike.end() - 1;
+            }
+            for (int d = 0; d < n; ++d)
+                if (const int b = base_of(c->near[way * d]); b < 4) a->weight[static_cast<size_t>(d)][static_cast<size_t>(b)] += quality_of(c->near[way * d]) + 1;
+            a->of.push_back(&*c);
+        }
+        std::vector<End> out;
+        for (Alike& a : alike) {
+            if (a.of.size() < 2) continue;
+            End e{first->at, first->behind, {}, std::move(a.of)};
+            for (const auto& w : a.weight) {
+                const auto most = std::max_element(w.begin(), w.end());
+                const double wrong = std::clamp(std::pow(10., -.1 * (2 * *most - std::accumulate(w.begin(), w.end(), 0))), 1e-3, .7);
+                e.says.push_back({static_cast<int>(most - w.begin()), {static_cast<float>(std::log(4 * wrong / 3)), static_cast<float>(std::log(4 * (1 - wrong)))}});
+            }
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    // Whether one gap explains all that follows at an end. Along every diagonal of what follows against the reference: from
+    // which base on they agree, and how much better than by chance
+    bool explain(const End& e, std::vector<Joint>& found) {
+        const float kThousand = static_cast<float>(std::log(1000.));
+        const int n = static_cast<int>(e.says.size()), p = e.at, kMost = std::max(kLongestGap, n - kFar);
+        struct Fit {
+            float gain = -1e9f;
+            int diagonal = 0, own = 0, end = 0;  // the bases from `own` to `end` agree
+        } best, second;
+        const float shifted = static_cast<float>(std::log(3. * 2 * kLongestGap)), after = static_cast<float>(std::log(static_cast<double>(n)));  // how many gaps were tried
+        for (int diagonal = -kMost; diagonal <= kLongestGap; ++diagonal) {
+            Fit here;
+            const auto take = [&](float sum, int own, int end) {
+                const int moved = own + diagonal;  // bases that are gone, or that stand there twice
+                if (std::abs(moved) > kLongestGap || end - own < kFar) return;
+                const float price = !diagonal && !own ? 0 : !moved ? std::log(3.f) + after : own ? shifted + after : shifted;
+                sum -= price + (end < n ? kThousand : 0);  // something else follows: that is rare, too
+                if (sum > here.gain) here = {sum, diagonal, own, end};
+            };
+            const int g0 = e.behind ? p + diagonal : p - 1 - diagonal, way = e.behind ? 1 : -1;
+            float free = 0, whole = 0, back = 0, best_free = 0, best_whole = 0, best_back = 0;
+            int from = 0, best_from = 0, end_free = 0, end_whole = 0, end_back = 0;
+            const int enters = std::max(0, e.behind ? -g0 : g0 - width_ + 1), stops = std::min(n, e.behind ? width_ - g0 : g0 + 1);  // the bases that lie within the tile
+            for (int d = enters; d < stops; ++d) {
+                const int c = code(g0 + way * d);
+                const Base& x = e.says[static_cast<size_t>(d)];
+                const float gain = c >= 0 ? x.odds[x.base == c] : 0;
+                if (free <= 0) {
+                    free = 0;
+                    from = d;
+                }
+                free += gain;
+                whole += gain;
+                if (free > best_free) best_free = free, best_from = from, end_free = d + 1;
+                if (whole > best_whole) best_whole = whole, end_whole = d + 1;
+                if (d >= -diagonal && diagonal < 0) {
+                    back += gain;
+                    if (back > best_back) best_back = back, end_back = d + 1;
+                }
+            }
+            if (stops > enters) {
+                take(best_free, best_from, end_free);
+                take(free, from, stops);
+            }
+            if (!enters && stops > 0) {
+                take(best_whole, 0, end_whole);
+                take(whole, 0, stops);
+            }
+            if (diagonal < 0 && enters <= -diagonal && stops > -diagonal) {
+                take(best_back, -diagonal, end_back);
+                take(back, -diagonal, stops);
+            }
+            if (here.gain > best.gain) std::swap(here, best);
+            if (here.gain > second.gain) second = here;
+        }
+        if (!best.diagonal || best.gain < kThousand + std::max(0.f, second.gain)) return false;
+        const int moved = best.own + best.diagonal, gone = std::max(0, moved), twice = std::max(0, -moved);
+        std::string own, in;
+        for (int d = 0; d < best.own; ++d) own += "ACGT"[e.says[static_cast<size_t>(d)].base];
+        if (e.behind) {
+            in = own + ref_.text.substr(static_cast<size_t>(p - twice), static_cast<size_t>(twice));
+        } else {
+            std::reverse(own.begin(), own.end());
+            in = ref_.text.substr(static_cast<size_t>(p), static_cast<size_t>(twice)) + own;
+        }
+        const Joint x = joint_of(e.behind ? p : p - gone, gone, in);
+        if (is_long(x.longest(), x.from, x.to)) {
+            for (Cut* c : e.of) {
+                add_joint(x, c->library, 1);
+                c->told = true;
+            }
+            return true;
+        }
+        found.push_back(x);
+        for (Cut* c : e.of) lay_out(*c, gone, static_cast<int>(in.size()), best.end);
+        return true;
+    }
+
+    // what was cut off, laid out behind so many bases that are gone and behind its own first ones, which came in; the rest of
+    // it, from `end` on, stays cut off
+    void lay_out(Cut& c, int gone, int added, int end) {
+        const int fits = std::min(c.all, end) - added, rest = c.all - added - fits;
+        if (fits < kFar || fits > gone + added + kFar) return;  // with so many bases behind it the aligner would have found the gap itself, if there were one
+        c.told = true;
+        Library& L = lib_[c.library];
+        Read& r = L.read[c.read];
+        std::vector<uint32_t> ops(L.cigar.begin() + r.cigar, L.cigar.begin() + r.cigar + r.n_cigar);
+        if (c.behind) std::reverse(ops.begin(), ops.end());
+        ops.erase(ops.begin());
+        if (added) ops.insert(ops.begin(), bam_cigar_gen(static_cast<uint32_t>(added), BAM_CINS));
+        if (gone) ops.insert(ops.begin(), bam_cigar_gen(static_cast<uint32_t>(gone), BAM_CDEL));
+        ops.insert(ops.begin(), bam_cigar_gen(static_cast<uint32_t>(fits), BAM_CMATCH));
+        if (rest) ops.insert(ops.begin(), bam_cigar_gen(static_cast<uint32_t>(rest), BAM_CSOFT_CLIP));
+        if (c.behind) std::reverse(ops.begin(), ops.end());
+        r.cigar = static_cast<uint32_t>(L.cigar.size());
+        r.n_cigar = static_cast<uint32_t>(ops.size());
+        L.cigar.insert(L.cigar.end(), ops.begin(), ops.end());
+        (c.behind ? r.to : r.from) += (c.behind ? 1 : -1) * (gone + fits);
+    }
+
+    // How much better than chance what was cut off fits a molecule with the gap, and one without it
+    struct Fits {
+        double with = 0, without = 0;
+    };
+    Fits fits(const Cut& c, const Joint& x) const {
+        Fits f;
+        const int added = static_cast<int>(x.in.size());
+        // the base that a molecule with the gap has so far behind the place where this one is cut off, and that of the reference
+        const auto with = [&](int d) {
+            const int g = c.behind ? c.at + d : c.at - 1 - d + added - x.gone;  // counted from the side before the gap
+            return g < 0 ? -1 : g < x.from ? code(g) : g < x.from + added ? code_of(x.in[static_cast<size_t>(g - x.from)]) : g - added + x.gone < width_ ? code(g - added + x.gone) : -1;
+        };
+        const auto without = [&](int d) {
+            const int g = c.behind ? c.at + d : c.at - 1 - d;
+            return g >= 0 && g < width_ ? code(g) : -1;
+        };
+        for (int d = 0; d < std::min(c.all, 2 * kLongestGap); ++d) {
+            const uint8_t y = c.near[c.behind ? d : -d];
+            const int b = base_of(y), a = with(d), o = without(d);
+            if (b > 3) continue;
+            const double e = std::clamp(std::pow(10., -.1 * quality_of(y)), 1e-3, .7), right = std::log(4 * (1 - e)), wrong = std::log(4 * e / 3);
+            if (a >= 0 && a < 4) f.with += a == b ? right : wrong;
+            if (o >= 0) f.without += o == b ? right : wrong;
+        }
+        return f;
+    }
+
+    // Two ends at one place that nothing explains: bases came in that no read holds as a whole, if what follows from the left
+    // overlaps what goes before on the right
+    void join(const End& a, const End& b) {
+        const int n = static_cast<int>(a.says.size()), m = static_cast<int>(b.says.size());
+        float best = 0, second = 0;
+        int overlap = 0;
+        for (int o = kFar; o <= std::min(n, m); ++o) {
+            float sum = 0;
+            for (int k = 0; k < o; ++k) {
+                const Base &x = a.says[static_cast<size_t>(n - o + k)], &y = b.says[static_cast<size_t>(m - 1 - k)];
+                sum += x.base == y.base ? std::min(x.odds[1], y.odds[1]) : std::max(x.odds[0], y.odds[0]);
+            }
+            if (sum > best) {
+                second = best;
+                best = sum;
+                overlap = o;
+            } else {
+                second = std::max(second, sum);
             }
         }
+        if (!overlap || best - std::log(static_cast<float>(std::min(n, m))) < std::log(1000.f) + second) return;
+        std::string in = a.at > b.at ? ref_.text.substr(static_cast<size_t>(b.at), static_cast<size_t>(a.at - b.at)) : "";
+        for (const Base& x : a.says) in += "ACGT"[x.base];
+        for (int k = m - 1 - overlap; k >= 0; --k) in += "ACGT"[b.says[static_cast<size_t>(k)].base];
+        const Joint x = joint_of(std::min(a.at, b.at), std::max(0, b.at - a.at), in);
+        if (static_cast<int>(x.in.size()) > kLongestGap || !is_long(x.longest(), x.from, x.to)) return;
+        for (const End* e : {&a, &b})
+            for (const Cut* c : e->of) add_joint(x, c->library, 1);
     }
 
     void find_lit() {
@@ -495,8 +768,7 @@ class Tile {
                     // bases that the aligner cut off count as laid out along the reference: a tail that belongs elsewhere
                     // differs there. Not so where the fragment ends: what follows is the adapter
                     const bool before = q == 0;
-                    const bool adapter = before ? r.reverse() && r.insert < 0 && r.from <= r.to + r.insert + 3 : !r.reverse() && r.insert > 0 && r.to >= r.from + r.insert - 3;
-                    if (adapter) return;
+                    if (beyond_its_molecule(r, !before)) return;
                     const int m = std::min(n, 64);
                     for (int j = before ? n - m : 0; j < (before ? n : m); ++j) {
                         const int g = before ? p - n + j : p + j;
@@ -512,7 +784,7 @@ class Tile {
             int all = 0;
             for (int g = a; g < b; ++g) {
                 all += cover[static_cast<size_t>(g)];
-                if (code(g) >= 0) L.shown[static_cast<size_t>(g)][static_cast<size_t>(code(g))] = static_cast<uint16_t>(L.shown[static_cast<size_t>(g)][static_cast<size_t>(code(g))] + all);
+                if (code(g) >= 0) L.shown[static_cast<size_t>(g)][static_cast<size_t>(code(g))] += all;
             }
         });
     }
@@ -520,18 +792,18 @@ class Tile {
     // A change that a tenth of a library's molecules show, three at the least, is an allele, and an inherited one if the
     // normal shows it at all. It says nothing against the molecules that carry it; nor does a known variant
     void forget_what_is_inherited() {
-        std::vector<std::array<uint16_t, 2>> gaps(static_cast<size_t>(width_) + 1, {0, 0});
+        std::vector<std::array<int, 2>> gaps(static_cast<size_t>(width_) + 1, {0, 0});
         for (size_t l = 0; l < 2; ++l)
             for (const Read& r : lib_[l].read)
                 walk(lib_[l], r, [&](int op, int p, int, int) {
-                    if ((op == BAM_CINS || op == BAM_CDEL) && p >= 0 && p <= width_ && gaps[static_cast<size_t>(p)][l] < 65535) ++gaps[static_cast<size_t>(p)][l];
+                    if ((op == BAM_CINS || op == BAM_CDEL) && p >= 0 && p <= width_) ++gaps[static_cast<size_t>(p)][l];
                 });
         std::vector<char> allele(static_cast<size_t>(width_) + 1, 0);
         each_lit(0, width_, [&](int from, int to) {
             for (int g = from; g < to; ++g) {
                 const auto at = static_cast<size_t>(g);
                 const int depth[2] = {lib_[0].depth(g), lib_[1].depth(g)};
-                const auto inherited = [&](int t, int n) { return n && ((t >= 3 && 10 * t >= depth[0]) || (n >= 3 && 10 * n >= depth[1])); };
+                const auto inherited = [&](int t, int n) { return n && ((t >= 3 && 10LL * t >= depth[0]) || (n >= 3 && 10LL * n >= depth[1])); };
                 bool yes = inherited(gaps[at][0], gaps[at][1]);
                 for (int b = 0; b < 4; ++b) yes |= b != code(g) && inherited(lib_[0].shown[at][static_cast<size_t>(b)], lib_[1].shown[at][static_cast<size_t>(b)]);
                 allele[at] = yes;
@@ -561,20 +833,28 @@ class Tile {
     // What sets apart a molecule that may be misplaced here: its differences for every 1,024 bases around [a, b), how
     // close the end of its alignment is, and how sure its mapping
     static uint8_t look_of(const Library& L, const Read& r, int a, int b) {
+        return look_of(L, r, a, b, r.from - r.cut_before, r.to + r.cut_after, std::min(a - r.from, r.to - 1 - b));
+    }
+    static uint8_t look_of(const Library& L, const Read& r, int a, int b, int first, int last, int end) {
         const auto from = L.odd.begin() + r.odd, to = from + r.n_odd;
         const auto between = [&](int x, int y) { return y > x ? static_cast<int>(std::lower_bound(from, to, y) - std::lower_bound(from, to, x)) : 0; };
-        const int x = std::max(r.from - r.cut_before, a - 512), y = std::min(r.to + r.cut_after, b + 512);
-        const double n = 1024.0 * (between(x, a) + between(b + 1, y)) / std::max(64, (a - x) + (y - b));
+        const int x = std::max(first, a - 512), y = std::min(last, b + 512);
+        const double n = 1024.0 * (between(x, a) + between(b + 1, y)) / std::max(64, std::max(0, a - x) + std::max(0, y - b));
         int level = 0;  // none, up to 1, 2, 4, ...
         while (level < 7 && n > (level ? std::ldexp(.5, level) * 1.5 : 0.0)) ++level;
-        const int end = std::min(a - r.from, r.to - 1 - b);
         return static_cast<uint8_t>(level + 8 * ((end < 4 ? 3 : end < 8 ? 2 : end < 16 ? 1 : 0) + 4 * (r.mapping >= 50 ? 0 : r.mapping >= 30 ? 1 : r.mapping >= 15 ? 2 : r.mapping ? 3 : 4)));
+    }
+    // At a long gap a molecule that shows it goes on or is cut off there because of it: neither the gap nor what was cut off are
+    // differences, and the alignment does not end there by chance
+    static uint8_t look_at(const Library& L, const Read& r, const Joint& j, bool shows) {
+        const bool leaves = shows && std::abs(r.to - j.leaves()) <= kFar, arrives = shows && std::abs(r.from - j.arrives()) <= kFar;
+        return look_of(L, r, j.from - 1, std::max(j.from, j.to), arrives ? r.from : r.from - r.cut_before, leaves ? r.to : r.to + r.cut_after, kFar + kAnchor + 1);
     }
 
     // Where the normal shows two bases, and which of them belong together: molecules that show several such sites link them
     void phase() {
         const Library& N = lib_[1];
-        std::vector<uint16_t> gaps(static_cast<size_t>(width_), 0);
+        std::vector<int> gaps(static_cast<size_t>(width_), 0);
         for (const Read& r : N.read)
             walk(N, r, [&](int op, int p, int, int) {
                 if ((op == BAM_CINS || op == BAM_CDEL) && p > 0 && p <= width_) ++gaps[static_cast<size_t>(p) - 1];
@@ -592,7 +872,7 @@ class Tile {
                     }
                 }
                 const int same = k[static_cast<size_t>(code(g))];
-                if (n >= 6 && m >= 3 && same >= 3 && 4 * m >= n && 4 * m <= 3 * n && 10 * (same + m) >= 9 * n && 5 * k[4] <= n && 5 * gaps[static_cast<size_t>(g)] <= n) {
+                if (n >= 6 && m >= 3 && same >= 3 && 4LL * m >= n && 4LL * m <= 3LL * n && 10LL * (same + m) >= 9LL * n && 5LL * k[4] <= n && 5LL * gaps[static_cast<size_t>(g)] <= n) {
                     site_.push_back(g);
                     site_base_.push_back(static_cast<int8_t>(other));
                 }
@@ -611,10 +891,11 @@ class Tile {
                     for (; it != site_.end() && *it < p + n; ++it) {
                         const uint8_t x = r.shown[q + *it - p];
                         const int b = base_of(x), s = static_cast<int>(it - site_.begin());
-                        if (x < kSeen) continue;
                         const uint8_t sure = x >= kSure, side = b != code(*it);
-                        if (side && b != site_base_[static_cast<size_t>(s)]) continue;
-                        vote_.push_back({r.name, s, side, sure});
+                        const bool third = side && b != site_base_[static_cast<size_t>(s)];
+                        if (b < 4) ++at_sites_[step_of(quality_of(x))][third];
+                        if (x < kSeen || third) continue;
+                        vote_.push_back({r.name, s, side, sure, static_cast<uint8_t>(l), 0, 0});
                         if (l) ++seen[static_cast<size_t>(s)][side];
                     }
                 });
@@ -668,31 +949,86 @@ class Tile {
                 block_[i] = blocks_++;  // too few molecules reach back
             }
         }
+        weigh_sites();
     }
+
+    // What a base at a site says about the copy that its molecule is from. All sites of the molecule together give the odds, and
+    // with them is counted how often either copy shows either base here: a place where sequencers err is no inherited site and
+    // says nothing. Along a molecule the copy may change over, since a tumour's chromosome has, or the block is wrong: how
+    // often, is counted, too
+    void weigh_sites() {
+        const auto expected = [&](size_t s, size_t copy, size_t side) { return ((side ^ static_cast<size_t>(phase_[s])) == 1) == (copy == 0) ? .95 : .05; };
+        says_.resize(site_.size());
+        for (size_t s = 0; s < site_.size(); ++s)
+            for (size_t x = 0; x < 2; ++x) says_[s][x] = static_cast<float>(std::log(expected(s, 0, x) / expected(s, 1, x)));
+        std::vector<std::array<std::array<double, 2>, 2>> shown;  // by copy and base
+        std::vector<std::array<double, 2>> tumour(site_.size(), {1, 1});  // its molecules of either copy: it may have lost one
+        for (int round = 0;; ++round) {
+            for (Vote& v : vote_) v.left = v.right = says_[static_cast<size_t>(v.site)][v.side];
+            shown.assign(site_.size(), {});
+            const auto had = tumour;
+            tumour.assign(site_.size(), {1, 1});
+            double changes = 1, length = 1e7;
+            for (size_t i = 0, j; i < vote_.size(); i = j) {
+                for (j = i; j < vote_.size() && vote_[j].name == vote_[i].name;) ++j;
+                const auto same = [&](size_t a, int step) {  // the next site of the block on this side, or none
+                    size_t b = a + static_cast<size_t>(step);
+                    while (b >= i && b < j && block_[static_cast<size_t>(vote_[b].site)] != block_[static_cast<size_t>(vote_[a].site)]) b += static_cast<size_t>(step);
+                    return b >= i && b < j ? b : j;
+                };
+                for (size_t k = i; k < j; ++k)
+                    if (const size_t b = same(k, -1); b != j) vote_[k].left += carried(vote_[b].left, between(vote_[b], vote_[k]));
+                for (size_t k = j; k-- > i;)
+                    if (const size_t b = same(k, 1); b != j) vote_[k].right += carried(vote_[b].right, between(vote_[k], vote_[b]));
+                if (round == kRounds) continue;
+                for (size_t k = i; k < j; ++k) {
+                    const auto s = static_cast<size_t>(vote_[k].site);
+                    if (block_[s] < 0) continue;
+                    const double beforehand = vote_[k].normal ? 0 : std::log(had[s][0] / had[s][1]);
+                    const double first = 1 / (1 + std::exp(static_cast<double>(says_[s][vote_[k].side] - vote_[k].left - vote_[k].right) - beforehand));
+                    shown[s][0][vote_[k].side] += first;
+                    shown[s][1][vote_[k].side] += 1 - first;
+                    if (!vote_[k].normal) {
+                        tumour[s][0] += first;
+                        tumour[s][1] += 1 - first;
+                    }
+                    if (const size_t b = same(k, 1); b != j) {
+                        const double r = .5 * (1 - std::exp(-2 * change_ * between(vote_[k], vote_[b]))), t = std::tanh(.5 * static_cast<double>(vote_[k].left)) * std::tanh(.5 * static_cast<double>(vote_[b].right));
+                        changes += r * (1 - t) / ((1 - r) * (1 + t) + r * (1 - t));
+                        length += between(vote_[k], vote_[b]);
+                    }
+                }
+            }
+            if (round == kRounds) break;
+            change_ = changes / length;
+            for (size_t s = 0; s < site_.size(); ++s)
+                for (size_t x = 0; x < 2; ++x) {
+                    const auto p = [&](size_t copy) { return (shown[s][copy][x] + expected(s, copy, x)) / (shown[s][copy][0] + shown[s][copy][1] + 1); };
+                    says_[s][x] = static_cast<float>(std::log(p(0) / p(1)));
+                }
+        }
+    }
+    double between(const Vote& a, const Vote& b) const { return site_[static_cast<size_t>(b.site)] - site_[static_cast<size_t>(a.site)]; }
+    float carried(float odds, double distance) const { return static_cast<float>(2 * std::atanh(std::exp(-2 * change_ * distance) * std::tanh(.5 * static_cast<double>(odds)))); }
     std::pair<const Vote*, const Vote*> votes_of(uint64_t name) const {
-        const auto e = std::equal_range(vote_.begin(), vote_.end(), Vote{name, 0, 0, 0}, [](const Vote& a, const Vote& b) { return a.name < b.name; });
+        const auto e = std::equal_range(vote_.begin(), vote_.end(), Vote{name, 0, 0, 0, 0, 0, 0}, [](const Vote& a, const Vote& b) { return a.name < b.name; });
         return {vote_.data() + (e.first - vote_.begin()), vote_.data() + (e.second - vote_.begin())};
     }
-    // The copy of the chromosome that a molecule comes from at [a, b): the five nearest inherited sites of the block vote.
-    // The nearest, since a tumour's chromosome may change over within a molecule
+    // The copy of the chromosome that a molecule comes from at [a, b), by the inherited sites on either side; how sure
     std::pair<int, int> label(uint64_t name, int block, int a, int b) const {
         const auto [begin, end] = votes_of(name);
         const auto at = [&](const Vote* v) { return site_[static_cast<size_t>(v->site)]; };
-        const auto side = [&](const Vote* v) { return v->side ^ phase_[static_cast<size_t>(v->site)] ? 1 : -1; };
         const Vote* right = begin;
-        while (right != end && at(right) < a) ++right;
+        while (right != end && at(right) < a - 1) ++right;
         const Vote* left = right;
-        int sum = 0, n = 0;
-        while (n < 5) {
-            while (left != begin && (block_[static_cast<size_t>((left - 1)->site)] != block || at(left - 1) >= a - 1)) --left;
-            while (right != end && (block_[static_cast<size_t>(right->site)] != block || at(right) < b + 1)) ++right;
-            if (left == begin && right == end) break;
-            const bool back = right == end || (left != begin && a - at(left - 1) <= at(right) - b);
-            sum += side(back ? --left : right++);
-            ++n;
-        }
-        if (!sum || 3 * std::abs(sum) < n) return {0, 0};
-        return {sum > 0 ? 1 : 2, std::min(3, std::abs(sum)) - 1};
+        while (left != begin && block_[static_cast<size_t>((left - 1)->site)] != block) --left;
+        while (right != end && (at(right) < b + 1 || block_[static_cast<size_t>(right->site)] != block)) ++right;
+        double sum = 0;
+        if (left != begin) sum += static_cast<double>(carried((left - 1)->left, a - at(left - 1)));
+        if (right != end) sum += static_cast<double>(carried(right->right, at(right) - b));
+        const double sure = std::abs(sum);
+        if (sure < 1) return {0, 0};
+        return {sum > 0 ? 1 : 2, sure < 3 ? 0 : sure < 6 ? 1 : 2};
     }
 
     // Everywhere a gap could stand and mean the same: n reference bases gone from p on, or s come in before p
@@ -708,23 +1044,77 @@ class Tile {
         }
         return {a, b};
     }
-    // a long deletion of unique sequence is no change of a repeat, and molecules that carry it tell nothing about what is
-    // inside: it is a place of its own
-    static bool is_large(bool gone, int n, int from, int to) { return gone && n > 50 && to - from < 2 * n; }
-
     void find_gaps() {
         for (int l = 0; l < 2; ++l) {
             const Library& L = lib_[l];
             for (const Read& r : L.read)
                 walk(L, r, [&](int op, int p, int q, int n) {
-                    if ((op != BAM_CDEL && op != BAM_CINS) || n > 50) return;
+                    if (op != BAM_CDEL && op != BAM_CINS) return;
                     const bool gone = op == BAM_CDEL;
                     if (p <= 0 || p + (gone ? n : 0) >= width_) return;
                     const auto [a, b] = slide(gone, p, n, r.shown + q);
-                    (is_large(gone, n, a, b) ? long_ : seen_).push_back({a, b, gone ? -n : n, l});
+                    if (!is_long(n, a, b))
+                        seen_.push_back({a, b, gone ? -n : n, l});
+                    else if (n <= kLongestGap)
+                        add_joint(joint_of(p, gone ? n : 0, gone ? "" : letters(r, q, n)), l, 1);
                 });
         }
-        for (auto* of : {&seen_, &long_}) std::sort(of->begin(), of->end(), [](const Seen& a, const Seen& b) { return std::tie(a.from, a.to, a.size, a.library) < std::tie(b.from, b.to, b.size, b.library); });
+        std::sort(seen_.begin(), seen_.end(), [](const Seen& a, const Seen& b) { return std::tie(a.from, a.to, a.size, a.library) < std::tie(b.from, b.to, b.size, b.library); });
+        // long gaps of about one size at about one place are one, the way that most reads tell it
+        std::sort(joint_.begin(), joint_.end(), [](const Joint& a, const Joint& b) { return std::make_tuple(-a.n[0] - a.n[1], a.longest(), a.from, a.gone, std::string_view(a.in)) < std::make_tuple(-b.n[0] - b.n[1], b.longest(), b.from, b.gone, std::string_view(b.in)); });
+        std::vector<Joint> apart;
+        for (const Joint& x : joint_) {
+            const auto one = std::find_if(apart.begin(), apart.end(), [&](const Joint& y) {
+                return std::abs(x.gone - y.gone) <= y.slop() && std::abs(x.size() - y.size()) <= y.slop() && x.from <= y.to + y.slop() && y.from <= x.to + y.slop();
+            });
+            if (one == apart.end()) {
+                apart.push_back(x);
+                continue;
+            }
+            for (int l = 0; l < 2; ++l) one->n[l] += x.n[l];
+        }
+        joint_ = std::move(apart);
+        for (Joint& x : joint_) widen(x);
+        std::sort(joint_.begin(), joint_.end(), [](const Joint& a, const Joint& b) { return std::tie(a.from, a.to, a.gone, a.in) < std::tie(b.from, b.to, b.gone, b.in); });
+    }
+
+    // A copy may differ here and there from its original beside it: how far the two go on alike, on either side of where the gap
+    // could stand
+    void widen(Joint& x) const {
+        x.first = x.from;
+        x.last = x.to;
+        const int added = static_cast<int>(x.in.size()), n = x.longest(), end = width_ + added;
+        if (x.gone && added) return;
+        const auto longer = [&](int g) { return g < x.from ? code(g) : g < x.from + added ? code_of(x.in[static_cast<size_t>(g - x.from)]) : code(g - added); };
+        const auto follow = [&](int g, int way) {
+            int reach = 0;
+            for (int k = 1, sum = 0, most = 0; k <= kMargin && sum > most - 12 && g >= 0 && g + n < end; ++k, g += way) {
+                sum += longer(g) >= 0 && longer(g) == longer(g + n) ? 1 : -3;
+                if (sum > most) {
+                    most = sum;
+                    reach = k;
+                }
+            }
+            return reach;
+        };
+        x.first -= follow(x.from - 1, -1);
+        x.last += follow(x.to - x.gone, 1);
+    }
+
+    static std::string letters(const Read& r, int q, int n) {
+        std::string s;
+        for (int k = 0; k < n; ++k) s += "ACGTN"[base_of(r.shown[q + k])];
+        return s;
+    }
+    void count_introns(Told& told) const {
+        const auto count = [&](int from, int to, int size) {
+            const int ways = to - from + size + 1;
+            if (-size >= kLeastIntron && ways <= kWays && from >= first_ && from < last_) ++told.gone[ends_like_intron(ref_.text, from, to, -size)][static_cast<size_t>(ways)];
+        };
+        for (size_t i = 0; i < seen_.size(); ++i)
+            if (!i || std::tie(seen_[i - 1].from, seen_[i - 1].size) != std::tie(seen_[i].from, seen_[i].size)) count(seen_[i].from, seen_[i].to, seen_[i].size);
+        for (const Joint& x : joint_)
+            if (x.in.empty()) count(x.from, x.to, -x.gone);
     }
 
     // How often molecules show a gap of a size where nothing is changed: outside of repeats, in runs of one base and in other
@@ -814,7 +1204,7 @@ class Tile {
                     if (unit % smaller == 0 && repeats_every(smaller, a, b)) return;
                 for (int l = 0; l < 2; ++l) rates.chances[l][x.sort][x.length] += lib_[l].depth(a);
             });
-        const auto is_error = [&](int k, int l, int from) { return 5 * k < std::max(8, lib_[l].depth(from)); };  // or may be one
+        const auto is_error = [&](int k, int l, int from) { return 5LL * k < std::max(8, lib_[l].depth(from)); };  // or may be one
         // gaps of one group by size, those of one library or of both: f(size, how many)
         const auto by_size = [&](const Group& x, int l, auto&& f) {
             static thread_local std::vector<int> size;
@@ -897,7 +1287,7 @@ class Tile {
                 for (const Library& L : lib_)
                     for (int b = 0; b < 4 && !yes; ++b) {
                         const int n = L.shown[static_cast<size_t>(g)][static_cast<size_t>(b)];
-                        yes = b != code(g) && n >= 3 && 10 * n >= L.depth(g);
+                        yes = b != code(g) && n >= 3 && 10LL * n >= L.depth(g);
                     }
                 if (yes) changed.push_back(g);
             }
@@ -948,14 +1338,14 @@ class Tile {
             window.push_back({a, b});
         }
         std::map<std::pair<int, int>, int64_t> count;
-        const auto consider = [&](int state, int a, int b, int gone = 0) {
+        const auto consider = [&](int state, int a, int b, int joint = -1) {
             if (a < 1 || b + 1 >= width_ || !is_ours(a, b)) return;
             const bool out_stands = state >= 2;
             const int z = Sampler::zeros(span_.chrom, a + ref_.start);
             if (!out_stands && (!sampler || z < sampler->least())) return;
             const int sort = sampler ? sort_of(state, a, b) : 0;
             if (sampler) ++count[{sort, z}];
-            if (out_stands || sampler->takes(sort, z)) place_.push_back({a, b, state, sort, z, gone});
+            if (out_stands || sampler->takes(sort, z)) place_.push_back({a, b, state, sort, z, joint});
         };
         for (const auto& [a, b] : window) {
             const auto next = std::partition_point(group.begin(), group.end(), [from = a](const Group& x) { return x.to < from; });
@@ -963,11 +1353,11 @@ class Tile {
             for (auto x = next; x != group.end() && x->from <= b; ++x) unlike |= x->unlike;
             consider(unlike ? 3 : 2, a, b);
         }
-        for (size_t i = 0, j; i < long_.size(); i = j) {  // no error makes a long deletion: two molecules that share one stand out
-            int k[2] = {0, 0};
-            for (j = i; j < long_.size() && long_[j].from == long_[i].from && long_[j].to == long_[i].to && long_[j].size == long_[i].size; ++j) ++k[long_[j].library];
-            const double n[2] = {static_cast<double>(std::max(k[0], lib_[0].depth(long_[i].from))), static_cast<double>(std::max(k[1], lib_[1].depth(long_[i].from)))};
-            if (k[0] + k[1] >= 2 && long_[i].to - long_[i].from <= kLongestPlace) consider(k[0] * n[1] > 4 * k[1] * n[0] || k[1] * n[0] > 4 * k[0] * n[1] ? 3 : 2, long_[i].from, long_[i].to, -long_[i].size);
+        for (size_t i = 0; i < joint_.size(); ++i) {  // no error makes a long gap: two molecules that share one stand out
+            const Joint& x = joint_[i];
+            if (x.n[0] + x.n[1] < 2 || x.to + kFar >= width_) continue;
+            const double n[2] = {static_cast<double>(std::max(x.n[0], lib_[0].depth(x.from))), static_cast<double>(std::max(x.n[1], lib_[1].depth(x.from)))};
+            consider(x.n[0] * n[1] > 4 * x.n[1] * n[0] || x.n[1] * n[0] > 4 * x.n[0] * n[1] ? 3 : 2, x.from, x.gone ? x.to : x.from, static_cast<int>(i));
         }
         if (sampler) {
             // the places at which nothing stands out, unless they are part of a window
@@ -1005,40 +1395,73 @@ class Tile {
             sampler->add(count);
             std::erase_if(place_, [&](const Place& p) { return p.state < 2 && !sampler->takes(p.sort, p.zeros); });
         }
-        std::sort(place_.begin(), place_.end(), [](const Place& a, const Place& b) { return std::tie(a.from, a.to) < std::tie(b.from, b.to); });
+        std::sort(place_.begin(), place_.end(), [](const Place& a, const Place& b) { return std::tie(a.from, a.to, a.joint) < std::tie(b.from, b.to, b.joint); });
     }
 
-    // The string that every molecule shows at every place it spans. A long deletion is told by those without it at one of its
-    // ends, as those that have it tell where they jump: a read forward where it begins, one in reverse where it ends
+    // Whether a read shows a long gap (2), goes on without it (1), or does not tell (0). One that has bases on either side of
+    // where the gap could stand tells by how many it has in between. Of the others those that go forward tell where the gap
+    // begins and those in reverse where it ends, unless they are cut off there: then what was cut off tells. Where bases stand
+    // twice because of the gap, a read that starts among them is from either copy with one chance in two. From the first it
+    // goes on into the second and shows the gap (4), from the second it goes on as without the gap (3)
+    int tells(const Library& L, const Read& r, const std::vector<std::pair<int, int>>& change, const Joint& x) const {
+        const auto spans = [&](int from, int to) { return r.from + kFar <= from && to + kFar <= r.to; };
+        const auto more = [&](int from, int to) {
+            int sum = 0;
+            for (const auto& [at, n] : change)
+                if (at >= from - kFar && at <= to + kFar) sum += n;
+            return sum;
+        };
+        if (spans(x.from, x.to) && std::abs(more(x.from, x.to) - x.size()) <= x.slop()) return 2;
+        if (spans(x.first, x.last)) {
+            const int sum = more(x.first, x.last);
+            return std::abs(sum - x.size()) <= x.slop() ? 2 : std::abs(sum) <= x.slop() ? 1 : 0;
+        }
+        const int leaves = x.leaves(), arrives = x.arrives(), once = x.last - x.first - x.gone;  // bases that stand there twice with the one or without the other
+        const bool from_outside = r.reverse() ? x.last + kFar <= r.to : r.from + kFar <= x.first;
+        for (const bool behind : {false, true}) {
+            const int all = cut_off(L, r, behind), at = behind ? r.to : r.from;
+            if (all < kFar || std::abs(at - (behind ? leaves : arrives)) > kFar) continue;
+            const Fits f = fits({at, behind, 0, 0, r.shown + (behind ? r.length - all : all - 1), all}, x);
+            if (f.with >= std::log(1000.) + std::max(0., f.without)) return from_outside || x.gone || once < kFar ? 2 : 4;
+        }
+        const int at = r.reverse() ? arrives : leaves;
+        if (r.from + kFar > at || at + kFar > r.to || std::any_of(change.begin(), change.end(), [&](const auto& c) { return c.first + std::max(0, -c.second) > at - kFar && c.first < at + kFar; })) return 0;
+        return from_outside || once < kFar ? 1 : once >= 2 * x.longest() ? 0 : x.gone ? 1 : 3;
+    }
+
+    // The string that every molecule shows at every place it spans, and at long gaps whether it shows them
     void show(Told& told) {
         std::vector<Shown> all;
         struct Piece {
             int p, q, n;
         };
         std::vector<Piece> piece;
-        std::vector<std::pair<int, int>> jump, gap;  // long deletions of a read, and its other gaps
-        std::vector<int32_t> far;                    // places of long deletions
+        std::vector<std::pair<int, int>> change, jump;  // every gap of a read and how many bases it adds; between which bases the long ones lie
+        std::vector<int32_t> far;                       // places of long gaps
         for (size_t i = 0; i < place_.size(); ++i)
-            if (place_[i].gone) far.push_back(static_cast<int32_t>(i));
-        const auto over = [](const std::vector<std::pair<int, int>>& of, int a, int b) { return std::find_if(of.begin(), of.end(), [&](const auto& x) { return x.first < b && x.second > a; }); };
+            if (place_[i].joint >= 0) far.push_back(static_cast<int32_t>(i));
         for (int l = 0; l < 2; ++l) {
             const Library& L = lib_[l];
             for (size_t i = 0; i < L.read.size(); ++i) {
                 const Read& r = L.read[i];
                 auto it = std::lower_bound(place_.begin(), place_.end(), r.from + kAnchor, [](const Place& x, int v) { return x.from < v; });
-                const bool beside = std::any_of(far.begin(), far.end(), [&](int32_t x) { return place_[static_cast<size_t>(x)].from < r.to && place_[static_cast<size_t>(x)].to > r.from; });
-                if (!beside && (it == place_.end() || it->from + kAnchor > r.to)) continue;
+                const auto beside = [&](int32_t x) {
+                    const Joint& j = joint_[static_cast<size_t>(place_[static_cast<size_t>(x)].joint)];
+                    return j.from - kFar < r.to && j.to + kFar > r.from;
+                };
+                if ((it == place_.end() || it->from + kAnchor > r.to) && std::none_of(far.begin(), far.end(), beside)) continue;
                 piece.clear();
+                change.clear();
                 jump.clear();
-                gap.clear();
                 walk(L, r, [&](int op, int p, int q, int n) {
                     if (aligned(op)) {
                         piece.push_back({p, q, n});
-                    } else if (op == BAM_CDEL && n > 50 && p > 0 && p + n < width_) {
-                        const auto [a, b] = slide(true, p, n, nullptr);
-                        (is_large(true, n, a, b) ? jump : gap).push_back({p, p + n});
                     } else if (op == BAM_CDEL || op == BAM_CINS) {
-                        gap.push_back({p - 1, p + (op == BAM_CDEL ? n : 0) + 1});
+                        const bool gone = op == BAM_CDEL;
+                        change.push_back({p, gone ? -n : n});
+                        if (n <= 50 || p <= 0 || p + (gone ? n : 0) >= width_) return;
+                        const auto [a, b] = slide(gone, p, n, r.shown + q);
+                        if (is_long(n, a, b)) jump.push_back({p - !gone, p + (gone ? n : 1)});
                     }
                 });
                 if (piece.empty()) continue;
@@ -1054,17 +1477,12 @@ class Tile {
                     if (end >= begin) all.push_back({static_cast<int32_t>(place), static_cast<uint8_t>(l), r.name, static_cast<int32_t>(i), begin, end});
                 };
                 for (; it != place_.end() && it->from + kAnchor <= r.to; ++it)
-                    if (!it->gone && it->to + kAnchor <= r.to && over(jump, it->from, it->to) == jump.end()) tell(static_cast<size_t>(it - place_.begin()), it->from, it->to);
+                    if (it->joint < 0 && it->to + kAnchor <= r.to && std::none_of(jump.begin(), jump.end(), [&](const auto& x) { return x.first < it->to && x.second > it->from; })) tell(static_cast<size_t>(it - place_.begin()), it->from, it->to);
                 for (const int32_t x : far) {
+                    if (!beside(x)) continue;
                     const Place& p = place_[static_cast<size_t>(x)];
-                    const int slack = p.to - p.from - p.gone, at = r.reverse() ? p.to - slack : p.from;
-                    const auto has = over(jump, p.from, p.to);
-                    k = 0;
-                    if (has != jump.end()) {
-                        if (has->second - has->first == p.gone && r.from + kFar <= p.from && p.to + kFar <= r.to) tell(static_cast<size_t>(x), p.from, p.to);
-                    } else if (r.from + kFar <= at && at + slack + kFar <= r.to && over(gap, at, at + slack + 1) == gap.end()) {
-                        all.push_back({x, static_cast<uint8_t>(l), r.name, static_cast<int32_t>(i), -1, p.to - p.from - 1});
-                    }
+                    const Joint& j = joint_[static_cast<size_t>(p.joint)];
+                    if (const int yes = tells(L, r, change, j)) all.push_back({x, static_cast<uint8_t>(l), r.name, static_cast<int32_t>(i), -yes, p.to - p.from + (yes % 2 ? 0 : j.size()) - yes});
                 }
             }
         }
@@ -1078,6 +1496,14 @@ class Tile {
                 Shown x = all[j++];
                 bool agree = true;
                 for (; j < all.size() && all[j].place == x.place && all[j].library == x.library && all[j].name == x.name; ++j) {
+                    if (x.begin < 0) {  // at a long gap; see tells
+                        const Shown& y = all[j];
+                        const auto shows = [](const Shown& s) { return s.begin % 2 == 0; };
+                        const auto sure = [](const Shown& s) { return s.begin >= -2; };
+                        agree &= shows(x) == shows(y) || !sure(shows(x) ? y : x);
+                        if (std::make_pair(shows(y), sure(y)) > std::make_pair(shows(x), sure(x))) x = y;
+                        continue;
+                    }
                     agree &= all[j].end - all[j].begin == x.end - x.begin;
                     x.mate = all[j].read;
                     x.mate_begin = all[j].begin;
@@ -1090,6 +1516,79 @@ class Tile {
         }
     }
 
+    // The phase block that most of these molecules know near [from, to), or -1
+    template <class It>
+    int known_block(It begin, It end, int from, int to) const {
+        std::map<int, int> known;
+        for (It x = begin; x != end; ++x) {
+            const auto [a, b] = votes_of(x->name);
+            int last = -1;
+            for (const Vote* v = a; v != b; ++v) {
+                const int k = block_[static_cast<size_t>(v->site)], at = site_[static_cast<size_t>(v->site)];
+                if (k >= 0 && k != last && at >= from - 20000 && at < to + 20000) ++known[last = k];
+            }
+        }
+        int most = 0, block = -1;
+        for (const auto& [b, n] : known)
+            if (n > most) {
+                most = n;
+                block = b;
+            }
+        return block;
+    }
+
+    // Molecules at the bases that may be new: from which copy, and whether they show the base. Of two mates the surer one
+    void count_at_bases(Told& told) const {
+        const auto first = std::lower_bound(doubtful_.begin(), doubtful_.end(), known_key(span_.chrom, ref_.start + first_, 0)), last = std::lower_bound(first, doubtful_.end(), known_key(span_.chrom, ref_.start + last_, 0));
+        if (first == last) return;
+        std::vector<int> at;
+        for (auto it = first; it != last; ++it) at.push_back(static_cast<int>(static_cast<int64_t>((*it & ((uint64_t{1} << 40) - 1)) >> 2) - ref_.start));
+        struct One {
+            uint64_t name;
+            uint32_t of;
+            uint8_t library, base, quality;
+        };
+        std::vector<One> one;
+        for (int l = 0; l < 2; ++l)
+            for (const Read& r : lib_[l].read) {
+                auto it = std::lower_bound(at.begin(), at.end(), r.from);
+                if (it == at.end() || *it >= r.to) continue;
+                walk(lib_[l], r, [&](int op, int p, int q, int n) {
+                    if (!aligned(op)) return;
+                    while (it != at.end() && *it < p) ++it;
+                    for (; it != at.end() && *it < p + n; ++it) {
+                        const uint8_t x = r.shown[q + *it - p];
+                        one.push_back({r.name, static_cast<uint32_t>(it - at.begin()), static_cast<uint8_t>(l), static_cast<uint8_t>(base_of(x)), static_cast<uint8_t>(quality_of(x))});
+                    }
+                });
+            }
+        std::sort(one.begin(), one.end(), [](const One& a, const One& b) { return std::tie(a.of, a.library, a.name, b.quality, a.base) < std::tie(b.of, b.library, b.name, a.quality, b.base); });
+        for (size_t i = 0, j; i < one.size(); i = j) {
+            for (j = i; j < one.size() && one[j].of == one[i].of;) ++j;
+            const int g = at[one[i].of], changed = static_cast<int>(*(first + one[i].of) & 3);
+            const int block = known_block(one.begin() + static_cast<ptrdiff_t>(i), one.begin() + static_cast<ptrdiff_t>(j), g, g + 1);
+            if (block < 0) continue;
+            std::map<std::array<int, 5>, int> alike;
+            for (size_t k = i; k < j; ++k) {
+                const One& x = one[k];
+                if ((k > i && one[k - 1].library == x.library && one[k - 1].name == x.name) || (x.base != code(g) && x.base != changed)) continue;
+                const auto [copy, votes] = label(x.name, block, g, g + 1);
+                ++alike[{x.library, copy, votes, static_cast<int>(step_of(x.quality)), x.base == changed}];
+            }
+            std::vector<Alike> n;
+            for (auto [x, left] : alike)
+                for (; left > 0; left -= 127) n.push_back({static_cast<uint16_t>(x[0]), static_cast<uint16_t>(x[1]), static_cast<uint16_t>(x[2]), static_cast<uint16_t>(x[3]), static_cast<uint16_t>(x[4]), static_cast<uint16_t>(std::min(left, 127))});
+            told.base.push_back({static_cast<size_t>(first - doubtful_.begin()) + one[i].of, std::move(n)});
+        }
+    }
+
+    // How many reads belong to no one place for each that does: none, up to a thirty-second, an eighth, a half, two, eight, more
+    int elsewhere(int g) const {
+        const int none = lib_[0].unplaced[static_cast<size_t>(g)] + lib_[1].unplaced[static_cast<size_t>(g)], one = lib_[0].depth(g) + lib_[1].depth(g);
+        int level = none > 0;
+        for (double most = one / 32.; level && level < kElsewhere - 1 && none > most; most *= 4) ++level;
+        return level;
+    }
     bool tell_window(const Place& p, const std::vector<Shown>& one, Window& w) const {
         w.chrom = span_.chrom;
         w.from = p.from + ref_.start;
@@ -1098,26 +1597,11 @@ class Tile {
         w.stands_out = p.state >= 2;
         w.sort = p.sort;
         w.zeros = p.zeros;
+        w.elsewhere = static_cast<uint8_t>(std::max(elsewhere(p.from), elsewhere(std::max(p.from, p.to - 1))));
+        w.long_gap = p.joint >= 0;
         const std::string ref = ref_.text.substr(static_cast<size_t>(p.from), static_cast<size_t>(p.to - p.from));
         if (ref.find('N') != std::string::npos) return false;
-        int block = -1;
-        {  // the one that most of the molecules know
-            std::map<int, int> known;
-            for (const Shown& x : one) {
-                const auto [a, b] = votes_of(x.name);
-                int last = -1;
-                for (const Vote* v = a; v != b; ++v) {
-                    const int k = block_[static_cast<size_t>(v->site)], at = site_[static_cast<size_t>(v->site)];
-                    if (k >= 0 && k != last && at >= p.from - 20000 && at < p.to + 20000) ++known[last = k];
-                }
-            }
-            int most = 0;
-            for (const auto& [b, n] : known)
-                if (n > most) {
-                    most = n;
-                    block = b;
-                }
-        }
+        const int block = known_block(one.begin(), one.end(), p.from, p.to);
         if (block >= 0) w.block = (static_cast<int64_t>(span_.chrom) << 48) + ((span_.from / kTile) << 20) + block;
         std::map<std::string, std::vector<size_t>> who;
         std::vector<const Shown*> of;  // what each molecule is made from
@@ -1134,13 +1618,18 @@ class Tile {
             m.library = x.library;
             m.reverse = r.reverse();
             m.second = (r.flag & BAM_FREAD2) != 0;
-            const int slack = p.to - p.from - p.gone, near = x.begin >= 0 ? p.from : r.reverse() ? p.to - slack : p.from;
-            m.look = look_of(L, r, near, x.begin >= 0 ? p.to : near + slack);
+            if (x.begin >= 0) {
+                m.look = look_of(L, r, p.from, p.to);
+            } else {
+                m.look = look_at(L, r, joint_[static_cast<size_t>(p.joint)], x.begin % 2 == 0);
+                m.inside = x.begin < -2;
+            }
             m.quality = static_cast<uint32_t>(w.quality.size());
             bool known = true;
             if (x.begin < 0) {
-                s = ref;
-                w.quality.insert(w.quality.end(), ref.size() + 2, 30 / 3);
+                const Joint& j = joint_[static_cast<size_t>(p.joint)];
+                s = x.begin % 2 ? ref : j.in + ref.substr(static_cast<size_t>(j.gone));
+                w.quality.insert(w.quality.end(), s.size() + 2, 30 / 3);
             }
             for (int i = -1; i <= length && x.begin >= 0; ++i) {
                 const auto at = [&](const Read& y, int q) -> std::pair<int, int> {
@@ -1264,7 +1753,7 @@ class Tile {
                 if (one_repeat) q[0] = q[1] = beside;
                 m.second = 0;
             }
-        const auto key = [](const Molecule& m) { return std::make_tuple(m.library, m.text, m.copy, m.votes, m.reverse, m.second, m.look); };
+        const auto key = [](const Molecule& m) { return std::make_tuple(m.library, m.text, m.copy, m.votes, m.reverse, m.second, m.look, m.inside); };
         const auto qualities = [&](const Molecule& m) { return std::string_view(reinterpret_cast<const char*>(&w.quality[m.quality]), w.text[m.text].size() + 2); };
         std::sort(w.molecule.begin(), w.molecule.end(), [&](const Molecule& a, const Molecule& b) { return key(a) != key(b) ? key(a) < key(b) : qualities(a) < qualities(b); });
         std::vector<Molecule> molecule;
@@ -1272,7 +1761,7 @@ class Tile {
         for (const Molecule& m : w.molecule) {
             const std::string_view q = qualities(m);
             if (!molecule.empty() && key(m) == key(molecule.back()) && std::equal(q.begin(), q.end(), quality.end() - static_cast<ptrdiff_t>(q.size()), [](char a, uint8_t b) { return static_cast<uint8_t>(a) == b; })) {
-                molecule.back().n = static_cast<uint16_t>(molecule.back().n + m.n);
+                molecule.back().n += m.n;
                 continue;
             }
             molecule.push_back(m);
@@ -1348,12 +1837,26 @@ inline std::vector<Span> tiles_of(const std::vector<std::vector<Interval>>& aske
 class Reader {
   public:
     // asked: for every chromosome the intervals that are to be looked at, in order and apart from each other
-    Reader(std::string tumour, std::string normal, std::string fasta, std::vector<std::vector<Interval>> asked, const Known& known, int threads)
-        : tumour_(std::move(tumour)), normal_(std::move(normal)), fasta_(std::move(fasta)), asked_(std::move(asked)), known_(known), threads_(std::max(1, threads)), tile_(tiles_of(asked_)), opened_{Alignments(tumour_, fasta_), Alignments(normal_, fasta_)} {}
+    // doubtful: bases at which molecules are to be counted by copy, in order
+    Reader(std::string tumour, std::string normal, std::string fasta, std::vector<std::vector<Interval>> asked, const Known& known, const Known& doubtful, int threads)
+        : tumour_(std::move(tumour)), normal_(std::move(normal)), fasta_(std::move(fasta)), asked_(std::move(asked)), known_(known), doubtful_(doubtful), threads_(std::max(1, threads)), tile_(tiles_of(asked_)), opened_{Alignments(tumour_, fasta_), Alignments(normal_, fasta_)} {
+        base.resize(doubtful.size());
+    }
 
     std::vector<Bin> bins;
     Labels labels;
+    std::vector<std::vector<Alike>> base;  // at every doubtful base
+    std::array<double, kQualities> wrong_base() const {  // chance to read one given base that is not there, by quality; at first as the sequencer says
+        std::array<double, kQualities> p;
+        for (size_t q = 0; q < kQualities; ++q) p[q] = (.5 * static_cast<double>(at_sites_[q][1]) + 100 * std::pow(10., -.1 * (5 * static_cast<double>(q) + 2.5)) / 3) / (static_cast<double>(at_sites_[q][0] + at_sites_[q][1]) + 100);
+        return p;
+    }
     bool complete = true;  // whether the sample holds every window that stands out
+    double spliced() const {  // long deletions that end like introns, beyond those that do by chance
+        double n = 0;
+        for (int ways = 1; ways <= kWays; ++ways) n += static_cast<double>(gone_[1][static_cast<size_t>(ways)]) - static_cast<double>(gone_[0][static_cast<size_t>(ways)]) * ends_by_chance(ways) / (1 - ends_by_chance(ways));
+        return std::max(0., n);
+    }
 
     // The windows that the model learns from, each with its weight, and as long as they are not too many all others that
     // stand out, with weight 0
@@ -1371,7 +1874,7 @@ class Reader {
         };
         each_tile([&](Worker& w, const Span& s) {
             Told t;
-            Tile(s, asked_[static_cast<size_t>(s.chrom)], known_, w, memory_).tell(&sampler, t);
+            Tile(s, asked_[static_cast<size_t>(s.chrom)], known_, doubtful_, w, memory_).tell(&sampler, t);
             const std::scoped_lock lock(guard);
             for (Window& x : t.window)
                 if (taken(x) || (complete && x.stands_out)) out.push_back(std::move(x));
@@ -1380,6 +1883,11 @@ class Reader {
                 labels.right[v] += t.labels.right[v];
                 labels.wrong[v] += t.labels.wrong[v];
             }
+            for (auto& [i, n] : t.base) base[i] = std::move(n);
+            for (size_t q = 0; q < kQualities; ++q)
+                for (size_t x = 0; x < 2; ++x) at_sites_[q][x] += t.at_sites[q][x];
+            for (size_t e = 0; e < 2; ++e)
+                for (size_t n = 0; n <= kWays; ++n) gone_[e][n] += t.gone[e][n];
             if (out.size() > limit) {
                 tidy();
                 limit = std::max(2 * kKept, 2 * out.size());
@@ -1398,7 +1906,7 @@ class Reader {
     void read_again(F&& use) {
         each_tile([&](Worker& w, const Span& s) {
             Told t;
-            Tile(s, asked_[static_cast<size_t>(s.chrom)], known_, w, memory_).tell(nullptr, t);
+            Tile(s, asked_[static_cast<size_t>(s.chrom)], known_, doubtful_, w, memory_).tell(nullptr, t);
             use(t.window);
         });
     }
@@ -1407,11 +1915,13 @@ class Reader {
     static constexpr size_t kKept = 60000;
     std::string tumour_, normal_, fasta_;
     std::vector<std::vector<Interval>> asked_;
-    const Known& known_;
+    const Known &known_, &doubtful_;
+    decltype(Told::at_sites) at_sites_{};
     int threads_;
     std::vector<Span> tile_;
     Alignments opened_[2];
     Blocks memory_;
+    decltype(Told::gone) gone_{};
 
     template <class F>
     void each_tile(F&& body) {

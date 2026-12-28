@@ -1,5 +1,6 @@
 #pragma once
 // Somatic single-base calls from a tumour and its matched normal (see noise_field.hpp for the model).
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -13,6 +14,13 @@ struct SnvCall {
     const char* filter = "PASS";
     double vaf = 0, log_bf = 0, post = 0;
     int t_dp = 0, t_ref = 0, t_alt = 0, n_dp = 0, n_alt = 0, f1r2 = 0, f2r1 = 0, fwd = 0, rev = 0, segment = 0;
+    std::array<float, 22> chance{};  // of every explanation, and of every kind of artifact, see noise::Posterior
+};
+
+// How much likelier what is known of the molecules' inherited copies makes each way in which a change can be on them
+// (logarithms): on one copy and new, on one copy and inherited, on one copy in both libraries, on either as it comes
+struct CopyGain {
+    float fresh = 0, inherited = 0, shared = 0, none = 0;
 };
 
 struct SnvInterval {
@@ -52,12 +60,17 @@ struct SnvReport {  // how the noise model fitted this pair
     std::vector<Allele> variants;  // alleles that are variants, inherited or somatic, rather than errors
     std::vector<Split> splits;     // where the person is heterozygous: how many of the normal's molecules show either
                                    // allele, the chance that it is so, and that a molecule shows the wrong one
+    std::vector<Allele> doubtful;  // the bases that call_snvs returns, in its order
     std::vector<double> shared;    // of the normal's molecules over a place, those that also lie over another one, by
                                    // noise::distances()
 };
 
-// Throws std::runtime_error on unreadable input.
+// Every base that may be new by what molecules show there. Throws std::runtime_error on unreadable input.
 std::vector<SnvCall> call_snvs(const std::string& tumour, const std::string& normal, const std::string& fasta,
                                const std::vector<SnvInterval>& intervals, int threads, SnvReport& report);
+
+// The calls: what the inherited copies tell (nothing, or one for every base found) weighs the explanations, and what has less
+// than one chance in twenty is left out
+void conclude(std::vector<SnvCall>& found, const std::vector<CopyGain>& copies);
 
 }  // namespace solvus

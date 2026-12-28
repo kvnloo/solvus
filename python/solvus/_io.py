@@ -284,6 +284,7 @@ def build_vcf_v43(contigs: list[tuple[str, int]], records: list[dict[str, Any]])
         '##FILTER=<ID=ARTIFACT_DUP,Description="Single-strand discordant or duplex artifact">',
         '##FILTER=<ID=ARTIFACT_MULTI,Description="Multiallelic noise locus">',
         '##FILTER=<ID=ARTIFACT_SHARED,Description="Shared tumor/normal systematic artifact">',
+        '##FILTER=<ID=ARTIFACT_SPLICED,Description="Molecules without an intron, as copies of messenger RNA are">',
         '##INFO=<ID=VAF,Number=1,Type=Float,Description="Tumor variant allele fraction">',
         '##INFO=<ID=DP,Number=1,Type=Integer,Description="Tumor collapsed total depth">',
         '##INFO=<ID=AD,Number=R,Type=Integer,Description="Tumor collapsed allele depths (ref,alt)">',

@@ -1088,7 +1088,7 @@ def _extract_candidate_modes(scores: np.ndarray, rho_grid: np.ndarray, psi_grid:
     # Explicitly add exact doubled, halved, and additive-normal gauge twins of the top 6 modes
     extra: list[tuple[float, float]] = []
     for r, p in modes[:6]:
-        if p * 2.0 <= 4.8:
+        if p * 2.0 <= float(psi_grid[-1]):
             r2 = r / (2.0 - r)
             if 0.015 <= r2 <= 0.99:
                 extra.append((r2, p * 2.0))
@@ -1100,7 +1100,7 @@ def _extract_candidate_modes(scores: np.ndarray, rho_grid: np.ndarray, psi_grid:
             rg = r / (1.0 + r)
             if 0.015 <= rg <= 0.99:
                 extra.append((rg, p - 2.0))
-        if p + 2.0 <= 4.8 and r < 0.5:
+        if p + 2.0 <= float(psi_grid[-1]) and r < 0.5:
             rg2 = r / (1.0 - r)
             if 0.015 <= rg2 <= 0.99:
                 extra.append((rg2, p + 2.0))
@@ -2131,7 +2131,12 @@ def _infer_cnv_ploidy_impl(
     cn_modes.sort(key=lambda x: (-x["ll_cn"], x["psi"], x["rho"]))
     # Score every deduplicated CN mode jointly with SNVs so low-purity modes are not truncated
     # behind near-zero-purity CN-only modes before SNV multiplicity evidence is evaluated.
-    cand_modes = list(cn_modes)
+    psi_lo_c, psi_hi_c = float(psi_grid[0]), float(psi_grid[-1])
+    _in_dom = [
+        x for x in cn_modes
+        if psi_lo_c <= x["psi"] <= psi_hi_c and psi_lo_c - 1.0e-3 <= x["psi_marg"] <= psi_hi_c + 1.0e-3
+    ]
+    cand_modes = _in_dom if _in_dom else list(cn_modes)
 
     snv_conc = conc
     refined: list[dict[str, Any]] = []

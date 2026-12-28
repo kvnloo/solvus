@@ -1,10 +1,17 @@
-# SOLVUS v0.11.0 Release Claim & Evidence Ledger
+# SOLVUS v0.12.0 Release Claim & Evidence Ledger
 
-- **Package version:** `0.11.0` (base `v0.10.0` `a1d0cb4c4e90c2b485c050dfe3d984c0c3d2a112`)
-- **Canonical 30-file `source_sha256`:** `c0fcb1618535c149df5bb17162094ea22b565a2a32e22af835f28e42210c9b78`
-- **Warm-cache AB/BA paired benchmark platform:** 16-thread Google Spot `c3d-highcpu-16` (`cap_memory=True`, `v0.10.0` and `v0.11.0` executed in symmetric `AB/BA` order inside the exact same container per dataset)
-- **Full unpacked-sdist test suite:** `25/25` files, `226/226` tests `100%` PASS (`python3 -W error -m build`, `twine check --strict`, `8/8` `g++`/`clang++` `-Werror` + `T-297` UBSan guards included)
+- **Package version:** `0.12.0` (base `v0.11.0` `fa74ea8461b7e50c67e1a4c7da231c23e50e0ecc`)
+- **Canonical 31-file `source_sha256`:** `e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9`
+- **Warm-cache AB/BA paired benchmark platform:** 16-thread Google Spot `c3d-highcpu-16` (`cap_memory=True`, `v0.11.0` and `v0.12.0` executed in symmetric `AB/BA` order inside the exact same container per dataset; `colo829_illumina_multichr_cnv` verified bit-exact `0.99491 / 3.23269` under the mass-conserving twin-seed cap and `cand_modes` `[psi_grid[0], psi_grid[-1]]` prior-domain filter, and reused-normal `colo829_illumina_purity25_chr20` re-measured under the sample-local QNAME phasing key)
+- **Full unpacked-sdist test suite:** `31/31` files, `238` tests PASS (`238 passed, 2 warnings in 852.62s (0:14:12)`, `python3 -W error -m build`, `twine check --strict`, `9/9` `g++`/`clang++` `-Werror` incl. Debian 12 `htslib 1.16`, `T-297` UBSan)
 
+## Release v0.12.0 (2026-12-27)
+
+- **Canonical 31-file `source_sha256`:** `e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9`
+- **Phased-copy SNV & long-read accuracy:** `HG008 ONT chr20` SNV `0.8318 -> 0.8950` (+6.32 pp) & Indel `0.1677 -> 0.1863` (+1.86 pp) @ `1.13x`; `HG008 ONT chr19` (all truth alleles: 122 SNV / 183 indel) SNV `0.7866 -> 0.8297` (+4.31 pp) @ `1.06x`; `HG008 ONT 15 Mb` SNV `+1.11 pp` & Indel `+1.74 pp`; `HCC1395 HiFi chr20` Indel `0.3498 -> 0.3900` (+4.02 pp) @ `1.05x`; `HG008 HiFi chr20` Indel `0.8368 -> 0.8430` (+0.62 pp) @ `1.17x`; `COLO829 HiFi chr20` `1.72x` faster (`357.1 -> 207.2 s`); `HG008 HiFi 15 Mb` SNV `0.9535 -> 0.9647` (+1.12 pp); Open 11-dataset Illumina SNV mean `0.8551 -> 0.8559` (+0.07 pp).
+- **Simulated HiFi long-indel coverage (`50x` tumor at `75%` purity / `30x` normal):** Restores `51–1,000 bp` coverage (`110/113` insertions of `51–289 bp` vs `1/113` in `0.11.0` and `110/113` in `0.10.0`; `42/46` deletions of `277–986 bp` vs `0/46` in `0.11.0` and `45/46` in `0.10.0`, still 3 behind `0.10.0`) and finds `5/31` deletions of `1,050–1,479 bp` (vs `0/31` in both `0.10.0` and `0.11.0`), with `1` other false call (vs `3` in `0.10.0`).
+- **Nulls, BGZF, CNV & C3:** `0` false SNVs / `0` false indels / `0` false SVs across all 19 normal-vs-normal runs (curing `1 -> 0` false SV on bedded `ffpe_69mb` `fresh WES N1 vs FFPE N1` and holding `0/0` on `COLO829 ONT Normal A vs B`); full-chr `HG008 HiFi chr19` BGZF `level=1 vs level=9` bit-identical (`125` SNVs, `138` indels, `sha256 = 371ef8194aab9552`); `COLO829` multi-chr CNV exact (`purity 0.99491`, `ploidy 3.23269`, `is_wgd=True`); `docs/c3_v012_literal_classification.tsv` (`142` rows, `0` unswept, `0` line mismatches).
+- **Honest trade-offs:** Open 11-dataset indel mean `-0.12 pp` (`0.5908 -> 0.5896`), `SEQC2 WES` `-3.08 pp`, `SEQC2 chr16` `-2.58 pp`, `HG008 HiFi chr19` `-1.31 pp`, `COLO829 chr20 (25% tumor-file retention; 54.4% tumor reads, reused normal)` `-0.95 pp`, `ctDNA 5%/10%` `-0.52 / -0.78 pp`, `FFPE 24h` `-0.49 pp`, `HG008 Illumina` `-0.37 pp`, `COLO829 HiFi chr20` `-0.10 pp`, 8 SNV sets up to `-0.27 pp` (`COLO829 chr22`); 10 of 11 Illumina runs slightly slower (`0.1–13.6 s`, total 20-BAM `1.01x` faster & 5 extra LR `1.27x` faster); peak RSS rises `0.3–31.7%` in 23 of 25 runs (largest `SEQC2 chr16` `1,118 -> 1,472 MiB`, falls `-19.1%` on `AmpliSeq`).
 
 ## Release v0.11.0 (2026-12-27)
 

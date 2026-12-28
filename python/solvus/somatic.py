@@ -29,7 +29,7 @@ from solvus.ploidy import _infer_cnv_ploidy_impl, segment_bins_joint
 
 
 # Deletions of more bases than this come from split reads, which only the scanner follows.
-_LONGEST_GAP = 50
+_LONGEST_GAP = 900
 
 
 def _weigh_lost_copy_call(c: tuple, lost: list[tuple[str, int, int]], chance: float) -> tuple:
@@ -68,7 +68,7 @@ def _merge_paired_calls(
     chance: float,
     contig_order: dict[str, int],
 ) -> list[tuple]:
-    """Combine scanner >50 bp deletions (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
+    """Combine scanner deletions of more than 900 bases (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
     merged: dict[tuple[str, int, str, str], tuple] = {}
     for c in paired_calls:
         key = (c[0], int(c[1]), c[2], c[3])
@@ -520,6 +520,11 @@ def call_somatic(
 ) -> dict[str, Any]:
     """Run unified joint somatic SNV/indel and CNV/ploidy calling."""
     del device  # CPU C++20/OpenMP execution path
+    if not bool(getattr(_core, "HAVE_HTSLIB", False)):
+        raise RuntimeError(
+            "SOLVUS was compiled without htslib (SOLVUS_HAVE_HTSLIB=0); full somatic calling requires "
+            "the htslib C++20 engine. Install libhts-dev / htslib and reinstall solvus from source."
+        )
     out_p = Path(out_dir)
     # 1. Refuse existing symlink targets BEFORE opening inputs or creating outputs
     check_safe_out_dir(out_p, ("somatic.vcf.gz", "somatic.vcf.gz.tbi", "somatic.vcf", "segments.tsv", "summary.json"))
@@ -621,11 +626,10 @@ def call_somatic(
             from ._io import CorruptInputError as _CIE
             raise _CIE(str(exc)) from exc
     else:
-        import warnings as _warn
-        msg = "Built without htslib: running simplified SNV-only pysam fallback (no channel calibration, indels, UMI collapse, or CNV/ploidy)."
-        _warn.warn(msg, UserWarning, stacklevel=2)
-        fallback_warnings.append(msg)
-        scan = _scan_somatic_pysam(tumor_bam, normal_bam, ref_fasta, tagged_ivs)
+        raise RuntimeError(
+            "SOLVUS was compiled without htslib (SOLVUS_HAVE_HTSLIB=0); full somatic calling requires "
+            "the htslib C++20 engine. Install libhts-dev / htslib and reinstall solvus from source."
+        )
 
     ch_info = scan["channel"]
     raw_calls = scan["calls"]

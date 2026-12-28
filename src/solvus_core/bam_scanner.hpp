@@ -625,6 +625,48 @@ struct SvSaHit {
 
 // Extract pure same-chrom, same-strand structural deletion hits (kMaxIndelLen < dlen <= kMaxSvDelLen)
 // from a soft-clipped primary read's SA:Z supplementary-alignment tag.
+
+// Extract unsplit intra-read CIGAR structural deletions (min_len < dlen <= kMaxSvDelLen)
+// for long reads (HiFi/ONT) whose deletions align as a single contiguous D operation rather than an SA split.
+inline void extract_cigar_del_hits(
+    const bam1_t* b,
+    int min_len,
+    std::vector<SvSaHit>& out
+) {
+    const uint32_t* cig = bam_get_cigar(b);
+    const uint32_t nc = b->core.n_cigar;
+    if (nc == 0) return;
+    int64_t rp = b->core.pos;
+    int qp = 0;
+    const int mq = std::clamp(static_cast<int>(b->core.qual), 0, kMaxSamMapq);
+    const int qlen = b->core.l_qseq;
+    for (uint32_t ci = 0; ci < nc; ++ci) {
+        const int op = bam_cigar_op(cig[ci]);
+        const int ln = static_cast<int>(bam_cigar_oplen(cig[ci]));
+        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+            rp += ln;
+            qp += ln;
+        } else if (op == BAM_CDEL) {
+            if (ln > min_len && ln <= kMaxSvDelLen && rp > 0) {
+                SvSaHit h;
+                h.anc = rp - 1;
+                h.dlen = ln;
+                h.sa_mq = mq;
+                h.sa_nm = 0;
+                h.sa_aln = 0;
+                h.q_split = qp;
+                h.p_aln = qlen;
+                out.push_back(h);
+            }
+            rp += ln;
+        } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) {
+            qp += ln;
+        } else if (op == BAM_CREF_SKIP) {
+            rp += ln;
+        }
+    }
+}
+
 inline void extract_sa_del_hits(
     const bam1_t* b,
     const char* target_chrom,
@@ -5650,11 +5692,15 @@ inline void finish_chunk_post_ch(
                         const int64_t tlen = static_cast<int64_t>(b->core.isize);
                         const int64_t mpos = static_cast<int64_t>(b->core.mpos);
 
-                        // Normal SA split-read check (once per clipped normal read)
+                        // Normal SA split-read & intra-read long-deletion check
+                        hits.clear();
                         if (!is_tumor && has_sc) {
                             extract_sa_del_hits(b, iv.chrom.c_str(), iv.chrom.size(), hits);
-                        } else {
-                            hits.clear();
+                        }
+                        std::vector<SvSaHit> cigar_dels;
+                        extract_cigar_del_hits(b, 900, cigar_dels);
+                        if (!is_tumor && !cigar_dels.empty()) {
+                            hits.insert(hits.end(), cigar_dels.begin(), cigar_dels.end());
                         }
 
                         bool meta_ok = false;
@@ -5740,7 +5786,14 @@ inline void finish_chunk_post_ch(
                             if (rstart <= sw.pos0 - 5 && rend >= sw.pos0 + 6) {
                                 bool clip_at_bp = (trail_s >= kMinClipLen && std::abs(rend - (sw.pos0 + 1)) <= 5)
                                                || (lead_s >= kMinClipLen && std::abs(rstart - (sw.pos0 + 1)) <= 5);
-                                if (!clip_at_bp) {
+                                bool del_at_bp = false;
+                                for (const auto& dh : cigar_dels) {
+                                    if (std::abs(dh.anc - sw.pos0) <= 50 || (dh.anc <= sw.pos0 && dh.anc + dh.dlen >= sw.pos0)) {
+                                        del_at_bp = true;
+                                        break;
+                                    }
+                                }
+                                if (!clip_at_bp && !del_at_bp) {
                                     load_meta();
                                     int qidx = static_cast<int>(std::clamp<int64_t>(sw.pos0 - rstart, 0, ql - 1));
                                     int ed = std::min(qidx, ql - 1 - qidx);
@@ -6673,7 +6726,7 @@ inline void process_chunk(
         int32_t* __restrict__ t_dr = sc.r_t_dref_hi.data();
         const bool mq30_q = has_qual && (mq >= 30);
         const bool mq1_q = has_qual && (mq >= 1);
-        bool has_sv_clip = false;
+        bool has_sv_clip = false, has_sv_cigar_del = false;
         int64_t rp = rstart;
         int32_t qp = 0;
         for (uint32_t ci = 0; ci < nc; ++ci) {
@@ -6787,7 +6840,8 @@ inline void process_chunk(
                 const int64_t anc = rp - 1;
                 if (mq >= 5 && anc >= iv.start0 && anc < iv.start0 + Lext) {
                     if (t_indel[anc - iv.start0] < 65535) ++t_indel[anc - iv.start0];
-                    if (t_long_del && ln > 50 && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
+                    if (t_long_del && ln > 900 && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
+                    if (ln > 900 && ln <= kMaxSvDelLen) has_sv_cigar_del = true;
                 }
                 rp += ln;
             } else if (op == BAM_CSOFT_CLIP) {
@@ -6816,8 +6870,10 @@ inline void process_chunk(
             sc.t_win.push(rstart, rend, fl, qlen, cigar, nc, seq, qual, has_qual,
                           qn, fast_qname_len(b, qn), static_cast<uint8_t>(mq), has_mi, mih, mis);
         }
-        if (has_sv_clip) {
-            extract_sa_del_hits(b, iv.chrom.c_str(), iv.chrom.size(), sv_hits_buf);
+        if (has_sv_clip || has_sv_cigar_del) {
+            sv_hits_buf.clear();
+            if (has_sv_clip) extract_sa_del_hits(b, iv.chrom.c_str(), iv.chrom.size(), sv_hits_buf);
+            if (has_sv_cigar_del) extract_cigar_del_hits(b, 900, sv_hits_buf);
             if (!sv_hits_buf.empty()) {
                 int mq_sp = effective_mapq_split(b);
                 const char* qn = bam_get_qname(b);
@@ -6838,7 +6894,8 @@ inline void process_chunk(
                     if (npos < iv.start0 || npos >= iv.end0) continue;
                     uint8_t mq_u = static_cast<uint8_t>(std::clamp(std::min(mq_sp, ht.sa_mq), 0, kMaxSamMapq));
                     int ed = std::min(ht.q_split, std::max(0, qlen - 1 - ht.q_split));
-                    uint8_t nmb = bin_nm(p_nm + ht.sa_nm, std::max(1, ht.p_aln + ht.sa_aln));
+                    const int eff_nm = (ht.sa_aln == 0) ? std::max(0, p_nm - ht.dlen) : (p_nm + ht.sa_nm);
+                    uint8_t nmb = bin_nm(eff_nm, std::max(1, ht.p_aln + ht.sa_aln));
                     t_sv_sa[{npos, ht.dlen}].push_back({mol_h, qh, 1, mis, static_cast<uint8_t>(has_mi),
                         mbq, mq_u, f1r2, is_rev, bin_end(ed), bin_clip(999, false), nmb, is_r2, static_cast<uint8_t>(!has_qual)});
                 }
@@ -7536,7 +7593,7 @@ inline void process_chunk(
                         if (idiff_a < kMinClipIndelLen) continue;
                         NormIndelKey nk;
                         if (!make_norm_key(anc, is_del, dlen, iseq, nk)) continue;
-                        if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 50) continue;
+                        if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 900) continue;
                         auto& ri = raw_indels[nk];
                         ri.is_del = is_del;
                         ri.t_alt_raw += t_raw_cnt[static_cast<std::size_t>(a)];
@@ -7608,7 +7665,7 @@ inline void process_chunk(
             const std::string iseq = hit.is_del ? std::string{} : sc.cseq_buf.substr(static_cast<std::size_t>(slen - hit.len), static_cast<std::size_t>(hit.len));
             NormIndelKey nk;
             if (!make_norm_key(anc, hit.is_del, hit.is_del ? hit.len : 0, iseq, nk)) return true;
-            if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 50) return true;
+            if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 900) return true;
             if (!is_tumor && !cache.active && raw_indels.find(nk) == raw_indels.end()) return true;
             bool has_mi = false; Hash128 mih{}; uint8_t mis = 0;
             Hash128 qh{}, mol_h{}; uint8_t mq = 0, f1r2 = 0, is_rev = 0, is_r2 = 0;

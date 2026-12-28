@@ -1,3 +1,6 @@
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #ifdef SOLVUS_HAVE_HTSLIB
 #include "solvus_core/indel_caller.hpp"
 
@@ -7,6 +10,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "solvus_core/gap_copies.hpp"
 #include "solvus_core/gap_model.hpp"
 #include "solvus_core/regions.hpp"
 
@@ -18,7 +22,8 @@ using namespace gap;
 
 // The explanation that keeps a gap from being called, in the vocabulary of the VCF filters
 const char* reason(const Model& model, const Verdict& v) {
-    const double inherited = v.inherited, hidden = model.as_hidden(v), alike = model.as_alike(v);
+    const double inherited = v.inherited, hidden = model.as_hidden(v), alike = model.as_alike(v), spliced = model.as_spliced(v);
+    if (spliced > std::max({inherited, hidden, alike})) return "ARTIFACT_SPLICED";
     if (alike > std::max(inherited, hidden)) return "ARTIFACT_SHARED";
     if (hidden > inherited) return "ARTIFACT_MAPQ";
     return v.pair[0] == v.to || v.pair[1] == v.to ? "GERMLINE" : "LOW_EV";
@@ -77,9 +82,19 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     threads = std::max(1, threads);
     std::vector<std::vector<noise::Interval>> asked(chroms.size());
     for (const auto& r : regions) asked[static_cast<size_t>(index(r.chrom))].push_back(r);
-    Reader reader(tumour, normal, fasta, std::move(asked), known, threads);
+    std::vector<std::pair<uint64_t, size_t>> order;  // of the doubtful bases
+    for (const auto& a : told.doubtful) order.push_back({known_key(number[static_cast<size_t>(a.contig)], a.pos0, a.base), order.size()});
+    std::sort(order.begin(), order.end());
+    Known doubtful;
+    for (const auto& [key, i] : order) doubtful.push_back(key);
+    Reader reader(tumour, normal, fasta, std::move(asked), known, doubtful, threads);
     const std::vector<Window> sample = reader.sample();
+    hints.spliced = reader.spliced();
     Model model(std::move(reader.bins), reader.labels, std::move(hints), threads);
+    const OnCopies on_copies(model.law.wrong_label, reader.wrong_base());
+    report.copies.resize(order.size());
+    NOISE_OMP(omp parallel for num_threads(threads) schedule(dynamic, 64))
+    for (int64_t k = 0; k < static_cast<int64_t>(order.size()); ++k) report.copies[order[static_cast<size_t>(k)].second] = on_copies(reader.base[static_cast<size_t>(k)]);
     model.learn(sample);
     report.rounds = model.rounds;
 
@@ -156,6 +171,9 @@ std::vector<IndelCall> call_indels(const std::string& tumour, const std::string&
     if (!std::isfinite(somatic + both)) throw std::runtime_error("the model of insertions and deletions met an undefined number");  // never told as "no variants"
     std::sort(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return std::tie(a.chrom, a.pos0, a.ref, a.alt, b.post) < std::tie(b.chrom, b.pos0, b.ref, b.alt, a.post); });
     out.erase(std::unique(out.begin(), out.end(), [](const IndelCall& a, const IndelCall& b) { return a.chrom == b.chrom && a.pos0 == b.pos0 && a.ref == b.ref && a.alt == b.alt; }), out.end());
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
     return out;
 }
 

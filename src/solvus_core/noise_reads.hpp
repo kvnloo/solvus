@@ -15,6 +15,10 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <cstdio>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 #include <deque>
 #include <memory>
 #include <stdexcept>
@@ -90,7 +94,11 @@ struct Reference {  // sequence around a window; positions are genomic
     int64_t start = 0, chrom_len = 0;
     void fetch(const faidx_t* fa, const std::string& chrom, int64_t s, int64_t e) {
         start = std::max<int64_t>(0, s);
-        const hts_pos_t cl = faidx_seq_len64(fa, chrom.c_str());
+        #if defined(HTS_VERSION) && HTS_VERSION >= 101700
+    const hts_pos_t cl = faidx_seq_len64(fa, chrom.c_str());
+#else
+    const hts_pos_t cl = static_cast<hts_pos_t>(faidx_seq_len(fa, chrom.c_str()));
+#endif
         chrom_len = cl > 0 ? static_cast<int64_t>(cl) : 0;
         hts_pos_t n = 0;
         char* q = faidx_fetch_seq64(fa, chrom.c_str(), start, e - 1, &n);
@@ -162,12 +170,85 @@ inline int gap_reach() {
 struct Block {
     int32_t ref, query, length;
 };  // aligned run; ref counted from the read's start
+constexpr int kHaplotype = 24;
+constexpr int64_t kMargin = 1200,
+                  kReach = 500;  // reference fetched around a window; reads are examined this far outside it
+// A handle keeps both the gap identity and its two live counts. Rehash
+// keeps references to these nodes valid; the last occurrence retires it.
+using Abundance = std::array<uint32_t, 2>;
+using LiveKeys = std::unordered_map<uint64_t, Abundance>;
 struct Gap {
     int32_t query;
-    uint64_t key;
     bool own = true, shared = false;
-};  // first base after a deletion or of an insertion; position, length and kind; own: the read's private one; shared:
-    // an event of other molecules too, not one of the normal's
+    LiveKeys::value_type* node;
+    uint64_t key() const { return node->first; }
+    int64_t position() const { return static_cast<int64_t>(key() >> 16); }
+    int64_t until() const { return position() + ((key() & 1) ? 0 : static_cast<int64_t>((key() >> 1) & 32767)); }
+    const Abundance& counts() const { return node->second; }
+    uint32_t depth() const { return counts()[0] + counts()[1]; }
+};
+struct Occurrences {
+    LiveKeys seen;
+    size_t singles = 0;
+    void clear() {
+        seen.clear();
+        singles = 0;
+    }
+    void include(const Gap& g, size_t library) {
+        auto& n = g.node->second;
+        const size_t before = size_t{n[0]} + n[1];
+        if (before == 0) ++singles;
+        if (before == 1) --singles;
+        ++n[library];
+    }
+    Gap arrive(int32_t q, uint64_t key, size_t library) {
+        Gap g{q, true, false, &*seen.try_emplace(key).first};
+        include(g, library);
+        return g;
+    }
+    void exclude(const Gap& g, size_t library) {
+        auto& n = g.node->second;
+        --n[library];
+        const size_t after = size_t{n[0]} + n[1];
+        if (after == 1) ++singles;
+        if (after == 0) --singles;
+    }
+    void retire(const Gap& g, size_t library) {
+        exclude(g, library);
+        if (g.depth() == 0) {
+            const uint64_t key = g.key();
+            seen.erase(key);
+        }
+    }
+};
+struct QuerySpan {
+    int32_t first = INT32_MAX, last = 0;  // inclusive, empty if first > last
+    void include(int32_t a, int32_t b) {
+        first = std::min(first, a);
+        last = std::max(last, b);
+    }
+};
+// A record stays contiguous, even if it exceeds an allocation page. Moving
+// a page owner cannot invalidate the bytes of any of its live records.
+struct Payload {
+    size_t room;
+    std::unique_ptr<uint8_t[]> data;
+    uint8_t* next;
+    explicit Payload(size_t n) : room(n), data(new uint8_t[n]), next(data.get()) {}
+    uint8_t* take(size_t n) {
+        auto* start = next;
+        room -= n;
+        next += n;
+        return start;
+    }
+    static size_t unit() {
+#if defined(_SC_PAGESIZE)
+        static const auto page = sysconf(_SC_PAGESIZE);
+        if (page > 0) return static_cast<size_t>(page);
+#endif
+        return BUFSIZ;
+    }
+};
 struct Mark {
     int32_t query;
     uint32_t what;
@@ -187,16 +268,50 @@ struct Read {
     bool reverse = false, f1r2 = false, second = false, clipped = false, any_gap = false;
     uint32_t common = 0;  // what the covariate codes of its bases have in common, and whether it has gaps of its own:
                           // set once its mismatches are classified
-    size_t bases = 0, phred = 0;  // where its bases and its qualities start
+    const uint8_t* bases = nullptr;
+    size_t page = 0;
+    int32_t origin = 0, kept = 0;
+    uint32_t entire[2] = {0, 0};  // events in the complete alignment, even if not in the current window
+    size_t packed() const { return (static_cast<size_t>(kept) + 1) / 2; }
+    const uint8_t* phred() const { return bases + packed(); }
+    uint8_t quality(int32_t q) const { return phred()[static_cast<size_t>(q - origin)]; }
     uint32_t block[2] = {0, 0}, gap[2] = {0, 0}, diff[2] = {0, 0}, mark[2] = {0, 0};
 };
+inline uint64_t raw_content(const Read&, const uint8_t*, const uint8_t*, bool);
 struct ReadSet {  // the reads of one library over one window
     std::vector<Read> reads;
     std::vector<Block> blocks;
     std::vector<Gap> gaps;
     std::vector<Diff> diffs;
     std::vector<Mark> marks;
-    std::vector<uint8_t> bases, phred;  // bases two a byte, as in BAM; qualities
+    std::vector<Payload> pages;
+    std::vector<std::pair<uint32_t, uint32_t>> hidden;
+    Occurrences* events = nullptr;
+    void store(Read& r, const uint8_t* seq, const uint8_t* qual, QuerySpan span) {
+        if (span.first <= span.last) {
+            // Retain the original packed orientation. This also preserves
+            // all bases touched by the votes on both sides of a candidate.
+            r.origin = std::max(0, span.first - kHaplotype) & ~1;
+            const auto stop = std::min<int64_t>(r.length, int64_t{span.last} + 1 + kHaplotype);
+            r.kept = static_cast<int32_t>(stop - r.origin);
+        }
+        const bool whole = r.kept == r.length, missing = qual[0] == 255;
+        const size_t n = static_cast<size_t>(r.kept), packed = r.packed();
+        const size_t bytes = packed + n + (whole ? 0 : sizeof(uint64_t));
+        if (pages.empty() || pages.back().room < bytes) pages.emplace_back(std::max(bytes, Payload::unit()));
+        r.page = pages.size() - 1;
+        auto* start = pages.back().take(bytes);
+        std::memcpy(start, seq + r.origin / 2, packed);
+        if (missing) std::fill_n(start + packed, n, uint8_t{30});
+        else std::memcpy(start + packed, qual + r.origin, n);
+        if (!whole) {
+            // Sort ties by the complete unprojected molecule, including the
+            // low nibble of its last byte. Keep this outside the visible span.
+            const uint64_t stamp = raw_content(r, seq, qual, missing);
+            std::memcpy(start + packed + n, &stamp, sizeof stamp);
+        }
+        r.bases = start;
+    }
     size_t spanned = 0;                 // reference positions, summed over reads
     void clear() {
         reads.clear();
@@ -204,19 +319,17 @@ struct ReadSet {  // the reads of one library over one window
         gaps.clear();
         diffs.clear();
         marks.clear();
-        bases.clear();
-        phred.clear();
+        pages.clear();
         spanned = 0;
     }
-    // Kept descriptors are in original file order, before this window's
-    // sort and mismatch annotations. Their byte ranges were appended in
-    // the same order: sliding them left cannot overwrite an unread range.
-    void keep(const std::vector<Read>& next) {
+    // next is in file order. Surviving reads on one page are consecutive.
+    // Keep the owner once; only the small CIGAR ranges need to slide.
+    void keep(const std::vector<Read>& next, size_t library) {
         reads.clear();
         diffs.clear();
         marks.clear();
         spanned = 0;
-        size_t b = 0, q = 0, c = 0, g = 0;
+        size_t owner = 0, previous = pages.size(), c = 0, g = 0, from = 0;
         const auto slide = [](auto& v, size_t& to, size_t from, size_t n) {
             if (n && from != to) std::memmove(v.data() + to, v.data() + from, n * sizeof(v[0]));
             const size_t first = to;
@@ -224,27 +337,30 @@ struct ReadSet {  // the reads of one library over one window
             return first;
         };
         for (Read r : next) {
-            const auto length = static_cast<size_t>(r.length);
-            r.bases = slide(bases, b, r.bases, (length + 1) / 2);
-            r.phred = slide(phred, q, r.phred, length);
+            if (previous != r.page) {
+                previous = r.page;
+                if (owner != previous) pages[owner] = std::move(pages[previous]);
+                ++owner;
+            }
+            r.page = owner - 1;
             r.block[0] = static_cast<uint32_t>(slide(blocks, c, r.block[0], r.block[1] - r.block[0]));
             r.block[1] = static_cast<uint32_t>(c);
+            // Only the ranges between survivors retire. Moving a survivor
+            // left cannot overwrite an untouched range farther to its right.
+            while (from < r.gap[0]) events->retire(gaps[from++], library);
+            from = r.gap[1];
             r.gap[0] = static_cast<uint32_t>(slide(gaps, g, r.gap[0], r.gap[1] - r.gap[0]));
             r.gap[1] = static_cast<uint32_t>(g);
             reads.push_back(r);
             spanned += static_cast<size_t>(r.end - r.start);
         }
-        bases.resize(b);
-        phred.resize(q);
+        while (from < gaps.size()) events->retire(gaps[from++], library);
+        pages.erase(pages.begin() + static_cast<std::ptrdiff_t>(owner), pages.end());
         blocks.resize(c);
         gaps.resize(g);
-        for (auto& gap : gaps) {
-            gap.own = true;
-            gap.shared = false;
-        }
     }
     int base(const Read& r, int32_t q) const {
-        return kNibble[(bases[r.bases + static_cast<size_t>(q >> 1)] >> ((~q & 1) << 2)) & 15];
+        return kNibble[(r.bases[static_cast<size_t>((q - r.origin) >> 1)] >> ((~q & 1) << 2)) & 15];
     }
     uint64_t content(const Read& r) const;  // a number made of a read's place, bases and qualities
 };
@@ -263,19 +379,29 @@ inline uint64_t mix(uint64_t x) {
     x *= 0xc4ceb9fe1a85ec53ULL;
     return x ^ (x >> 33);
 }
-inline uint64_t ReadSet::content(const Read& r) const {
+inline uint64_t raw_content(const Read& r, const uint8_t* seq, const uint8_t* qual, bool missing) {
     uint64_t h = mix(static_cast<uint64_t>(r.start)) + static_cast<uint64_t>(r.length) * 512 +
                  static_cast<uint64_t>(r.mapq) * 2 + r.second;
-    const auto add = [&h](const uint8_t* p, size_t n) {
+    const auto add = [&h](const uint8_t* p, size_t n, bool uniform) {
         uint64_t x = 0;
-        for (; n >= 8; p += 8, n -= 8) std::memcpy(&x, p, 8), h = mix(h + x);
+        if (uniform) std::memset(&x, 30, sizeof x);
+        for (; n >= 8; p += 8, n -= 8) {
+            if (!uniform) std::memcpy(&x, p, 8);
+            h = mix(h + x);
+        }
         x = 0;
-        for (size_t i = 0; i < n; ++i) x = x << 8 | p[i];
+        for (size_t i = 0; i < n; ++i) x = x << 8 | (uniform ? 30u : p[i]);
         h = mix(h + x);
     };
-    add(bases.data() + r.bases, static_cast<size_t>(r.length + 1) / 2);
-    add(phred.data() + r.phred, static_cast<size_t>(r.length));
+    add(seq, (static_cast<size_t>(r.length) + 1) / 2, false);
+    add(qual, static_cast<size_t>(r.length), missing);
     return h;
+}
+inline uint64_t ReadSet::content(const Read& r) const {
+    if (r.kept == r.length) return raw_content(r, r.bases, r.phred(), false);
+    uint64_t stamp;
+    std::memcpy(&stamp, r.phred() + r.kept, sizeof stamp);
+    return stamp;
 }
 // mapping quality, capped by the margin over the next best alignment and by an implausible mate
 inline int effective_mapq(const bam1_t* b) {
@@ -325,14 +451,14 @@ inline void packed_differences(const Reference& ref, const uint8_t* seq, int64_t
 }
 inline void find_diffs(const Reference& ref, const Read& r, const Block& b, ReadSet& s) {
     const int64_t pos = r.start + b.ref;
-    packed_differences(ref, s.bases.data() + r.bases, pos, b.query, b.length, [&](int64_t at) {
+    packed_differences(ref, r.bases, pos, b.query - r.origin, b.length, [&](int64_t at) {
         const int32_t q = static_cast<int32_t>(b.query + (at - pos));
         const int x = s.base(r, q), rb = ref.code[static_cast<size_t>(at - ref.start)];
         if (rb >= 0 && x != rb) s.diffs.push_back({static_cast<int32_t>(at - r.start), q, static_cast<int8_t>(x)});
     });
 }
 // lays one alignment out: bases, qualities, aligned blocks, gaps
-inline void add_read(const bam1_t* b, ReadSet& out) {
+inline void add_read(const bam1_t* b, ReadSet& out, size_t library, int64_t from, int64_t to, bool survey) {
     const auto& c = b->core;
     Read r;
     r.start = c.pos;
@@ -346,16 +472,8 @@ inline void add_read(const bam1_t* b, ReadSet& out) {
     r.second = c.flag & BAM_FREAD2;
     const bool first = !(c.flag & BAM_FPAIRED) || (c.flag & BAM_FREAD1);
     r.f1r2 = first ? !r.reverse : r.second && r.reverse;
-    const size_t n = static_cast<size_t>(r.length);
-    const uint8_t *seq = bam_get_seq(b), *qual = bam_get_qual(b);
-    r.bases = out.bases.size();
-    r.phred = out.phred.size();
-    out.bases.insert(out.bases.end(), seq, seq + (n + 1) / 2);
-    if (n && qual[0] == 255)
-        out.phred.resize(r.phred + n,
-                         30);  // no qualities: all alike, at any level; how often such bases err is learned
-    else
-        out.phred.insert(out.phred.end(), qual, qual + n);
+    QuerySpan span;
+    if (survey) span.include(0, r.length - 1);  // histogram consumes all the quality codes
     r.block[0] = static_cast<uint32_t>(out.blocks.size());
     r.gap[0] = static_cast<uint32_t>(out.gaps.size());
     const uint32_t* cigar = bam_get_cigar(b);
@@ -364,7 +482,19 @@ inline void add_read(const bam1_t* b, ReadSet& out) {
     for (uint32_t i = 0; i < c.n_cigar; ++i) {
         const int op = bam_cigar_op(cigar[i]), len = bam_cigar_oplen(cigar[i]);
         if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-            out.blocks.push_back({static_cast<int32_t>(p), q, len});
+            // Joining adjacent CIGAR runs is legal exactly when their
+            // query and reference maps have the same slope and intercept.
+            const int64_t x = std::max(p, from - r.start), y = std::min(p + len, to - r.start);
+            if (x < y) {
+                const int32_t pos = static_cast<int32_t>(x), begin = q + static_cast<int32_t>(x - p),
+                              used = static_cast<int32_t>(y - x);
+                if (out.blocks.size() != r.block[0] &&
+                    int64_t{out.blocks.back().ref} + out.blocks.back().length == x &&
+                    out.blocks.back().query + out.blocks.back().length == begin)
+                    out.blocks.back().length += used;
+                else out.blocks.push_back({pos, begin, used});
+                span.include(begin, begin + used - 1);
+            }
             if (last < 0 && r.clipped) r.clip_left = q;
             p += len;
             q += len;
@@ -372,8 +502,12 @@ inline void add_read(const bam1_t* b, ReadSet& out) {
             tail = 0;
         } else if (op == BAM_CINS || op == BAM_CDEL) {
             const uint64_t where = static_cast<uint64_t>(r.start + p) << 16;
-            out.gaps.push_back(
-                {q, where | (static_cast<uint64_t>(std::min(len, 32767)) << 1) | (op == BAM_CINS), true});
+            const uint64_t number = where | (static_cast<uint64_t>(std::min(len, 32767)) << 1) | (op == BAM_CINS);
+            out.gaps.push_back(out.events->arrive(q, number, library));
+            if (op == BAM_CDEL && r.start + p < to && r.start + p + len > from) {
+                const int32_t before = std::max(0, q - 1);
+                span.include(before, before);  // lacks_base can request this even with no visible alignment
+            }
             (op == BAM_CINS ? static_cast<int64_t&>(lead) : p) += op == BAM_CINS ? 0 : len;
             if (op == BAM_CINS) q += len;
         } else if (op == BAM_CREF_SKIP) {
@@ -400,17 +534,60 @@ inline void add_read(const bam1_t* b, ReadSet& out) {
                mate_reverse = c.flag & BAM_FMREVERSE;
     if (placed && (!mate_reverse || (!r.reverse && c.isize > 0)))
         r.mate_five = static_cast<uint64_t>((mate_reverse ? r.start + c.isize : c.mpos) + 100000) * 2 + mate_reverse;
+    out.store(r, bam_get_seq(b), bam_get_qual(b), span);
     out.reads.push_back(r);
 }
 // Reads of one library along one chromosome, in order, each decoded once: a window takes those that overlap it, the
 // next one starts with what still reaches into it.
+// Make a local view of the still resident record. Its prior descriptor was
+// already copied to the pending list; retirement uses whole event ranges.
+inline void view_of(Read& r, const ReadSet& s, int64_t from, int64_t to) {
+    const int64_t left = from - r.start, right = to - r.start;
+    QuerySpan need;
+    if (r.block[0] != r.block[1]) {
+        auto first = s.blocks.begin() + r.block[0], last = s.blocks.begin() + r.block[1];
+        if (int64_t{first->ref} + first->length <= left)
+            first = std::upper_bound(first + 1, last, left,
+                [](int64_t a, const Block& b) { return a < int64_t{b.ref} + b.length; });
+        if (first != last && (last - 1)->ref >= right)
+            last = std::lower_bound(first, last, right, [](const Block& b, int64_t a) { return b.ref < a; });
+        r.block[0] = static_cast<uint32_t>(first - s.blocks.begin());
+        r.block[1] = static_cast<uint32_t>(last - s.blocks.begin());
+        if (first != last) {
+            const auto& end = *(last - 1);
+            need.include(first->query + static_cast<int32_t>(std::max<int64_t>(0, left - first->ref)),
+                         end.query + static_cast<int32_t>(std::min<int64_t>(right - end.ref, end.length)) - 1);
+        }
+    }
+    r.entire[0] = r.gap[0];
+    r.entire[1] = r.gap[1];
+    if (r.gap[0] == r.gap[1]) return;
+    const auto l = s.gaps.begin() + r.gap[0], h = s.gaps.begin() + r.gap[1];
+    // In CIGAR order the deletion ends, start positions and query
+    // positions are all nondecreasing, including coincident insertions.
+    auto first = l, last = h;
+    if (l->until() < from)
+        first = std::lower_bound(l + 1, h, from, [](const Gap& g, int64_t a) { return g.until() < a; });
+    if (first != last && (last - 1)->position() > to)
+        last = std::upper_bound(first, last - 1, to, [](int64_t a, const Gap& g) { return a < g.position(); });
+    if (first != last) need.include(std::max(0, first->query - 1), (last - 1)->query);
+    if (need.first <= need.last) {
+        const int reach = std::max({mark_reach(), near_reach(), gap_reach() + 1});
+        while (first != l && (first - 1)->query >= need.first - reach) --first;
+        while (last != h && last->query <= int64_t{need.last} + reach) ++last;
+    }
+    r.gap[0] = static_cast<uint32_t>(first - s.gaps.begin());
+    r.gap[1] = static_cast<uint32_t>(last - s.gaps.begin());
+}
 class Stream {
   public:
-    bool look_for_barcodes = false;
+    bool look_for_barcodes = false, survey = false;
     int64_t reads = 0, barcoded = 0;
-    explicit Stream(Alignments& alignments) : file(alignments) {}
+    Stream(Alignments& input, Occurrences& count, size_t number) : file(input), live(count), library(number) {}
     void seek(const std::string& chrom, int64_t start, int64_t end) {
+        stop = end + kMargin;
         held.clear();
+        held.events = &live;
         more = false;
         const int tid = bam_name2id(file.header.get(), chrom.c_str());
         if (tid < 0) return;
@@ -422,7 +599,7 @@ class Stream {
     // `most` positions, but not before `least`. Returns up to where all reads are held.
     int64_t read_until(int64_t from, int64_t to, int64_t least, size_t most) {
         while (more && next->core.pos < to && (held.spanned <= most || next->core.pos < least)) {
-            if (bam_endpos(next.get()) > from) add_read(next.get(), held);
+            if (bam_endpos(next.get()) > from) add_read(next.get(), held, library, from - kMargin, stop, survey);
             if (look_for_barcodes) {
                 ++reads;
                 barcoded += has_barcode(next.get());
@@ -435,11 +612,21 @@ class Stream {
     void take(const Interval& iv, const Reference& ref, ReadSet& out, bool again) {
         std::swap(out, held);
         held.clear();
+        out.hidden.clear();
         size_t n = 0;
         for (size_t i = 0; i < out.reads.size(); ++i) {
             Read r = out.reads[i];
             if (again && r.end > iv.end) held.reads.push_back(r);
-            if (r.start >= iv.end || r.end <= iv.start) continue;
+            if (r.start >= iv.end || r.end <= iv.start) {
+                // A stream can have buffered more reads than its partner.
+                // Their nodes stay alive, but they do not supply evidence.
+                if (r.gap[0] != r.gap[1]) {
+                    out.hidden.emplace_back(r.gap[0], r.gap[1]);
+                    for (uint32_t j = r.gap[0]; j < r.gap[1]; ++j) live.exclude(out.gaps[j], library);
+                }
+                continue;
+            }
+            view_of(r, out, iv.start - kMargin, iv.end + kMargin);
             r.diff[0] = static_cast<uint32_t>(out.diffs.size());
             for (uint32_t k = r.block[0]; k < r.block[1]; ++k) find_diffs(ref, r, out.blocks[k], out);
             r.diff[1] = static_cast<uint32_t>(out.diffs.size());
@@ -462,8 +649,12 @@ class Stream {
         }
     }
 
+    void restore_buffer(const ReadSet& out) {
+        for (const auto& range : out.hidden)
+            for (uint32_t i = range.first; i < range.second; ++i) live.include(out.gaps[i], library);
+    }
     void give_back(ReadSet& out, bool again, size_t normal) {
-        if (again) out.keep(held.reads);
+        if (again) out.keep(held.reads, library);
         else if (out.spanned > 2 * normal) out = ReadSet{};
         else out.clear();
         held.reads.clear();
@@ -471,7 +662,10 @@ class Stream {
     }
 
   private:
+    int64_t stop = 0;
     Alignments& file;
+    Occurrences& live;
+    size_t library;
     Handle<hts_itr_t> it;
     Handle<bam1_t> next = Handle<bam1_t>(bam_init1());
     ReadSet held;
@@ -527,9 +721,7 @@ inline const std::array<uint32_t, 256>& quality_field() {
     }();
     return t;
 }
-inline void set_common(const ReadSet& s, Read& r) {
-    r.any_gap = false;
-    for (uint32_t i = r.gap[0]; i < r.gap[1]; ++i) r.any_gap |= s.gaps[i].own;
+inline void set_common(const ReadSet&, Read& r) {
     r.common = field(kMapQ, mapping_level(r.mapq)) | field(kReadEnd, 2) | field(kClip, r.clipped ? 1 : 2) |
                field(kNear, 3) | field(kIndel, r.any_gap) | field(kStrand, r.reverse) | field(kOrient, r.f1r2);
 }
@@ -562,10 +754,9 @@ inline void describe(const ReadSet& s, const Read& r, std::vector<uint32_t>& cod
     from = std::max(0, from);
     to = std::min(n, to);
     if (code.size() < static_cast<size_t>(n)) code.resize(static_cast<size_t>(n));
-    const uint8_t* phred = s.phred.data() + r.phred;
     const std::array<uint32_t, 256>& by_quality = quality_field();
     uint32_t* w = code.data();
-    for (int q = from; q < to; ++q) w[q] = by_quality[phred[q]] | r.common;
+    for (int q = from; q < to; ++q) w[q] = by_quality[r.quality(q)] | r.common;
     const auto lower = [&](int first, int last, int ax,
                            auto&& level_of) {  // take the lower level of an axis over a stretch
         for (int q = std::max(from, first); q < std::min(to, last); ++q)
@@ -624,7 +815,7 @@ inline void describe(const ReadSet& s, const Read& r, std::vector<uint32_t>& cod
 }
 // the same for one base
 inline uint32_t describe_base(const ReadSet& s, const Read& r, int q) {
-    uint32_t c = quality_field()[s.phred[r.phred + static_cast<size_t>(q)]] | r.common;
+    uint32_t c = quality_field()[r.quality(q)] | r.common;
     const auto set = [&](int ax, int l) {
         c = (c & ~mask(ax)) | field(ax, l);
     };
@@ -668,7 +859,7 @@ inline bool read_base(const ReadSet& s, const Read* r, int64_t p, Base& o) {
     o.query = query_index(s, *r, p);
     if (o.query < 0) return false;
     o.allele = s.base(*r, o.query);
-    o.quality = s.phred[r->phred + static_cast<size_t>(o.query)];
+    o.quality = r->quality(o.query);
     o.read = r;
     return o.allele >= 0;
 }
@@ -842,9 +1033,9 @@ inline bool lacks_base(const ReadSet& s, const Fragment* f, int n, int64_t p, ui
             if (!r || p < r->start || p >= r->end) continue;
             for (uint32_t k = r->gap[0]; k < r->gap[1]; ++k) {
                 const Gap& g = s.gaps[k];
-                const int64_t from = static_cast<int64_t>(g.key >> 16);
+                const int64_t from = g.position();
                 if (from > p) break;
-                if ((g.key & 1) || p >= from + static_cast<int64_t>((g.key >> 1) & 32767)) continue;
+                if ((g.key() & 1) || p >= g.until()) continue;
                 Base x, y;
                 if (read_base(s, f[i].a, p, x) || read_base(s, f[i].b, p, y)) return false;  // the mates disagree
                 code = describe_base(s, *r, std::max(0, g.query - 1));
@@ -887,7 +1078,7 @@ struct Outline {
             for (const Read* r : {f[i].a, f[i].b})
                 if (r && r->start < hi && r->end > lo)
                     for (uint32_t k = r->gap[0]; k < r->gap[1]; ++k) {
-                        const uint64_t key = s.gaps[k].key;
+                        const uint64_t key = s.gaps[k].key();
                         if (key & 1) continue;
                         const int64_t p = static_cast<int64_t>(key >> 16), from = std::max(lo, p),
                                       to = std::min(hi, p + static_cast<int64_t>((key >> 1) & 32767));
@@ -1375,7 +1566,6 @@ inline void repeat_classes(const Reference& reference, int64_t lo, int64_t hi, u
         *out++ = std::max({at(i - 1), at(i), at(i + 1)});
     }
 }
-constexpr int kHaplotype = 24;
 inline int copy_reach() {
     return std::min(1200, static_cast<int>(600));
 }  // bases on either side taken from the reads that carry the allele; distance searched for a copy
@@ -1434,12 +1624,26 @@ inline uint32_t chance_limit(double lambda, double trials, uint32_t depth) {
 struct CodeTable {                                           // molecules by covariate code
     using Matches = std::array<std::array<uint32_t, 4>, 8>;  // [base quality][base]: the eight qualities of a code lie
                                                              // next to each other; of a sample of the molecules
-    std::vector<int32_t> slot = std::vector<int32_t>(static_cast<size_t>(1) << (kCodeBits - 3), -1);
+    // The subscript omits quality. Split its remaining address bits in
+    // half and allocate a leaf only when it acquires an actual count.
+    static constexpr unsigned digits = kCodeBits - 3, low = digits / 2;
+    static constexpr size_t width = size_t{1} << low;
+    using Page = std::array<int32_t, width>;
+    std::array<std::unique_ptr<Page>, size_t{1} << (digits - low)> slot{};
+    void release_index() {
+        for (auto& p : slot) p.reset();
+    }
     std::vector<uint32_t> code;                     // without the base quality
     std::deque<Matches> matches;                    // addresses stay valid
     std::unordered_map<uint32_t, uint64_t> errors;  // code * 12 + substitution
     Matches& at(uint32_t c) {
-        int32_t& i = slot[c >> 3];
+        const uint32_t key = c >> 3;
+        auto& page = slot[key >> low];
+        if (!page) {
+            page = std::make_unique<Page>();
+            page->fill(-1);
+        }
+        int32_t& i = (*page)[key & (width - 1)];
         if (i < 0) {
             i = static_cast<int32_t>(code.size());
             code.push_back(c >> 3);
@@ -1488,8 +1692,6 @@ constexpr int64_t kIndexCell = 16384,
 inline double trials() {
     return 100000;
 }  // chance may make one shared event in so many positions
-constexpr int64_t kMargin = 1200,
-                  kReach = 500;  // reference fetched around a window; reads are examined this far outside it
 
 // ----------------------------------------------------------------------------------------------------------------
 // evidence of one window
@@ -1598,20 +1800,16 @@ class Window {
             counter.begin(wide);
             each_molecule(w, [&](const Fragment* f, int n) { counter.add(sets[w], f, n, s0, e0, ref, counts[w]); });
             counter.end(s0, ref, counts[w], &shown[w]);
-            // Stream::take may have decoded later reads. The gap buffer also
-            // holds their events; only the reads in this window are evidence.
-            for (const Read& r : sets[w].reads)
-                for (uint32_t k = r.gap[0]; k < r.gap[1]; ++k) {
-                    const Gap& g = sets[w].gaps[k];
-                    const int64_t p = static_cast<int64_t>(g.key >> 16),
-                                  len = g.key & 1 ? 0 : static_cast<int64_t>((g.key >> 1) & 32767);
-                    const int64_t a = std::clamp<int64_t>(p - gap_reach(), s0, e0),
-                                  b = std::clamp<int64_t>(p + len + gap_reach(), s0, e0);
-                    if (b > a) {
-                        ++gap_cover[at(a)];
-                        --gap_cover[at(b)];
-                    }
+            const auto add_gap = [&](const Gap& g) {
+                const int64_t a = std::clamp<int64_t>(g.position() - gap_reach(), s0, e0),
+                              b = std::clamp<int64_t>(g.until() + gap_reach(), s0, e0);
+                if (b > a) {
+                    ++gap_cover[at(a)];
+                    --gap_cover[at(b)];
                 }
+            };
+            for (const Read& r : sets[w].reads)
+                for (uint32_t k = r.gap[0]; k < r.gap[1]; ++k) add_gap(sets[w].gaps[k]);
         }
         for (size_t i = 1; i <= wide; ++i) gap_cover[i] += gap_cover[i - 1];
     }
@@ -1659,36 +1857,43 @@ class Window {
             });
         }
         {
-            std::unordered_map<uint64_t, std::array<int, 2>> seen;
-            double bases = 1, once = 0;
-            for (int w = 0; w < 2; ++w) {
-                for (const Read& r : sets[w].reads) {
-                    bases += static_cast<double>(r.end - r.start);
-                    for (uint32_t k = r.gap[0]; k < r.gap[1]; ++k)
-                        ++seen[sets[w].gaps[k].key][static_cast<size_t>(w)];
-                }
-            }
-            for (const auto& g : seen) once += g.second[0] + g.second[1] == 1;
-            const double e = once / bases / 4;
-            std::unordered_map<uint32_t, uint32_t> limit;
+            // Both the numerator and denominator count only participants.
+            // A participant's full alignment matters, not just its view.
+            double bases = 1;
             for (int w = 0; w < 2; ++w)
-                for (Read& r : sets[w].reads)
+                for (const Read& r : sets[w].reads) bases += static_cast<double>(r.end - r.start);
+            const double e = static_cast<double>(sets[0].events->singles) / bases / 4;
+            std::unordered_map<uint32_t, uint32_t> limit;
+            const uint32_t far = chance_limit(60 * e, 4 * trials(), 60);
+            for (int w = 0; w < 2; ++w)
+                for (Read& r : sets[w].reads) {
+                    r.any_gap = false;
                     for (uint32_t i = r.gap[0]; i < r.gap[1]; ++i) {
                         Gap& g = sets[w].gaps[i];
-                        const auto& c = seen[g.key];
-                        const int64_t p = static_cast<int64_t>(g.key >> 16);
-                        uint32_t d = 60, dn = 0;
+                        const auto& c = g.counts();
+                        const int64_t p = g.position();
+                        uint32_t bound = far, dn = 0;
                         if (p >= s0 && p < e0) {
                             dn = total(counts[1][at(p)]);
-                            d = dn + total(counts[0][at(p)]);
+                            const uint32_t d = dn + total(counts[0][at(p)]);
+                            auto it = limit.find(d);
+                            if (it == limit.end())
+                                it = limit.emplace(d, chance_limit(std::max(1u, d) * e, 4 * trials(), d)).first;
+                            bound = it->second;
                         }
-                        auto it = limit.find(d);
-                        if (it == limit.end())
-                            it = limit.emplace(d, chance_limit(std::max(1u, d) * e, 4 * trials(), d)).first;
-                        g.own = static_cast<uint32_t>(c[0] + c[1]) < it->second;
-                        const bool in_normal = looks_inherited(c[1], dn, 4 * e);
-                        g.shared = !g.own && !in_normal;
+                        g.own = g.depth() < bound;
+                        g.shared = !g.own && !looks_inherited(c[1], dn, 4 * e);
+                        r.any_gap |= g.own;
                     }
+                    // A far event can still affect every base on the read.
+                    // No query can see it except through this existential bit.
+                    const auto some_own = [&](uint32_t start, uint32_t stop) {
+                        for (uint32_t i = start; i < stop; ++i)
+                            if (sets[w].gaps[i].depth() < far) return true;
+                        return false;
+                    };
+                    r.any_gap = r.any_gap || some_own(r.entire[0], r.gap[0]) || some_own(r.gap[1], r.entire[1]);
+                }
         }
         for (int w = 0; w < 2; ++w)
             for (Mark& m : sets[w].marks) m.linked = shared[m.what] > 0;
@@ -2532,6 +2737,7 @@ inline int64_t stored_bytes(const Alignments& a, const Interval& iv) {
 struct Worker {  // every thread opens its own files
     Alignments tumour, normal;
     Handle<faidx_t> fasta;
+    Occurrences live;
     Stream stream[2];
     ReadSet reads[2];
     Reference ref;
@@ -2539,7 +2745,7 @@ struct Worker {  // every thread opens its own files
         : tumour(t, f, opened),
           normal(m, f, opened + 1),
           fasta(fai_load(f.c_str())),
-          stream{Stream(tumour), Stream(normal)} {
+          stream{Stream(tumour, live, 0), Stream(normal, live, 1)} {
         if (!fasta) throw std::runtime_error("cannot open reference " + f);
     }
     // examines [first, last) of the windows, in order: neighbours are read in one go, a pile-up in as many pieces as it
@@ -2558,7 +2764,11 @@ struct Worker {  // every thread opens its own files
                     const bool again = to < window[k].end || k + 1 < j;
                     for (int l = 0; l < 2; ++l) stream[l].take(iv, ref, reads[l], again);
                     body(iv);
+                    // A gap key can be shared between libraries. Restore both
+                    // buffers before either stream retires its last reference.
+                    for (int l = 0; l < 2; ++l) stream[l].restore_buffer(reads[l]);
                     for (int l = 0; l < 2; ++l) stream[l].give_back(reads[l], again, kWindowBases);
+                    if (!again) live.clear();
                 }
         }
     }
@@ -2632,6 +2842,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
         const auto open = [&] {
             auto worker = std::make_unique<Worker>(tumour, normal, fasta, opened);
             worker->stream[0].look_for_barcodes = look_for_barcodes;
+            for (Stream& s : worker->stream) s.survey = look_for_barcodes;
             return worker;
         };
         NOISE_OMP(omp parallel num_threads(std::max(1, threads))) {
@@ -2720,8 +2931,7 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                 for (const Read& r : w.reads[l].reads) {
                     seen[t].span[l] += r.end - r.start;
                     uint32_t of[256] = {};
-                    for (size_t q = r.phred; q < r.phred + static_cast<size_t>(r.length); ++q)
-                        ++of[w.reads[l].phred[q]];
+                    for (size_t q = 0; q < static_cast<size_t>(r.length); ++q) ++of[r.phred()[q]];
                     for (int q = 0; q < 256; ++q)
                         if (of[q]) seen[t].bases[l][quality_level(q)] += of[q];
                 }
@@ -2829,7 +3039,10 @@ void collect(const std::string& tumour, const std::string& normal, const std::st
                     part[t].sites.shrink_to_fit();
                 }
             },
-            [&](std::unique_ptr<Totals> mine) { totals.push_back(std::move(mine)); });
+            [&](std::unique_ptr<Totals> mine) {
+                for (auto& table : mine->codes) table.release_index();
+                totals.push_back(std::move(mine));
+            });
         now.insert(now.end(), which.begin(), which.end());
         double sites = 0;
         for (int64_t t : which) sites += static_cast<double>(part[static_cast<size_t>(t)].sites.size());
