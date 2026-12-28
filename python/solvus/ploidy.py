@@ -1865,7 +1865,7 @@ def _pelt_joint(
     for t in range(min_seg, m + 1):
         new_s = t - min_seg
         if new_s >= min_seg:
-            cand_starts = np.append(cand_starts, new_s)
+            cand_starts = np.concatenate((cand_starts, np.asarray(new_s, dtype=cand_starts.dtype).ravel()))
         nl = (t - cand_starts).astype(np.float64)
         sl1 = pl1[t] - pl1[cand_starts]
         sl2 = pl2[t] - pl2[cand_starts]
