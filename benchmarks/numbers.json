@@ -1,8 +1,8 @@
 {
   "package": "solvus",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "license": "Apache-2.0",
-  "source_sha256": "e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9",
+  "source_sha256": "f5651c08209a5b4f7bce9526169de5d6f89cdb9df952da847a90bbd0a42eca3e",
   "source_sha256_scope": "SHA-256 of sorted `<sha256>  <relpath>\\n` lines (same recipe as v0.4.0) over tracked *.hpp, *.cpp, *.py under src/ and python/, plus setup.py and pyproject.toml.",
   "baseline_v020_commit": "0cb5bf1d1e363fe9c2b2fcc58bab85dffdc325ea",
   "baseline_v020_source_sha256": "dbc5977d09482f5e029a6b1a3a1ed1b2e411dca9278b4cb0fca170eaf34b9478",
@@ -13330,5 +13330,119 @@
       "unswept": 0
     },
     "pytest_count": 238
+  },
+  "v013_release": {
+    "version": "0.13.0",
+    "base_version": "0.12.0",
+    "base_commit": "9f8ae1d76d66b44ff2ddc2242446be75c41c4863",
+    "source_sha256": "f5651c08209a5b4f7bce9526169de5d6f89cdb9df952da847a90bbd0a42eca3e",
+    "source_sha256_files": 33,
+    "hardware": "c3d-highcpu-16 (16 vCPU, 24 GiB RAM, warm-cache symmetric AB/BA)",
+    "open_11_sr_snv_mean": {
+      "v012": 0.855862,
+      "v013": 0.855494
+    },
+    "open_11_sr_indel_mean": {
+      "v012": 0.589589,
+      "v013": 0.590224
+    },
+    "open_11_sr_wall_s": {
+      "v012": 608.73,
+      "v013": 651.76
+    },
+    "open_12_wall_s": {
+      "v012": 648.32,
+      "v013": 696.12
+    },
+    "all_20_wall_s": {
+      "v012": 1214.14,
+      "v013": 1278.54
+    },
+    "extra_lr5_wall_s": {
+      "v012": 835.89,
+      "v013": 880.45
+    },
+    "nulls_19_of_19_zero_fp": true,
+    "bgzf_hg008_hifi_chr19": {
+      "l1": {
+        "bytes": 1827967614,
+        "n_snv": 125,
+        "n_ind": 141,
+        "sha": "ecf4fb2081481478"
+      },
+      "l9": {
+        "bytes": 1504337558,
+        "n_snv": 125,
+        "n_ind": 141,
+        "sha": "ecf4fb2081481478"
+      },
+      "exact_pass_match": true
+    },
+    "regression_suites_9_of_9": {
+      "tests/test_preempt_cnv_sccnv.py": {
+        "v012_rc": 1,
+        "v012_summary": "22 failed, 8 passed in 99.36s (0:01:39)",
+        "v013_rc": 0,
+        "v013_summary": "30 passed in 211.47s (0:03:31)"
+      },
+      "tests/test_preempt_somatic_cpp.py": {
+        "v012_rc": 1,
+        "v012_summary": "8 failed, 6 passed, 1 warning in 56.73s",
+        "v013_rc": 0,
+        "v013_summary": "14 passed, 1 warning in 56.26s"
+      },
+      "tests/test_bam_safety_and_qual.py": {
+        "v012_rc": 1,
+        "v012_summary": "1 failed, 6 passed in 1.87s",
+        "v013_rc": 0,
+        "v013_summary": "7 passed in 2.76s"
+      },
+      "tests/test_bases.py": {
+        "v012_rc": 1,
+        "v012_summary": "1 failed, 2 passed in 196.40s (0:03:16)",
+        "v013_rc": 0,
+        "v013_summary": "3 passed in 193.91s (0:03:13)"
+      },
+      "tests/test_bam_padding.py": {
+        "v012_rc": 1,
+        "v012_summary": "1 failed, 1 passed in 7.41s",
+        "v013_rc": 0,
+        "v013_summary": "2 passed in 7.83s"
+      },
+      "tests/test_bam_sequence.py": {
+        "v012_rc": 1,
+        "v012_summary": "2 failed in 9.40s",
+        "v013_rc": 0,
+        "v013_summary": "2 passed in 10.76s"
+      },
+      "tests/test_unnamed_records.py": {
+        "v012_rc": 1,
+        "v012_summary": "2 failed in 8.02s",
+        "v013_rc": 0,
+        "v013_summary": "2 passed in 9.93s"
+      },
+      "tests/test_normal_frontier.py": {
+        "v012_rc": 1,
+        "v012_summary": "1 failed in 12.33s",
+        "v013_rc": 0,
+        "v013_summary": "1 passed in 12.57s"
+      },
+      "tests/test_gap_depth.py": {
+        "v012_rc": 1,
+        "v012_summary": "1 failed, 1 passed in 18.73s",
+        "v013_rc": 0,
+        "v013_summary": "2 passed in 20.00s"
+      }
+    },
+    "c3_inventory_v013": {
+      "total": 158,
+      "INFRA/TILE": 85,
+      "DERIVED": 29,
+      "CLIFF/HEURISTIC": 23,
+      "HARMLESS_FLAT": 21,
+      "unswept": 0
+    },
+    "pytest_count": 293,
+    "pytest_files": 38
   }
 }

@@ -2,6 +2,23 @@
 
 All notable changes to SOLVUS are documented in this file.
 
+## [0.13.0] - 2026-12-28
+
+### Added & Changed
+- **Depth-, dispersion-, and quality-calibrated somatic, CNV, ploidy & scCNV engines (`noise_field.hpp`, `bam_scanner.hpp`, `gap_model.hpp`, `ploidy.py`, `sccnv.py`):**
+  - Calibrates low-VAF somatic SNV calling in deep regions embedded within shallow genomes (`NoiseField`), fits per-tile `8`-tile spatial error dispersion (`bam_scanner.hpp`), unifies `QUAL='*'` Q30 handling across both SNV and indel engines, and learns indel allele-fraction shares directly from indels (`gap_model.hpp`).
+  - Replaces homoscedastic CNV/scCNV/ploidy noise assumptions with uneven-noise variance calibration, Beta-Binomial BAF overdispersion learning (`ploidy.py`), and per-cell overdispersed scCNV ARD (`sccnv.py`).
+- **Carried-base formalin deamination cure (`noise_field.hpp`, `noise_reads.hpp`):**
+  - Uses the germline base carried by the individual rather than the reference base when pricing sequencing errors, curing formalin deamination false SNVs on planted-variant BAMs (`2` false SNVs -> `0`; `1` failed / `2` passed on `0.12.0` -> `3 / 3` passed on `0.13.0`).
+- **SAMv1 compliance & pileup hardening (`indexed_records.hpp`, `gap_reads.hpp`, `gap_places.hpp`, `bam_scanner.hpp`):**
+  - Resolves SAMv1 `'='` reference-matching query symbols via a shared lazy decoder, masks unused odd-length 4-bit BAM sequence nibbles, assigns per-record cursors for unnamed `QNAME='*'` reads, widens insertion-string diversity indexing (`uint32_t`, handling `>= 65,536` distinct strings), and bounds normal-gap marker walks to the occupied pileup ring.
+- **Paired `0.12.0 -> 0.13.0` real-data results (`20` core + `5` extra long-read warm `AB/BA`):**
+  - `HG008 ONT full chr20`: **`1.11x` faster (`197.1 -> 177.5 s`)** & `-34 MiB` RSS (`1,848 -> 1,814 MiB`); `HG008 ONT chr19` (all truth alleles): SNV **`0.8297 -> 0.8384` (+0.87 pp)** & Indel **`0.0508 -> 0.0591` (+0.84 pp)**.
+  - `HG008 HiFi 15 Mb` Indel **`0.9020 -> 0.9231` (+2.11 pp)**; `HG008 HiFi chr20` SNV **`0.9814 -> 0.9837` (+0.23 pp)** & Indel **`0.8430 -> 0.8465` (+0.35 pp)**; `COLO829 HiFi chr20` **`-92 MiB` RSS (`2,048 -> 1,956 MiB`)** with SNV `+0.13 pp` & Indel `+0.10 pp`.
+  - Open 11-dataset Illumina Indel mean **`0.5896 -> 0.5902` (+0.06 pp)** (`SEQC2 chr16 0.6027 -> 0.6197 [+1.70 pp]`, `COLO829 25% 0.3333 -> 0.3448 [+1.15 pp]`, `SEQC2 WES 0.7692 -> 0.7767 [+0.75 pp]`).
+  - `19 / 19` normal-vs-normal controls remain `0 SNV / 0 IND / 0 SV`; lossless BGZF recompression (`level=1` vs `level=9`) of the `HG008 HiFi chr19` tumor BAM against `hg38.fa` produces bit-identical PASS calls (`125` SNVs, `141` indels; timed accuracy run used `GRCh38.d1.vd1.fa` with `139` indels).
+- **Honest trade-offs:** Small F1 dips on `FFPE 24h` indel (`0.6087 -> 0.5895`, `-1.92 pp`), `HG008 ONT 15 Mb` indel (`0.3810 -> 0.3721`, `-0.89 pp`), `HCC1395 HiFi chr20` SNV (`0.8524 -> 0.8468`, `-0.56 pp`) & indel (`0.3900 -> 0.3842`, `-0.58 pp`), `ctDNA 5%` indel (`0.8411 -> 0.8365`, `-0.46 pp`), `HG008 ONT chr20` SNV (`0.8950 -> 0.8909`, `-0.41 pp`) & indel (`0.1863 -> 0.1830`, `-0.33 pp`), `COLO829 chr20` indel (`0.2373 -> 0.2333`, `-0.40 pp`) & SNV (`0.9112 -> 0.9096`, `-0.16 pp`), `SEQC2 AmpliSeq` SNV (`-0.17 pp`), `ctDNA 1%` SNV (`-0.10 pp`) & indel (`-0.11 pp`), `COLO829 ONT chr20` SNV (`-0.05 pp`), `SEQC2 WES` SNV (`-0.04 pp`), `ctDNA 2%` SNV (`-0.01 pp`), and Open 11-set SNV mean (`0.8559 -> 0.8555`, `-0.04 pp`); `19 of 25` runs are modestly slower (`0.82x` to `0.996x`; `0.95x` overall across 20 core runs `1,214.1 -> 1,278.5 s` and 5 extra LR runs `835.9 -> 880.4 s`; `HG008 ONT chr20` speeds up `1.11x`), and `SEQC2 chr16` peak RSS rises `+81 MiB` (`1,505 -> 1,586 MiB`) while `18 of 25` runs lower peak host memory (`6` rise, `1` level).
+
 ## [0.12.0] - 2026-12-27
 
 ### Added & Changed

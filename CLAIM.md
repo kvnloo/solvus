@@ -1,9 +1,26 @@
-# SOLVUS v0.12.0 Release Claim & Evidence Ledger
+# SOLVUS v0.13.0 Release Claim & Evidence Ledger
 
-- **Package version:** `0.12.0` (base `v0.11.0` `fa74ea8461b7e50c67e1a4c7da231c23e50e0ecc`)
-- **Canonical 31-file `source_sha256`:** `e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9`
-- **Warm-cache AB/BA paired benchmark platform:** 16-thread Google Spot `c3d-highcpu-16` (`cap_memory=True`, `v0.11.0` and `v0.12.0` executed in symmetric `AB/BA` order inside the exact same container per dataset; `colo829_illumina_multichr_cnv` verified bit-exact `0.99491 / 3.23269` under the mass-conserving twin-seed cap and `cand_modes` `[psi_grid[0], psi_grid[-1]]` prior-domain filter, and reused-normal `colo829_illumina_purity25_chr20` re-measured under the sample-local QNAME phasing key)
-- **Full unpacked-sdist test suite:** `31/31` files, `238` tests PASS (`238 passed, 2 warnings in 852.62s (0:14:12)`, `python3 -W error -m build`, `twine check --strict`, `9/9` `g++`/`clang++` `-Werror` incl. Debian 12 `htslib 1.16`, `T-297` UBSan)
+- **Package version:** `0.13.0` (base `v0.12.0` `9f8ae1d76d66b44ff2ddc2242446be75c41c4863`)
+- **Canonical 33-file `source_sha256`:** `f5651c08209a5b4f7bce9526169de5d6f89cdb9df952da847a90bbd0a42eca3e`
+- **Warm-cache AB/BA paired benchmark platform:** 16-thread `c3d-highcpu-16` (`24 GiB` RAM, `v0.12.0` and `v0.13.0` executed in symmetric `AB/BA` order inside the exact same container per dataset; the 20 core AB/BA runs and Tier-1 null battery ran on the byte-identical C++20/Python algorithmic source prior to bumping `__version__` `0.12.0 -> 0.13.0`, while `sdist`/`pytest`, the 5 extra long-read runs, the 9 before/after regression suites, BGZF recompression, and the 4 additional normal-vs-normal controls ran directly on the final `0.13.0` commit)
+- **Full unpacked-sdist test suite:** `38/38` files, `293` tests PASS (`293 passed, 1 warning in 1569.27s (0:26:09)`, `0` skips; `pysam`-only zero-`libhts-dev` build `PYSAM_ONLY_OK 0.13.0`; `python3 -W error -m build`; `twine check --strict`; `9/9` `g++`/`clang++` `-Werror` incl. Debian 12 `htslib 1.16`; `T-297` UBSan)
+
+## Release v0.13.0 (2026-12-28)
+
+- **Canonical 33-file `source_sha256`:** `f5651c08209a5b4f7bce9526169de5d6f89cdb9df952da847a90bbd0a42eca3e`
+- **All 8 structural calibration fixes + carried-base formalin cure + 5 SAMv1/ring-buffer fixes (`9/9` regression suites [`7` new + `2` extended test files]: `39` failures on `v0.12.0` -> `63 / 63` PASS on `v0.13.0`):**
+  - Per-site low-VAF somatic depth calibration (`NoiseField`), per-tile `8`-tile spatial error dispersion (`bam_scanner.hpp`), unified `QUAL='*'` Q30 handling across both SNV and indel engines, indel-learned allele shares (`gap_model.hpp`), uneven-noise CNV / Beta-Binomial BAF-overdispersed ploidy / per-cell overdispersed scCNV ARD (`ploidy.py`, `sccnv.py`).
+  - Carried-base formalin deamination cure (`noise_field.hpp`, `noise_reads.hpp`): uses the germline carried base rather than the reference base when pricing sequencing errors, curing formalin deamination false SNVs on planted-variant BAMs (`2` false SNVs -> `0`; `1` failed / `2` passed on `v0.12.0` -> `3 / 3` passed on `v0.13.0`).
+  - SAMv1 & pileup hardening (`indexed_records.hpp`, `gap_reads.hpp`, `gap_places.hpp`, `bam_scanner.hpp`): lazy `'='` sequence resolution, odd-length 4-bit padding nibble mask, `QNAME='*'` per-record cursor, `uint32_t` insertion-string diversity (`>= 65,536` distinct strings), and bounded ring-buffer normal-gap walk.
+- **Paired `v0.12.0 -> v0.13.0` real-data accuracy, memory & timing (`20` core + `5` extra long-read warm `AB/BA`):**
+  - `HG008 ONT full chr20`: **`1.11x` faster (`197.1 -> 177.5 s`)** & `-34 MiB` RSS (`1,848 -> 1,814 MiB`); SNV `0.8950 -> 0.8909`, Indel `0.1863 -> 0.1830`.
+  - `HG008 ONT full chr19` (all truth alleles): SNV **`0.8297 -> 0.8384` (+0.87 pp)**, Indel **`0.0508 -> 0.0591` (+0.84 pp)**, `-22 MiB` RSS.
+  - `HG008 HiFi 15 Mb`: Indel **`0.9020 -> 0.9231` (+2.11 pp)**, SNV `0.9647` unchanged, `-16 MiB` RSS (`-15.7 MiB`).
+  - `HG008 HiFi full chr20`: SNV **`0.9814 -> 0.9837` (+0.23 pp)**, Indel **`0.8430 -> 0.8465` (+0.35 pp)**; `HG008 HiFi chr19` Indel `0.8241 -> 0.8263`, `1.02x` faster.
+  - `COLO829 HiFi chr20`: SNV `0.8972 -> 0.8985` (+0.13 pp), Indel `0.1091 -> 0.1101`, **`-92 MiB` RSS (`2,048 -> 1,956 MiB`)**.
+  - Open 11-dataset Illumina: Indel mean **`0.5896 -> 0.5902` (+0.06 pp)** (`SEQC2 chr16 0.6027 -> 0.6197 [+1.70 pp]`, `COLO829 25% 0.3333 -> 0.3448 [+1.15 pp]`, `SEQC2 WES 0.7692 -> 0.7767 [+0.75 pp]`), SNV mean `0.8559 -> 0.8555` (`-0.04 pp`); `COLO829` multi-chr CNV `purity 0.99491` exact, `ploidy 3.23269 -> 3.24454`.
+  - Peak host memory drops in `18 of 25` paired runs (`6` rise, `1` level; up to `-92 MiB` on `COLO829 HiFi chr20`); runtime speeds up `1.11x` on `HG008 ONT chr20` while `19 of 25` runs are modestly slower (`0.82x` to `0.996x`; `0.95x` overall: 20-BAM wall `1,214.1 -> 1,278.5 s`, 5 extra LR wall `835.9 -> 880.4 s`).
+- **Nulls, BGZF & C3 (`19 / 19` normal-vs-normal `0 / 0 / 0`):** All `19 / 19` normal-vs-normal controls (`12` open bidirectional + `2` `69 Mb` FFPE-vs-fresh + `2` unbedded `SEQC2 WES` + `2` `HG008 HiFi` + `1` `COLO829BL` ONT) emit `0 / 0 / 0`; lossless BGZF recompression (`level=1` vs `level=9`) of the `HG008 HiFi chr19` tumor BAM against `hg38.fa` yields bit-identical PASS calls (`125` SNVs, `141` indels, `sha = ecf4fb2081481478`; timed accuracy run used `GRCh38.d1.vd1.fa` with `139` indels); `158 / 158` C3 literals inventoried (`0` unswept).
 
 ## Release v0.12.0 (2026-12-27)
 

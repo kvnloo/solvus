@@ -11,10 +11,21 @@ try:
     from . import _core
 except Exception:
     _core = None
+from scipy.interpolate import CubicSpline
 from scipy.special import gammaln, logsumexp
+
+from .ploidy import _MAD_DF, _eb_group_scales, _fit_mixing_law
 
 # Physical copy-number scale anchor: single-copy diploid gain log2(3/2) ~= 0.58496.
 _LOG2_SINGLE_GAIN = math.log2(1.5)
+# Whole-copy states a pure subpopulation can hold besides two copies.
+_WHOLE_COPIES = np.array([1.0, 3.0, 4.0])
+# Prior probability that a chromosome with two copies has unequal alleles (copy-neutral LOH).
+_P_IMBALANCED = 0.05
+# Site-to-site allelic concentration: 1 (bursty, near-monoallelic) to 1e5 (Binomial). INFRA: nodes and spline support.
+_KAPPA_NODES = np.geomspace(1.0, 1.0e5, 15)
+_KAPPA_FINE = np.geomspace(1.0, 1.0e5, 120)
+_KAPPA_INTERP = CubicSpline(np.log(_KAPPA_NODES), np.eye(_KAPPA_NODES.size), axis=0)(np.log(_KAPPA_FINE))
 # Floor on the diploid across-chromosome drift Half-Normal prior scale (log2 units; C3 open cliff #21).
 # Preserves Gelman's scale-free unit-SE prior median(sqrt(vs)) at low depth (SE >= 0.022, e.g. 10x scRNA)
 # while preventing high-depth shrinkage (SE -> 0.005) from rejecting modest diploid expression drift (0.05-0.08 log2).
@@ -49,12 +60,18 @@ def _student_t_loc_em(y: np.ndarray, sigma: float, nu: float = 3.0, n_iter: int 
     return mu, var_mu, u
 
 
-def _log_betabinom_vec(k: np.ndarray, n: np.ndarray, a: float, b: float) -> float:
-    comb = gammaln(n + 1.0) - gammaln(k + 1.0) - gammaln(n - k + 1.0)
-    t1 = gammaln(k + a) - gammaln(a)
-    t2 = gammaln(n - k + b) - gammaln(b)
-    t3 = gammaln(n + a + b) - gammaln(a + b)
-    return float(np.sum(comb + t1 + t2 - t3))
+def _allele_loglik(k: np.ndarray, n: np.ndarray, p_grid: np.ndarray) -> np.ndarray:
+    """Beta-Binomial log-likelihood of one chromosome's phased SNP counts, shape (concentration support, p_grid)."""
+    comb = float(np.sum(gammaln(n + 1.0) - gammaln(k + 1.0) - gammaln(n - k + 1.0)))
+    out = np.empty((_KAPPA_NODES.size, p_grid.size), dtype=np.float64)
+    for i, kap in enumerate(_KAPPA_NODES):
+        a, b = p_grid * kap, (1.0 - p_grid) * kap
+        out[i] = (
+            comb - float(np.sum(gammaln(n + kap) - gammaln(kap)))
+            + np.sum(gammaln(k[:, None] + a) + gammaln((n - k)[:, None] + b), axis=0)
+            - n.size * (gammaln(a) + gammaln(b))
+        )
+    return _KAPPA_INTERP @ out
 
 
 def _choose_cn_state(lam: float, p_maj: float | None, call_type: str) -> list[int]:
@@ -250,14 +267,43 @@ def _fit_cell_mixture_em(
     return best_res
 
 
+def _candidate_baselines(mus: np.ndarray, var: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Modes of the chromosome means under their own sampling variance, with the share of chromosomes nearest each.
+
+    Every chromosome climbs to its mode by mean shift, so any cluster of chromosomes can be the two-copy baseline.
+    """
+    x = mus.copy()
+    prec = 1.0 / var
+    while True:
+        lk = -0.5 * prec * (x[:, None] - mus) ** 2 + 0.5 * np.log(prec)
+        w = np.exp(lk - np.max(lk, axis=1, keepdims=True)) * prec
+        x_new = (w @ mus) / np.sum(w, axis=1)
+        moved = float(np.max(np.abs(x_new - x)))
+        x = x_new
+        if not moved >= _EPS:
+            break
+    x = np.sort(x)
+    group = np.concatenate([[0], np.cumsum(np.diff(x) > 0.1 * math.sqrt(float(np.min(var))))])
+    n = np.bincount(group)
+    return np.bincount(group, weights=x) / n, n / float(x.size)
+
+
 def _fit_bayesian_ard(
     mus: np.ndarray,
     vs: np.ndarray,
     tau0_prior_sd: float,
+    ll_allele: np.ndarray | None = None,
+    copy_shift: np.ndarray | None = None,
 ) -> tuple[float, float, np.ndarray, np.ndarray, float]:
     """Exact quadrature Bayesian spike-and-slab across chromosomes with Gelman Half-Normal prior
     tau0 ~ N_+(0, tau0_prior_sd^2) integrated over [0, 1.0] (no hard clamp on tau0).
-    Returns (log_bf, p_h1, p_chrom, mu_centered, tau_bma)."""
+
+    The two-copy baseline is itself unknown: it is marginalized over the modes of mus. Two facts tell baselines apart.
+    Shifts of a pure subpopulation sit at whole copies (copy_shift: -1, +0.58, +1 in log2 units), so a gap of 0.58 reads
+    as one copy gained above the lower group and not as a loss below the upper one; shifts of any other size stay
+    possible at equal prior weight through the slab scales. And ll_allele, per chromosome the log-likelihoods
+    (balanced, any allele fraction), favours a baseline whose chromosomes have balanced alleles.
+    Returns (log_bf, p_h1, p_chrom, mu_centered, tau_bma); log_bf compares expression evidence only."""
     C = mus.size
     t_grid = np.concatenate([np.linspace(0.0, 0.15, 31), np.linspace(0.16, 1.0, 43)])
     dt = np.empty_like(t_grid)
@@ -277,58 +323,69 @@ def _fit_bayesian_ard(
     ) + log_p_t
     log_marg_h0 = float(logsumexp(ll_h0_grid))
 
-    # Diploid-core center initialization: zero-constant Venter (1967) n^(2/3) shortest-interval mode
-    # (k_core = 8 for 22 autosomes; survives hyper-aneuploid genomes with 65-70% shifted chromosomes)
-    s_mus = np.sort(mus)
-    k_core = min(C, max(3, int(math.ceil(C ** (2.0 / 3.0)))))
-    widths = s_mus[k_core - 1 :] - s_mus[: C - k_core + 1]
-    bi = int(np.argmin(widths))
-    core_center = float(np.median(s_mus[bi : bi + k_core]))
+    if ll_allele is None:
+        ll_allele = np.zeros((C, 2), dtype=np.float64)
+    if copy_shift is None:
+        copy_shift = np.broadcast_to(np.log2(_WHOLE_COPIES / 2.0), (C, _WHOLE_COPIES.size))
+    al_two = np.logaddexp(math.log1p(-_P_IMBALANCED) + ll_allele[:, 0], math.log(_P_IMBALANCED) + ll_allele[:, 1])
+    al_alt = np.logaddexp(math.log(_P_IMBALANCED) + ll_allele[:, 0], math.log1p(-_P_IMBALANCED) + ll_allele[:, 1])
 
-    # Exact quadrature grid over (tau0, pi_cna, tau_slab)
-    # Uniform Beta(1, 1) prior over pi_cna in [1/C, 1 - 1/C] (handles heavily aneuploid genomes > 55%)
-    pi_grid = np.linspace(1.0 / C, 1.0 - 1.0 / C, max(3, C - 1), dtype=np.float64)
-    log_p_pi = np.full(pi_grid.size, -math.log(pi_grid.size), dtype=np.float64)
+    # Exact quadrature over (tau0, shift law, pi_cna): the slabs and the whole-copy law share one weight, tau0 nodes whose
+    # prior mass is below double precision are skipped, and pi_cna is uniform (Beta(1, 1)) on [1/C, 1 - 1/C]
+    keep_t = log_p_t > np.max(log_p_t) + math.log(np.finfo(np.float64).eps)
+    t_grid, log_p_t = t_grid[keep_t], log_p_t[keep_t]
+    pi_grid = np.linspace(1.0 / C, 1.0 - 1.0 / C, max(3, C - 1), dtype=np.float64)[:, None, None, None]
     slab_grid = np.array([0.5 * _LOG2_SINGLE_GAIN, _LOG2_SINGLE_GAIN, 1.5 * _LOG2_SINGLE_GAIN], dtype=np.float64)
-    log_p_slab = np.full(slab_grid.size, -math.log(slab_grid.size), dtype=np.float64)
+    S = slab_grid.size
+    log_prior = log_p_t[:, None] - math.log(pi_grid.size * (S + 1))
+    v0 = v0_all[keep_t][:, None, :]  # (T, 1, C)
+    v1 = np.concatenate([v0 + slab_grid[:, None] ** 2, v0], axis=1)  # (T, S + 1, C): slabs, then whole copies
+    lz0, lz1 = -0.5 * np.log(2.0 * math.pi * v0), -0.5 * np.log(2.0 * math.pi * v1)
 
-    T, P, S = t_grid.size, pi_grid.size, slab_grid.size
-    v0_m = np.broadcast_to(v0_all[:, None, None, :], (T, P, S, C)).reshape(-1, C)
-    slab2_m = np.broadcast_to((slab_grid[None, None, :, None] ** 2), (T, P, S, 1)).reshape(-1, 1)
-    v1_m = v0_m + slab2_m
-    log_p_m = np.broadcast_to(np.log(pi_grid)[None, :, None, None], (T, P, S, 1)).reshape(-1, 1)
-    log_1mp_m = np.broadcast_to(np.log(1.0 - pi_grid)[None, :, None, None], (T, P, S, 1)).reshape(-1, 1)
-    log_prior_m = (
-        log_p_t[:, None, None] + log_p_pi[None, :, None] + log_p_slab[None, None, :]
-    ).reshape(-1)
-    tau_m = np.broadcast_to(t_grid[:, None, None], (T, P, S)).reshape(-1)
+    def _over_pi(l0: np.ndarray, l1: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Log evidence of each (tau0, shift law) node summed over pi_cna, and each chromosome's altered probability."""
+        odds = np.exp(np.minimum(l1 - l0, 700.0))
+        mix = (1.0 - pi_grid) + pi_grid * odds
+        lj = np.sum(np.log(mix), axis=3)
+        node = logsumexp(lj, axis=0)
+        r = np.sum(np.exp(lj - node)[..., None] * (pi_grid * odds / mix), axis=0)
+        return node + np.sum(l0, axis=2) + log_prior, r
 
-    log_2pi_v0 = np.log(2.0 * math.pi * v0_m)
-    log_2pi_v1 = np.log(2.0 * math.pi * v1_m)
-    inv_v0_m = 1.0 / v0_m
-    inv_v1_m = 1.0 / v1_m
-
-    dc = np.full((v0_m.shape[0], 1), core_center, dtype=np.float64)
-    for _ in range(3):
-        mc = mus[None, :] - dc
-        ll0 = -0.5 * (log_2pi_v0 + (mc ** 2) * inv_v0_m) + log_1mp_m
-        ll1 = -0.5 * (log_2pi_v1 + (mc ** 2) * inv_v1_m) + log_p_m
-        r = np.exp(ll1 - np.logaddexp(ll0, ll1))
-        w_dip = np.maximum(1.0 - r, _EPS) * inv_v0_m
-        dc = np.sum(w_dip * mus[None, :], axis=1, keepdims=True) / np.sum(w_dip, axis=1, keepdims=True)
-
-    mc = mus[None, :] - dc
-    ll0 = -0.5 * (log_2pi_v0 + (mc ** 2) * inv_v0_m) + log_1mp_m
-    ll1 = -0.5 * (log_2pi_v1 + (mc ** 2) * inv_v1_m) + log_p_m
-    log_mix = np.logaddexp(ll0, ll1)
-    r_m = np.exp(ll1 - log_mix)
-    log_joints = np.sum(log_mix, axis=1) + log_prior_m
-    log_marg_h1 = float(logsumexp(log_joints))
-    post_w = np.exp(log_joints - log_marg_h1)
-
-    r_h1 = post_w @ r_m
-    mc_bma = post_w @ mc
-    tau_bma = float(post_w @ tau_m)
+    se_min = math.sqrt(float(np.min(vs)))
+    centers, share = _candidate_baselines(mus, vs + tau0_prior_sd ** 2)
+    fits = []
+    for center, frac in zip(centers.tolist(), share.tolist()):
+        # EM for the baseline location: two-copy chromosomes sit on it, altered ones on it plus their shift
+        dc = np.full((t_grid.size, S + 1, 1), center, dtype=np.float64)
+        while True:
+            mc = mus - dc
+            l0 = lz0 - 0.5 * mc ** 2 / v0
+            lw = -0.5 * (mc[:, S:, :, None] - copy_shift) ** 2 / v0[..., None]
+            top = logsumexp(lw, axis=-1, keepdims=True)
+            l1 = lz1 + np.concatenate([-0.5 * mc[:, :S] ** 2 / v1[:, :S], top[..., 0] - math.log(copy_shift.shape[1])], axis=1)
+            node, r = _over_pi(l0 + al_two, l1 + al_alt)
+            ev = float(logsumexp(node))
+            post = np.exp(node - ev)[..., None]
+            w0, w1 = (1.0 - r) / v0, r / v1
+            num = (w0 + w1) * mc
+            num[:, S:] -= w1[:, S:] * np.sum(np.exp(lw - top) * copy_shift, axis=-1)
+            step = np.sum(num, axis=2, keepdims=True) / np.sum(w0 + w1, axis=2, keepdims=True)
+            if not float(np.sum(post * np.abs(step))) >= 0.01 * se_min:
+                break
+            dc = dc + step
+        fits.append((
+            ev + math.log(frac),
+            float(logsumexp(_over_pi(l0, l1)[0])) + math.log(frac),
+            np.sum(post * r, axis=(0, 1)),
+            np.sum(post * mc, axis=(0, 1)),
+            float(np.sum(post[..., 0] * t_grid[:, None])),
+        ))
+    ev = np.array([f[0] for f in fits])
+    post_b = np.exp(ev - logsumexp(ev))
+    log_marg_h1 = float(logsumexp([f[1] for f in fits]))
+    r_h1 = post_b @ np.array([f[2] for f in fits])
+    mc_bma = post_b @ np.array([f[3] for f in fits])
+    tau_bma = float(post_b @ np.array([f[4] for f in fits]))
 
     log_bf = log_marg_h1 - log_marg_h0
     lo = log_bf + math.log(0.1 / 0.9)
@@ -695,21 +752,15 @@ def call_sc_cnv(
         lfc_xfit[ie] = np.log2((mq_for_even[ie] + pseudo) / (mr[ie] + pseudo))
         lfc_xfit[io] = np.log2((mq_for_odd[io] + pseudo) / (mr[io] + pseudo))
 
-    chr_mads: list[float] = []
-    chr_meds: list[float] = []
-    for ch in expr_chroms:
-        idx = chr_gene_idx[ch]
-        if idx.size >= 15:
-            v = lfc_xfit[idx]
-            med = float(np.median(v))
-            mad = float(np.median(np.abs(v - med))) * 1.4826022185076024
-            chr_meds.append(med)
-            if mad > _EPS:
-                chr_mads.append(mad)
-
-    sigma_gene = float(np.median(chr_mads)) if chr_mads else 0.25
-    sigma_gene = max(sigma_gene, 0.05)
-    base_med = float(np.median(chr_meds)) if chr_meds else 0.0
+    # Gene-level scatter of each chromosome, shrunk by the law of scatters learned across chromosomes
+    chr_meds = {ch: float(np.median(lfc_xfit[chr_gene_idx[ch]])) for ch in expr_chroms}
+    chr_mads = np.array([
+        1.4826022185076024 * float(np.median(np.abs(lfc_xfit[chr_gene_idx[ch]] - chr_meds[ch]))) for ch in expr_chroms
+    ], dtype=np.float64)
+    chr_df = _MAD_DF * np.array([chr_gene_idx[ch].size for ch in expr_chroms], dtype=np.float64)
+    sigma_c = dict(zip(expr_chroms, np.maximum(_eb_group_scales(chr_mads, chr_df), 0.05).tolist()))
+    sigma_gene = float(np.median(list(sigma_c.values()))) if sigma_c else 0.25
+    base_med = float(np.median(list(chr_meds.values()))) if chr_meds else 0.0
     lfc_c = lfc_xfit - base_med
 
     # Variational Student-t location EM per chromosome (downweights focal lineage DE bursts)
@@ -717,14 +768,64 @@ def call_sc_cnv(
     var_map: dict[str, float] = {ch: 1.0 for ch in chroms}
     for ch in expr_chroms:
         idx = chr_gene_idx[ch]
-        mu_c, var_c, u_c = _student_t_loc_em(lfc_c[idx], sigma_gene, nu=3.0)
+        mu_c, var_c, u_c = _student_t_loc_em(lfc_c[idx], sigma_c[ch], nu=3.0)
         if rc is not None:
-            u_c = u_c * (sigma_gene ** 2) / (sigma_gene ** 2 + gene_extra_var[idx])
+            s2_c = sigma_c[ch] ** 2
+            u_c = u_c * s2_c / (s2_c + gene_extra_var[idx])
             usum = max(float(np.sum(u_c)), 1e-9)
             mu_c = float(np.sum(u_c * lfc_c[idx]) / usum)
-            var_c = (sigma_gene ** 2) / max(usum, 1.0)
+            var_c = s2_c / max(usum, 1.0)
         mu_map[ch] = mu_c
         var_map[ch] = var_c
+
+    # Phased allele Beta-Binomial model (weighted by gamma_full so diluted CN-LOH is un-diluted)
+    baf_dev_map: dict[str, float] = {ch: 0.0 for ch in chroms}
+    post_al_map: dict[str, float] = {ch: 0.0 for ch in chroms}
+    al_p_hat_map: dict[str, float] = {ch: 0.5 for ch in chroms}
+    ll_al_map: dict[str, tuple[float, float]] = {ch: (0.0, 0.0) for ch in chroms}
+    if has_al:
+        # Cross-fitted phased allele aggregation (odd SNPs weighted by even-fit cells, and vice versa)
+        gw_e = gamma_even_al if float(np.sum(gamma_even_al)) >= 3.0 else np.ones(nq, dtype=np.float64)
+        gw_o = gamma_odd_al if float(np.sum(gamma_odd_al)) >= 3.0 else np.ones(nq, dtype=np.float64)
+        snp_dp_tot = np.zeros(adp.shape[1], dtype=np.float64)
+        snp_alt_tot = np.zeros(adp.shape[1], dtype=np.float64)
+        for ch in chroms:
+            ie_a = chr_al_even_idx.get(ch)
+            io_a = chr_al_odd_idx.get(ch)
+            if ie_a is not None and ie_a.size > 0:
+                snp_dp_tot[ie_a] = gw_o @ adp[:, ie_a]
+                snp_alt_tot[ie_a] = gw_o @ aalt[:, ie_a]
+            if io_a is not None and io_a.size > 0:
+                snp_dp_tot[io_a] = gw_e @ adp[:, io_a]
+                snp_alt_tot[io_a] = gw_e @ aalt[:, io_a]
+        p_al_grid = np.linspace(0.05, 0.95, 37)  # its midpoint is the balanced fraction 0.5
+        al_used: list[str] = []
+        al_ll: list[np.ndarray] = []
+        for ch in chroms:
+            mk = (achr == ch) & (snp_dp_tot > 0)
+            if int(mk.sum()) < 5:
+                continue
+            d = snp_dp_tot[mk]
+            k = np.clip(snp_alt_tot[mk], 0.0, d)
+            if float(d.sum()) < 50.0:
+                continue
+            phat = float(k.sum() / d.sum())
+            al_p_hat_map[ch] = phat
+            baf_dev_map[ch] = abs(phat - 0.5)
+            ll = _allele_loglik(k, d, p_al_grid)
+            al_used.append(ch)
+            al_ll.append(np.stack([ll[:, p_al_grid.size // 2], logsumexp(ll, axis=1) - math.log(p_al_grid.size)]))
+        if al_used:
+            # Each chromosome integrates over its own site-to-site concentration under one law learned across chromosomes,
+            # the same law for balanced and imbalanced alleles
+            ll2 = np.array(al_ll)  # (chromosomes, {balanced, any fraction}, concentration support)
+            ll2 -= np.max(ll2, axis=(1, 2), keepdims=True)
+            lik = np.exp(np.maximum(ll2, -700.0))
+            _, w_kap = _fit_mixing_law((1.0 - _P_IMBALANCED) * lik[:, 0] + _P_IMBALANCED * lik[:, 1])
+            for ch, (l_bal, l_any) in zip(al_used, np.log(np.maximum(lik @ w_kap, 1e-300))):
+                ll_al_map[ch] = (float(l_bal), float(l_any))
+                lo = float(l_any - l_bal) + math.log(_P_IMBALANCED / (1.0 - _P_IMBALANCED))
+                post_al_map[ch] = float(np.exp(lo - np.logaddexp(0.0, lo)))
 
     # Stage 3: Exact Quadrature Bayesian Spike-and-Slab ARD across chromosomes
     post_expr_map: dict[str, float] = {ch: 0.0 for ch in chroms}
@@ -745,64 +846,20 @@ def call_sc_cnv(
                 mad_b = max(float(np.median(np.abs(vb - mb_))) * 1.4826022185076024, 0.05)
                 bulk_ses.append(mad_b / math.sqrt(float(idx.size)))
         se_bulk_med = float(np.median(bulk_ses)) if bulk_ses else float(np.median(np.sqrt(vs)))
-        log_bf_expr, p_h1_expr, p_chr, mc_bma, tau_bma = _fit_bayesian_ard(mus, vs, tau0_prior_sd=max(se_bulk_med, _TAU0_PRIOR_MIN_SD))
+        # Whole-copy shifts as the pseudocounted gene ratios of each chromosome show them
+        copy_shift = np.array([
+            [float(np.median(np.log2((0.5 * cn * mr[chr_gene_idx[ch]] + pseudo) / (mr[chr_gene_idx[ch]] + pseudo)))) for cn in _WHOLE_COPIES]
+            for ch in expr_chroms
+        ])
+        log_bf_expr, p_h1_expr, p_chr, mc_bma, tau_bma = _fit_bayesian_ard(
+            mus, vs, tau0_prior_sd=max(se_bulk_med, _TAU0_PRIOR_MIN_SD),
+            ll_allele=np.array([ll_al_map[ch] for ch in expr_chroms]), copy_shift=copy_shift,
+        )
         se_final = np.sqrt(vs + tau_bma ** 2)
         for i, ch in enumerate(expr_chroms):
             mu_map[ch] = float(mc_bma[i])
             stat_expr_map[ch] = float(mc_bma[i] / se_final[i])
             post_expr_map[ch] = float(p_chr[i])
-
-    # Phased allele Beta-Binomial model (weighted by gamma_full so diluted CN-LOH is un-diluted)
-    baf_dev_map: dict[str, float] = {ch: 0.0 for ch in chroms}
-    post_al_map: dict[str, float] = {ch: 0.0 for ch in chroms}
-    al_p_hat_map: dict[str, float] = {ch: 0.5 for ch in chroms}
-    if has_al:
-        # Cross-fitted phased allele aggregation (odd SNPs weighted by even-fit cells, and vice versa)
-        gw_e = gamma_even_al if float(np.sum(gamma_even_al)) >= 3.0 else np.ones(nq, dtype=np.float64)
-        gw_o = gamma_odd_al if float(np.sum(gamma_odd_al)) >= 3.0 else np.ones(nq, dtype=np.float64)
-        snp_dp_tot = np.zeros(adp.shape[1], dtype=np.float64)
-        snp_alt_tot = np.zeros(adp.shape[1], dtype=np.float64)
-        for ch in chroms:
-            ie_a = chr_al_even_idx.get(ch)
-            io_a = chr_al_odd_idx.get(ch)
-            if ie_a is not None and ie_a.size > 0:
-                snp_dp_tot[ie_a] = gw_o @ adp[:, ie_a]
-                snp_alt_tot[ie_a] = gw_o @ aalt[:, ie_a]
-            if io_a is not None and io_a.size > 0:
-                snp_dp_tot[io_a] = gw_e @ adp[:, io_a]
-                snp_alt_tot[io_a] = gw_e @ aalt[:, io_a]
-        rho_al_list: list[float] = []
-        for ch in chroms:
-            mk = (achr == ch) & (snp_dp_tot >= 10)
-            if int(mk.sum()) < 10:
-                continue
-            d = snp_dp_tot[mk]
-            k = np.clip(snp_alt_tot[mk], 0.0, d)
-            pm = float(np.clip(k.sum() / d.sum(), 0.05, 0.95))
-            f = k / d
-            obs_v = float(np.mean((f - pm) ** 2))
-            exp_v = pm * (1.0 - pm) * float(np.mean(1.0 / d))
-            rho_al_list.append((obs_v - exp_v) / max(_EPS, pm * (1.0 - pm)))
-        med_ra = float(np.median(rho_al_list)) if rho_al_list else 0.0
-        kap_sc = 1e5 if med_ra <= 1e-3 else float(np.clip((1.0 - min(med_ra, 0.2)) / min(med_ra, 0.2), 20.0, 1e5))
-        p_al_grid = np.linspace(0.05, 0.95, 37)
-        for ch in chroms:
-            mk = (achr == ch) & (snp_dp_tot > 0)
-            if int(mk.sum()) < 5:
-                continue
-            d = snp_dp_tot[mk]
-            k = np.clip(snp_alt_tot[mk], 0.0, d)
-            if float(d.sum()) < 50.0:
-                continue
-            phat = float(k.sum() / d.sum())
-            al_p_hat_map[ch] = phat
-            baf_dev_map[ch] = abs(phat - 0.5)
-            ll0 = _log_betabinom_vec(k, d, 0.5 * kap_sc, 0.5 * kap_sc)
-            lls = np.array([_log_betabinom_vec(k, d, p * kap_sc, (1.0 - p) * kap_sc) for p in p_al_grid], dtype=np.float64)
-            ll1 = float(logsumexp(lls) - math.log(len(p_al_grid)))
-            lbf = ll1 - ll0
-            lo = lbf + math.log(0.05 / 0.95)
-            post_al_map[ch] = float(np.exp(lo - np.logaddexp(0.0, lo)))
 
     # Jointly classify chromosomes (Bayes MAP posterior >= 0.50 on marginalized event posteriors)
     raw_calls: list[dict[str, Any]] = []

@@ -759,7 +759,7 @@ def test_normal_qual_star_veto_germline_indel(tmp_path: Path):
 
 
 @pytest.mark.skipif(not _core.HAVE_HTSLIB, reason="htslib not compiled in")
-def test_all_qual_star_tumor_warns_and_emits_zero_calls(tmp_path: Path, capsys):
+def test_all_qual_star_tumor_warns_and_counts_its_bases_as_q30(tmp_path: Path, capsys):
     pysam = pytest.importorskip("pysam")
     rng = np.random.default_rng(406)
     L = 10_000
@@ -801,7 +801,7 @@ def test_all_qual_star_tumor_warns_and_emits_zero_calls(tmp_path: Path, capsys):
             an.flag = _balanced_flag(i)
             n_reads.append(an)
 
-    # Also add a 4bp deletion with all QUAL='*' tumor reads so n_indels_pass == 0 is non-vacuous
+    # Also add a somatic 4bp deletion with all QUAL='*' tumor reads: 12 of 50 show it, none of the normal's 40
     for i in range(50):
         st = 7000 - 45 + (i % 6)
         a = pysam.AlignedSegment(hdr)
@@ -842,7 +842,7 @@ def test_all_qual_star_tumor_warns_and_emits_zero_calls(tmp_path: Path, capsys):
     assert captured.out == ""
     assert "QUAL='*'" in captured.err
     assert res["n_snvs_pass"] == 0
-    assert res["n_indels_pass"] == 0
+    assert res["n_indels_pass"] == 1
     assert res["diagnostics"]["nan_count"] == 0
     assert res["diagnostics"]["inf_count"] == 0
     assert math.isfinite(res["purity"]) and math.isfinite(res["ploidy"])
@@ -850,4 +850,4 @@ def test_all_qual_star_tumor_warns_and_emits_zero_calls(tmp_path: Path, capsys):
 
     with gzip.open(out / "somatic.vcf.gz", "rt") as f:
         pass_lines = [ln for ln in f if not ln.startswith("#") and ln.split("\t")[6] == "PASS"]
-    assert pass_lines == []
+    assert [(ln.split("\t")[1], len(ln.split("\t")[3]) - len(ln.split("\t")[4])) for ln in pass_lines] == [("7000", 4)]  # left-aligned

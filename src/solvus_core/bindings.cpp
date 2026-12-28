@@ -200,6 +200,7 @@ py::dict channel_to_dict(const solvus::ChannelModel& ch) {
     d["has_umi"] = ch.has_umi;
     d["duplex_detected"] = ch.duplex_detected;
     d["tumor_no_qual"] = ch.tumor_no_qual;
+    d["normal_no_qual"] = ch.normal_no_qual;
     d["tumor_unmarked_dups"] = ch.tumor_unmarked_dups;
     d["normal_unmarked_dups"] = ch.normal_unmarked_dups;
     d["tumor_est_dup_rate"] = ch.tumor_est_dup_rate;

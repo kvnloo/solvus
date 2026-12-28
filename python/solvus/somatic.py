@@ -28,12 +28,12 @@ from solvus._io import (
 from solvus.ploidy import _infer_cnv_ploidy_impl, segment_bins_joint
 
 
-# Deletions of more bases than this come from split reads, which only the scanner follows.
+# Gaps of more bases than this, gained or lost, are the scanner's to call; so far it follows deletions of that size only.
 _LONGEST_GAP = 900
 
 
 def _weigh_lost_copy_call(c: tuple, lost: list[tuple[str, int, int]], chance: float) -> tuple:
-    """Exact Bayes update for a deletion in a region where the normal lost a parental copy."""
+    """Exact Bayes update for an insertion or deletion where the normal lost a parental copy; an insertion covers its anchor."""
     pos0 = int(c[1]) - 1
     del_start = pos0 + 1
     del_end = del_start + max(1, len(c[2]) - len(c[3]))
@@ -68,7 +68,7 @@ def _merge_paired_calls(
     chance: float,
     contig_order: dict[str, int],
 ) -> list[tuple]:
-    """Combine scanner deletions of more than 900 bases (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
+    """Combine scanner calls whose length changes by more than 900 bases (with normal-LOH Bayes update) and paired SNV/indel calls, deduplicating overlaps."""
     merged: dict[tuple[str, int, str, str], tuple] = {}
     for c in paired_calls:
         key = (c[0], int(c[1]), c[2], c[3])
@@ -76,7 +76,7 @@ def _merge_paired_calls(
         if prev is None or float(c[12]) > float(prev[12]):
             merged[key] = c
     for c in scan_calls:
-        if len(c[2]) - len(c[3]) <= _LONGEST_GAP:
+        if abs(len(c[2]) - len(c[3])) <= _LONGEST_GAP:
             continue
         w = _weigh_lost_copy_call(c, lost, chance)
         key = (w[0], int(w[1]), w[2], w[3])
@@ -855,11 +855,18 @@ def call_somatic(
     tot_cn = np.full(n_segs, 2, dtype=np.int32)
     seg_ccf = np.zeros(n_segs, dtype=np.float64)
     warnings: list[str] = list(fallback_warnings)
-    if ch_info.get("tumor_no_qual", False):
-        no_qual_msg = (
-            "All sampled tumor reads lack base qualities (QUAL='*'); "
-            "bases are scored at BQ 0 and somatic calls will be suppressed."
-        )
+    # The paired models count a base without a quality as Q30, in either library, for SNVs and indels alike. The scanner's own
+    # model, for barcoded pairs and a tumor alone, takes it for no evidence in the tumor but still sees it in the normal.
+    for _side_lbl in ("tumor", "normal"):
+        if not ch_info.get(f"{_side_lbl}_no_qual", False):
+            continue
+        if snv_model is not None:
+            _nq_effect = "SNVs and indels are called with every such base counted as Q30, so sequencing errors are told less well."
+        elif _side_lbl == "tumor":
+            _nq_effect = "bases are scored at BQ 0 and somatic calls will be suppressed."
+        else:
+            _nq_effect = "their alleles still count against somatic calls, whatever their quality was."
+        no_qual_msg = f"All sampled {_side_lbl} reads lack base qualities (QUAL='*'); {_nq_effect}"
         warnings.append(no_qual_msg)
         print(f"[solvus] warning: {no_qual_msg}", file=sys.stderr)
     for _side_lbl, _flag_k, _rate_k in (("tumor", "tumor_unmarked_dups", "tumor_est_dup_rate"), ("normal", "normal_unmarked_dups", "normal_est_dup_rate")):

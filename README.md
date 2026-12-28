@@ -6,7 +6,45 @@ One C++20/Python engine exposes no tuning knobs or mode switches across WGS, exo
 
 ![Somatic SNV, indel, null-calibration, trap, large-indel, and ctDNA benchmarks (v0.4.0 baseline)](figures/fig1_somatic_benchmarks.png)
 
-*Figure 1 plots v0.4.0 baseline values; see the updated v0.12.0, v0.11.0, v0.10.0, v0.9.0, v0.8.1, and v0.8.0 tables below.*
+*Figure 1 plots v0.4.0 baseline values; see the updated v0.13.0, v0.12.0, v0.11.0, v0.10.0, v0.9.0, v0.8.1, and v0.8.0 tables below.*
+
+## What's new in 0.13.0
+
+Version 0.13.0 hardens statistical calibration and SAMv1/BAM compliance across the entire caller: per-site low-VAF somatic depth calibration (`NoiseField`), `8`-tile spatial error dispersion (`bam_scanner.hpp`), unified `QUAL='*'` Q30 base-quality handling across both SNV and indel engines, indel-learned allele-fraction shares (`gap_model.hpp`), uneven-noise CNV / Beta-Binomial BAF-overdispersed ploidy / per-cell overdispersed scCNV ARD (`ploidy.py`, `sccnv.py`), germline carried-base error lookup curing formalin deamination false SNVs on planted-variant BAMs (`2` false SNVs -> `0`; `1` failed / `2` passed on `0.12.0` -> `3 / 3` passed on `0.13.0`), lazy SAMv1 `'='` sequence resolution, odd-length BAM padding nibble masking, `QNAME='*'` per-record cursors, `>= 65,536` insertion-string diversity indexing, and bounded normal-gap ring-buffer traversal. Across `9` regression test suites (`7` new + `2` extended test files, `63` total checks), all `9` suites fail on `0.12.0` (`39` failures) and pass `63 / 63` on `0.13.0` (`38 / 38` test files, `293` tests pass with `0` skips).
+
+![SOLVUS v0.13.0 benchmarks](figures/fig7_v013_benchmarks.png)
+
+All paired `0.12.0 -> 0.13.0` timings and peak memory below are warm-cache symmetric `AB / BA` means on identical 16-thread CPU hardware (`c3d-highcpu-16`, `24 GiB` RAM). Note that `HG008 ONT full chr19` scores every truth allele (`122` SNVs / `183` indels), whereas the other `HG008` rows score tumor-only alleles.
+
+| Benchmark (same-machine 16-thread AB/BA paired) | 0.12.0 SNV F1 | 0.13.0 SNV F1 | 0.12.0 Indel F1 | 0.13.0 Indel F1 | Paired wall (16t) | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| HG008 ONT full chr20 | 0.8950 | 0.8909 | 0.1863 | 0.1830 | 197.1 -> 177.5 s (1.11x) | 1848 -> 1814 MiB |
+| HG008 ONT full chr19 (all truth alleles) | 0.8297 | 0.8384 | 0.0508 | 0.0591 | 79.7 -> 97.5 s (0.82x) | 1350 -> 1328 MiB |
+| HG008 ONT 15 Mb | 0.9268 | 0.9268 | 0.3810 | 0.3721 | 19.6 -> 19.7 s (0.99x) | 1018 -> 1016 MiB |
+| HG008 PacBio HiFi 15 Mb | 0.9647 | 0.9647 | 0.9020 | 0.9231 | 17.3 -> 18.5 s (0.93x) | 876 -> 861 MiB |
+| HG008 PacBio HiFi full chr20 | 0.9814 | 0.9837 | 0.8430 | 0.8465 | 130.1 -> 153.2 s (0.85x) | 1768 -> 1768 MiB |
+| HG008 PacBio HiFi full chr19 | 0.9817 | 0.9817 | 0.8241 | 0.8263 | 47.3 -> 46.4 s (1.02x) | 1226 -> 1211 MiB |
+| HG008 Illumina full chr20 | 0.9835 | 0.9835 | 0.8880 | 0.8880 | 124.9 -> 137.9 s (0.91x) | 2378 -> 2358 MiB |
+| HCC1395 PacBio HiFi chr20 | 0.8524 | 0.8468 | 0.3900 | 0.3842 | 107.4 -> 125.3 s (0.86x) | 1211 -> 1192 MiB |
+| COLO829 PacBio HiFi chr20 | 0.8972 | 0.8985 | 0.1091 | 0.1101 | 207.2 -> 207.2 s (1.00x) | 2048 -> 1956 MiB |
+| COLO829 ONT sup chr20 | 0.9083 | 0.9078 | 0.1639 | 0.1639 | 307.4 -> 314.8 s (0.98x) | 2720 -> 2695 MiB |
+| SEQC2 WGS chr16 (Illumina) | 0.8573 | 0.8581 | 0.6027 | 0.6197 | 96.2 -> 105.4 s (0.91x) | 1505 -> 1586 MiB |
+| SEQC2 WES (Illumina) | 0.9045 | 0.9040 | 0.7692 | 0.7767 | 52.3 -> 52.5 s (1.00x) | 655 -> 660 MiB |
+| SEQC2 FFPE 24h (Illumina) | 0.7295 | 0.7295 | 0.6087 | 0.5895 | 76.4 -> 77.3 s (0.99x) | 928 -> 923 MiB |
+| SEQC2 AmpliSeq (Illumina) | 0.9805 | 0.9788 | 0.8649 | 0.8649 | 22.9 -> 23.1 s (0.99x) | 676 -> 679 MiB |
+| COLO829 chr20 (Illumina) | 0.9112 | 0.9096 | 0.2373 | 0.2333 | 92.0 -> 110.6 s (0.83x) | 1458 -> 1452 MiB |
+| COLO829 chr22 (Illumina) | 0.8205 | 0.8205 | 0.3000 | 0.3000 | 70.0 -> 73.4 s (0.95x) | 1233 -> 1228 MiB |
+| COLO829 chr20 (25% tumor-file retention; 54.4% tumor reads, reused normal) | 0.9045 | 0.9045 | 0.3333 | 0.3448 | 80.8 -> 84.8 s (0.95x) | 1000 -> 994 MiB |
+| GIAB ctDNA 1% VAF | 0.5034 | 0.5024 | 0.4140 | 0.4129 | 29.1 -> 30.2 s (0.96x) | 1749 -> 1743 MiB |
+| GIAB ctDNA 2% VAF | 0.8252 | 0.8251 | 0.6568 | 0.6568 | 26.8 -> 26.6 s (1.01x) | 1755 -> 1750 MiB |
+| GIAB ctDNA 5% VAF | 0.9831 | 0.9831 | 0.8411 | 0.8365 | 32.0 -> 35.9 s (0.89x) | 1752 -> 1752 MiB |
+| GIAB ctDNA 10% VAF | 0.9947 | 0.9947 | 0.8574 | 0.8574 | 30.3 -> 31.9 s (0.95x) | 1770 -> 1770 MiB |
+| **Open 11-dataset Illumina mean** | **0.8559** | **0.8555** | **0.5896** | **0.5902** | **608.7 -> 651.8 s (0.93x)** | — |
+
+- **Multi-chromosome CNV (`COLO829`, 22 autosomes):** Purity unchanged at `0.99491` (`ploidy 3.23269 -> 3.24454`, `is_wgd = True`), wall `39.6 -> 44.4 s`, peak RSS `1,177 -> 1,167 MiB`.
+- **Null calibration & BGZF invariance:** All `19 / 19` normal-vs-normal controls — `12` open normal-vs-normal runs, `69 Mb` FFPE-vs-fresh target file in both orders (`2`), unbedded `SEQC2 WES` normal-vs-normal in both orders (`2`), `HG008 HiFi` duodenum vs pancreas in both orders (`2`), and `COLO829BL` ONT A vs B (`1`) — emit `0 SNV / 0 IND / 0 SV`. Lossless BGZF recompression (`level=1` vs `level=9`) of the `HG008 HiFi chr19` tumor BAM against `hg38.fa` yields bit-identical PASS calls (`125` SNVs and `141` indels, `266` total calls; the timed accuracy run above used `GRCh38.d1.vd1.fa` with `139` indels).
+- **Memory & runtime profile:** Peak host memory drops in `18 of 25` paired runs (`6` rise, `1` level; largest savings: `COLO829 HiFi chr20`, `2,048 -> 1,956 MiB` [`-92 MiB`]; `HG008 ONT chr20`, `1,848 -> 1,814 MiB` [`-34 MiB`]). Runtime speeds up `1.11x` on `HG008 ONT chr20` (`197.1 -> 177.5 s`), while `19 of 25` runs are modestly slower (`0.82x` to `0.996x`; `0.95x` overall across both the 20 core runs [`1,214.1 -> 1,278.5 s`] and 5 extra long-read runs [`835.9 -> 880.4 s`]).
+- **Honest trade-offs:** Small F1 dips on `SEQC2 FFPE 24h` indel (`0.6087 -> 0.5895`, `-1.92 pp`), `HG008 ONT 15 Mb` indel (`0.3810 -> 0.3721`, `-0.89 pp`), `HCC1395 HiFi chr20` SNV (`0.8524 -> 0.8468`, `-0.56 pp`) & indel (`0.3900 -> 0.3842`, `-0.58 pp`), `ctDNA 5%` indel (`0.8411 -> 0.8365`, `-0.46 pp`), `HG008 ONT chr20` SNV (`0.8950 -> 0.8909`, `-0.41 pp`) & indel (`0.1863 -> 0.1830`, `-0.33 pp`), `COLO829 chr20` indel (`0.2373 -> 0.2333`, `-0.40 pp`) & SNV (`0.9112 -> 0.9096`, `-0.16 pp`), `SEQC2 AmpliSeq` SNV (`0.9805 -> 0.9788`, `-0.17 pp`), `ctDNA 1%` SNV (`0.5034 -> 0.5024`, `-0.10 pp`) & indel (`0.4140 -> 0.4129`, `-0.11 pp`), `COLO829 ONT chr20` SNV (`0.9083 -> 0.9078`, `-0.05 pp`), `SEQC2 WES` SNV (`0.9045 -> 0.9040`, `-0.04 pp`), `ctDNA 2%` SNV (`0.8252 -> 0.8251`, `-0.01 pp`), and Open 11-dataset SNV mean (`0.8559 -> 0.8555`, `-0.04 pp`); `SEQC2 chr16` peak RSS rises `+81 MiB` (`1,505 -> 1,586 MiB`).
 
 ## What's new in 0.12.0
 
@@ -270,6 +308,12 @@ SOLVUS 0.5.0 makes full human whole-genome calling practical, rebuilds single-ce
 pip install solvus
 ```
 
+If system `libhts-dev` cannot be installed and you want to link against `pysam`'s bundled `htslib` under PEP 517:
+
+```bash
+pip install pysam numpy scipy setuptools pybind11 && pip install --no-build-isolation solvus
+```
+
 `htslib` (`libhts-dev >= 1.16` on Debian/Ubuntu, `brew install htslib` on macOS, or `conda install -c bioconda htslib`) is **required** when building SOLVUS from source (`setup.py` probes system prefixes, `pkg-config`, and `pysam`'s bundled headers/library, and refuses to build without `htslib` unless `SOLVUS_ALLOW_NO_HTSLIB=1` is explicitly set; `call_somatic()` raises `RuntimeError` if built without `htslib`).
 
 ## Quick start
@@ -462,6 +506,7 @@ Paired isolated interleaved runs (live `v0.6.0` `9460a778` vs. `v0.7.0`; 3 repea
 
 ## Limitations
 
+- **Structural deletions above 900 bp (`901–2,000 bp`):** Intra-read `CIGAR D` deletions in `901–2,000 bp` are routed to the SV scanner alongside split-read alignments, so recall can drop when aligners split read support across both representations at the same locus.
 - **Structural state-space limits:** Copy-number states cap at CN <= 8, ploidy search and EM refinement stay inside the canonical prior support `[1.40, 4.70]`, purity >= 1.5%, <= 5 clones, `pi_som <= 2e-3`, human germline priors 7e-4/3e-4, >= 2 alt molecules, VAF >= 0.0005, and `alpha_TiN <= 0.25`.
 - **Whole-genome runtime & unmarked duplicates:** 3.09-Gb adaptive PELT runs in 577.6 s (32t, `OPENBLAS=1`) at 31.95 GB RSS; unmarked duplicates (no `0x400` flags) emit a warning and require `samtools markdup` on shotgun WGS/WES.
 - **Deferred symmetry, realignment & priors:** Mate-pair `CalNormalSlot` template collapse (`giab_05` R1/R2 swap), `B >= 0.5` contact-direction math, full local indel assembly, and a non-spike `str_t_max` prior remain queued for a future release.

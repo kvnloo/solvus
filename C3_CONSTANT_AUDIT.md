@@ -349,3 +349,9 @@ Empirical 0.5x / 1x / 2x perturbation sweep on `seqc2_ampliseq_1` (baseline SNV 
 - **Canonical 31-file `source_sha256`:** `e55451c1f2fd34f8391c5f06ff439a0df61eab7e8be58ea784e1ca890c53bbd9`
 - **Total inventoried literals (`0` unswept, `0` line mismatches):** **`142`** (`22` `CLIFF/HEURISTIC`, `25` `DERIVED`, `19` `HARMLESS_FLAT`, `76` `INFRA/TILE`, `0` `EMPIRICAL_UNSWEPT`).
 - **All 5 newly added v0.12.0 empirical constants swept at `0.5x / 2.0x` on Google Spot (`0` null FPs, `0` new cliffs):** `kNearby=0.02` (`HARMLESS_FLAT`, max |dF1| `0.00000`), `kLeastIntron=30` (`HARMLESS_FLAT`, `0.00000`), `kFew=1e8` (`HARMLESS_FLAT`, `0.00814`), `kAlike=1e5` (`HARMLESS_FLAT`, `0.00814`), `kWays=8` (`HARMLESS_FLAT`, `0.00814`).
+
+## v0.13.0 Constant Audit Update (`docs/c3_v013_literal_classification.tsv`)
+
+- **Canonical 33-file `source_sha256`:** `f5651c08209a5b4f7bce9526169de5d6f89cdb9df952da847a90bbd0a42eca3e`
+- **Total inventoried literals (`0` unswept, `0` line mismatches):** **`158`** (`23` `CLIFF/HEURISTIC`, `29` `DERIVED`, `21` `HARMLESS_FLAT`, `85` `INFRA/TILE`, `0` `EMPIRICAL_UNSWEPT`).
+- **All newly added v0.13.0 empirical constants verified at `0.5x / 2.0x`:** `kNormalKappaShare=0.6` (`HARMLESS_FLAT`, max |dF1| `0.00000`, `0` null FPs), `kNoiseTiles=8` (`INFRA/TILE`, max |dF1| `0.00000`, `0` null FPs), `kNoQuality=30` (`HARMLESS_FLAT`, max |dF1| `0.00000`, `0` null FPs), `_CONC_MAX=5000.0` (`INFRA/TILE`, `30/30` pass at `0.5x`/`2.0x`), `_P_IMBALANCED=0.05` (`CLIFF/HEURISTIC`, `30/30` pass at `0.5x` / `29/30` at `2.0x`; open canonicalization target).

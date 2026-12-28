@@ -20,8 +20,13 @@ int main(int argc, char** argv) {
     input.read_again([&](const std::vector<Window>& windows) {
         for (const Window& w: windows) {
             int count[2][2] = {};
-            for (const Molecule& m: w.molecule) count[m.library][m.text != 0] += m.n;
-            std::cout << count[0][0] << ' ' << count[0][1] << ' ' << count[1][0] << ' ' << count[1][1] << '\n';
+            std::vector<bool> seen(w.text.size(), false);
+            for (const Molecule& m: w.molecule) {
+                seen.at(m.text) = true;
+                count[m.library][m.text != 0] += m.n;
+            }
+            std::cout << count[0][0] << ' ' << count[0][1] << ' ' << count[1][0] << ' ' << count[1][1] << ' '
+                      << std::count(seen.begin(), seen.end(), true) << '\n';
         }
     });
 }
@@ -41,7 +46,7 @@ def compile_reader(root, folder):
     return tool
 
 
-def specimen(folder, name, ref_count, alt_count):
+def specimen(folder, name, ref_count, alt_count, diverse=False):
     dna = ''.join(random.Random(505).choices('ACGT', k=180))
     middle = 90
     insert = next(c for c in 'ACGT' if c not in dna[middle-1:middle+1])
@@ -62,6 +67,11 @@ def specimen(folder, name, ref_count, alt_count):
             read.query_qualities = [40] * (len(dna) + alt)
             read.cigarstring = '90M1I90M' if alt else '180M'
             for i in range(count):
+                if alt and diverse:
+                    letters = ''.join('ACGT'[(i >> (2 * j)) & 3] for j in range(8))
+                    read.query_sequence = dna[:middle] + letters + dna[middle:]
+                    read.query_qualities = [40] * len(read.query_sequence)
+                    read.cigarstring = '90M8I90M'
                 read.query_name = f'{name}_{alt}_{i}'
                 bam.write(read)
     pysam.index(str(path))
@@ -78,5 +88,14 @@ def test_independent_templates_survive_gap_aggregation(tmp_path):
     n = 1 << 16
     normal, ref = specimen(tmp_path, 'normal', n, 0)
     tumour, _ = specimen(tmp_path, 'tumour', 23, n + 1)
-    assert totals(program, tumour, normal, ref) == [[23, n + 1, n, 0]]
-    assert totals(program, normal, tumour, ref) == [[n, 0, 23, n + 1]]
+    assert totals(program, tumour, normal, ref) == [[23, n + 1, n, 0, 2]]
+    assert totals(program, normal, tumour, ref) == [[n, 0, 23, n + 1, 2]]
+
+
+def test_distinct_insertions_retain_their_molecules(tmp_path):
+    program = compile_reader(Path(__file__).resolve().parents[1], tmp_path)
+    normal, ref = specimen(tmp_path, 'normal', 180, 0)
+    for n in (4**8 - 2, 4**8):
+        tumour, _ = specimen(tmp_path, 'tumour', 23, n, diverse=True)
+        assert totals(program, tumour, normal, ref) == [[23, n, 180, 0, n + 1]]
+        assert totals(program, normal, tumour, ref) == [[180, 0, 23, n, n + 1]]

@@ -217,6 +217,8 @@ struct Site {
     int32_t chrom = 0, pos = 0, place = 0, part = 0;  // place: stretch of the genome; part: of the groups
     uint8_t ref = 0, alt = 0, cls = 0, group = 0, cell = 0,
             copy = 0;  // copy: 0 / 1 / 2 the alternative sequence does not / does in 11 / does in 16 bases recur nearby
+    uint8_t other = kNoOther;  // a base that is neither of the two and that the normal's copies carry
+    static constexpr uint8_t kNoOther = 255;
     int16_t ctx[2] = {0, 0};  // context for forward and for reverse reads
     int k[2] = {0, 0}, r[2] = {0, 0}, o[2] = {0, 0},
         credible[2] = {
@@ -668,8 +670,8 @@ struct ErrorRates {
     static size_t quality_cell(int row, int c, int q) {
         return static_cast<size_t>((row * kNeighbours + neighbours(c)) * 8 + q);
     }
-    double context_factor(const Site& s, bool rev, bool r2, int q) const {
-        const int row = r2 * 12 + (rev ? substitution(3 - s.ref, 3 - s.alt) : substitution(s.ref, s.alt));
+    double context_factor(const Site& s, int base, bool rev, bool r2, int q) const {
+        const int row = r2 * 12 + (rev ? substitution(3 - base, 3 - s.alt) : substitution(base, s.alt));
         return context[static_cast<size_t>(row * kContexts + s.ctx[rev])] *
                by_quality[quality_cell(row, s.ctx[rev], q)];
     }
@@ -1067,9 +1069,9 @@ class NoiseField {
             .17;  // shares of somatic substitutions that lie in clusters, and of those the ones in clusters of more
                   // than two (2,583 cancer genomes, Bergstrom et al., Nature 2022: all but doublets and omikli)
     // learned
-    Spectrum prior_all{}, prior_n{};
-    size_t lowest[2] = {0, 0};  // prior: of what the tumour's library can show, fractions from one molecule of the
-                                // typical depth on; prior_n: of the normal's; prior_all: of every fraction
+    Spectrum prior_n{};
+    size_t lowest = 0;  // prior: of every fraction; prior_n: of what the normal's library can show, fractions from one
+                        // molecule of its usual depth on
     Spectrum somatic{}, private_n{}, mirror{}, mosaic{}, young{}, het_t{}, het_n{}, neutral{};
     std::array<std::array<Spectrum, kNoiseClasses>, kStates> artifact{};  // events per callable base at each fraction
     std::array<double, kClasses6> spec_s{}, spec_n{}, spec_m{};
@@ -1106,6 +1108,7 @@ class NoiseField {
     double usual_tumour = 1;
     std::vector<float> beside;  // depth of the tumour at an ordinary place; beside: by site, what the nearest
                                 // heterozygous place says of an inherited allele that the normal hardly shows
+    static void share_out(const Spectrum& n, double weight, const Spectrum& room, Spectrum& rate);
     double few_own(double own) const;
     double typical = 1;
     std::vector<double> one_copy;
@@ -1496,7 +1499,23 @@ class NoiseField {
     void fit_rates(bool first);
     void rate_sites();
     void lay_out();
-    std::array<double, 32> context_factors(const Site& s, int w) const;
+    std::array<double, 32> context_factors(const Site& s, int base, int w) const;
+    // How often each molecule of a site is misread as the alternative. What errs is the person's own base: where the normal
+    // carries another one than the reference, a molecule has that one with the chance of its share
+    struct Misread {
+        const ErrorRates* rates;
+        size_t n = 1, change[2] = {0, 0};
+        double share[2] = {1, 0};
+        std::array<double, 32> factor[2];
+        double rate(uint32_t group, size_t at, size_t k) const { return std::min(max_rate(), rates->rate[group][change[k]] * factor[k][at]); }
+        double operator()(uint32_t group, size_t at) const { return n == 1 ? rate(group, at, 0) : share[0] * rate(group, at, 0) + share[1] * rate(group, at, 1); }
+        double steady(uint32_t group, size_t at, size_t end) const {
+            double sum = 0;
+            for (size_t k = 0; k < n; ++k) sum += share[k] * std::min(rate(group, at, k), rates->steady[change[k]][end] * factor[k][at]);
+            return sum;
+        }
+    };
+    Misread misread(const Site& s, int w) const;
     void expected_nulls();
     double expected_errors(int kind, double a, double e) const;
     void explain(const Site& s, const std::array<Library, 2>& L, Work& w) const;
@@ -1566,6 +1585,28 @@ inline double NoiseField::visibility(int k, int w) const {
         h += level_share[w][ax][x] * (k >= 8 ? .5 * (prefer[k][0] + prefer[k][1]) : prefer[k][x]);
     return h;
 }
+// Events per base at every fraction, from those seen there (n: with what is expected beforehand, prior_weight() or so many
+// events in all) and the bases in which one would be seen. What cannot be seen was not found absent: it is as common as
+// the events at the other fractions make it. So, with one event known beforehand, and for the total L of all rates,
+//     rate[g] = n[g] / (room[g] + (weight - 1) / L),   L = sum of rate[g].
+// Where everything can be seen this is L = (seen + 1) / room, shared out by n; where nothing can, L times the spectrum
+// expected beforehand. The right side is concave in L and steeper than it at zero: there is one such L, found from above
+inline void NoiseField::share_out(const Spectrum& n, double weight, const Spectrum& room, Spectrum& rate) {
+    double L = 0;
+    for (size_t g = 0; g < kGrid; ++g) L += n[g] / room[g];
+    for (int it = 0; it < 100; ++it) {
+        double sum = 0, slope = 0;
+        for (size_t g = 0; g < kGrid; ++g) {
+            const double all = room[g] + (weight - 1) / L, r = n[g] / all;
+            sum += r;
+            slope += r / all * (weight - 1) / (L * L);
+        }
+        const double step = (L - sum) / (1 - slope);
+        L -= step;
+        if (step < 1e-12 * L) break;
+    }
+    for (size_t g = 0; g < kGrid; ++g) rate[g] = std::max(1e-300, n[g] / (room[g] + (weight - 1) / L));
+}
 inline void NoiseField::setup() {
     for (int g = 0; g < kGrid; ++g)
         width[static_cast<size_t>(g)] =
@@ -1602,8 +1643,8 @@ inline void NoiseField::setup() {
         }
     positions = std::max(1.0, positions);
     // The usual depth of a library is the one that half of its molecules see. Not half of the places: most of an exome
-    // read without the list of its targets is hardly covered. A fraction of less than one molecule in the usual depth
-    // is none that a library can show: what is seen twice at such a place is an error or chance
+    // read without the list of its targets is hardly covered. A fraction of less than one molecule in the usual depth of
+    // the normal is none that its private events are told at
     for (int w = 0; w < 2; ++w) {
         double below = 0, all = 0;
         for (int d = 0; d < kDepthBins; ++d) all += margin[w][d] * cell_depth[d];
@@ -1611,22 +1652,19 @@ inline void NoiseField::setup() {
         while (d + 1 < kDepthBins && (below += margin[w][d] * cell_depth[d]) < .5 * all) ++d;
         (w ? typical : usual_tumour) = std::max(1.0, cell_depth[d]);
         molecules_at[w] = std::max(1.0, all);
-        lowest[w] = 0;
-        while (lowest[w] + 1 < static_cast<size_t>(kHalf) && kF[lowest[w]] * cell_depth[d] < 1) ++lowest[w];
+        if (w)
+            while (lowest + 1 < static_cast<size_t>(kHalf) && kF[lowest] * cell_depth[d] < 1) ++lowest;
     }
-    prior_all = prior_n = prior;
+    // The tumour's prior has no lowest fraction: a rare allele that the usual depth cannot show, a deeper place can.
+    // How much each fraction is seen of comes from all depths, by detection()
+    prior_n = prior;
     {
-        double a = 0, b = 0;
+        double b = 0;
         for (size_t g = 0; g < kGrid; ++g) {
-            if (g < lowest[0]) prior[g] = 0;
-            if (g < lowest[1]) prior_n[g] = 0;
-            a += prior[g];
+            if (g < lowest) prior_n[g] = 0;
             b += prior_n[g];
         }
-        for (size_t g = 0; g < kGrid; ++g) {
-            prior[g] /= a;
-            prior_n[g] /= b;
-        }
+        for (size_t g = 0; g < kGrid; ++g) prior_n[g] /= b;
     }
     tell_inherited();
     tell_copies();
@@ -1677,12 +1715,14 @@ inline void NoiseField::setup() {
             width[g] /
             (kF[g] * kF[g]);  // variants that arise while cells multiply: as many are above a fraction f as 1 / f
     fit_mosaic(Tally{});
+    double shown = 0;
+    for (size_t g = 0; g < kGrid; ++g) shown += prior[g] * detect_s[0][g];
     for (size_t g = 0; g < kGrid; ++g) {
         count[g] = 10 * prior[g];
-        somatic[g] = count[g] / (callable * detect_s[0][g]);
+        somatic[g] = count[g] / (callable * shown);
         mirror[g] = std::max(1e-300, prior[g] / ((callable + kPrivateBases) * detect_s[1][g]));
         for (auto& a : artifact)
-            for (auto& b : a) b[g] = prior_all[g] / (kNoiseClasses * callable * std::max(detect_s[0][g], 1e-3));
+            for (auto& b : a) b[g] = prior[g] / (kNoiseClasses * callable * std::max(detect_s[0][g], 1e-3));
     }
     {
         double room = 0;
@@ -1787,14 +1827,28 @@ inline void NoiseField::lay_out() {
 inline int factor_at(uint32_t code) {
     return strand_orient(code) + 4 * level(code, kBaseQ);
 }
-inline std::array<double, 32> NoiseField::context_factors(const Site& s, int w) const {  // by factor_at
+inline std::array<double, 32> NoiseField::context_factors(const Site& s, int base, int w) const {  // by factor_at
     std::array<double, 32> f;
     for (int q = 0; q < 8; ++q)
         for (int so = 0; so < 4; ++so) {
             const bool ori = so & 1, rev = so >> 1;
-            f[static_cast<size_t>(so + 4 * q)] = rates[w].context_factor(s, rev, ori == rev, q);
+            f[static_cast<size_t>(so + 4 * q)] = rates[w].context_factor(s, base, rev, ori == rev, q);
         }
     return f;
+}
+inline NoiseField::Misread NoiseField::misread(const Site& s, int w) const {
+    Misread m;
+    m.rates = &rates[w];
+    m.change[0] = static_cast<size_t>(substitution(s.ref, s.alt));
+    m.factor[0] = context_factors(s, s.ref, w);
+    if (s.other != Site::kNoOther && s.o[w] > 0) {
+        m.n = 2;
+        m.share[1] = std::min(1., static_cast<double>(s.o[w]) / s.r[w]);
+        m.share[0] = 1 - m.share[1];
+        m.change[1] = static_cast<size_t>(substitution(s.other, s.alt));
+        m.factor[1] = context_factors(s, s.other, w);
+    }
+    return m;
 }
 // what the rates say of the sites: errors expected among their molecules, and how likely the ones with the alternative
 // are to have erred
@@ -1806,17 +1860,15 @@ inline void NoiseField::rate_sites() {
     for (int64_t i = 0; i < n; ++i) {
         const size_t at = static_cast<size_t>(i);
         const Site& s = ev->sites[at];
-        const size_t sub = static_cast<size_t>(substitution(s.ref, s.alt));
         for (int w = 0; w < 2; ++w) {
-            const std::array<double, 32> f = context_factors(s, w);
+            const Misread misread_ = misread(s, w);
             Library& L = lib[at][static_cast<size_t>(w)];
             L.sum_log = L.expect = L.steady = L.even = 0;
             GroupReader g(ev->groups[static_cast<size_t>(s.part)], s.at[w]);
             while (g.next()) {
                 const uint32_t code = ev->code[g.code];
-                const double x = f[static_cast<size_t>(factor_at(code))],
-                             r = std::min(max_rate(), rates[w].rate[g.code][sub] * x),
-                             c = std::min(r, rates[w].steady[sub][strand_orient(code)] * x);
+                const auto x = static_cast<size_t>(factor_at(code));
+                const double r = misread_(g.code, x), c = misread_.steady(g.code, x, static_cast<size_t>(strand_orient(code)));
                 L.expect += r * g.n;
                 L.steady += c * g.n;
                 if (g.alt) L.even += c / r * g.n;
@@ -1898,7 +1950,7 @@ inline void NoiseField::fit_rates(bool first) {
         for (size_t i = 0; i < ev->sites.size(); ++i) {
             const Site& s = ev->sites[i];
             const double p = static_cast<double>(post[i].p[kError]);
-            if (post[i].p[kError] < 1e-4) continue;
+            if (post[i].p[kError] < 1e-4 || s.other != Site::kNoOther) continue;
             if (first) {
                 const int dn = s.k[1] + s.r[1] + s.o[1], d = s.k[w] + s.r[w] + s.o[w];
                 if (looks_inherited(s.k[1], dn, ev->error[1]) || (s.k[w] >= lone_share() * d && s.k[w] >= 3)) continue;
@@ -2512,12 +2564,10 @@ NOISE_INLINE void NoiseField::explain_body(const Site& s, const std::array<Libra
         w.alt[l].clear();
         GroupReader g(ev->groups[static_cast<size_t>(s.part)], s.at[l]);
         count_levels(g, w.all[l]);
-        const std::array<double, 32> f = context_factors(s, l);
+        const Misread misread_ = misread(s, l);
         while (g.next_alt()) {
             const uint32_t code = ev->code[g.code];
-            const double rate =
-                std::min(max_rate(), rates[l].rate[g.code][static_cast<size_t>(substitution(s.ref, s.alt))] *
-                                         f[static_cast<size_t>(factor_at(code))]);
+            const double rate = misread_(g.code, static_cast<size_t>(factor_at(code)));
             w.alt[l].push_back({static_cast<double>(g.n), code, rate, rate_bin(rate)});
         }
     }
@@ -2991,7 +3041,7 @@ inline void NoiseField::fit_germline(const Tally& t, bool looked) {
     fit_uneven(t.half);
     double all = 0, classed = 0, b6 = 0;
     for (double x : t.het) all += x;
-    for (size_t g = 0; g < kGrid; ++g) het_t[g] = (t.het[g] + prior_weight() * prior_all[g]) / (all + prior_weight());
+    for (size_t g = 0; g < kGrid; ++g) het_t[g] = (t.het[g] + prior_weight() * prior[g]) / (all + prior_weight());
     {
         double gone = 0;
         for (size_t g = 0; kF[g] < .04; ++g) gone += t.het[g];
@@ -3219,7 +3269,7 @@ inline bool NoiseField::find_leak() {
     Spectrum hidden_odd{};
     double apart[kApart], room_odd = 1;
     for (int b = 0; b < kApart; ++b) apart[b] = usual(b);
-    odd.at = prior_all;
+    odd.at = prior;
     std::vector<double> un(v.size());
     const auto lay_odd = [&] {
         room_odd = 1e4;
@@ -3310,7 +3360,7 @@ inline bool NoiseField::find_leak() {
                 }
             },
             256);
-        double sum = all.gain - p[kGrid] * room_odd, events = 0, odds = all.seen[kGrid];
+        double sum = all.gain - p[kGrid] * room_odd, odds = all.seen[kGrid];
         for (size_t g = 0; g < kGrid; ++g) {
             const double due = p[g] * room[g] * hidden[g], due_odd = p[kGrid] * hidden_odd[g];
             sum -= p[g] * room[g];
@@ -3321,11 +3371,11 @@ inline bool NoiseField::find_leak() {
                 seen[g] += part * due;
                 odds += part * due_odd;
             }
-            events += seen[g];
         }
-        const double held = (events + 1) / (events + prior_weight());
-        for (size_t g = 0; g < kGrid; ++g)
-            p[g] = std::max(1e-300, held * (seen[g] + prior_weight() * prior[g]) / room[g]);
+        Spectrum n, rate;
+        for (size_t g = 0; g < kGrid; ++g) n[g] = seen[g] + prior_weight() * prior[g];
+        share_out(n, prior_weight(), room, rate);
+        std::copy(rate.begin(), rate.end(), p.begin());
         for (int c = 0; c < kRivals; ++c) {
             double& often = p[static_cast<size_t>(kGrid + 1 + c)];
             const double others = std::max(0.0, all_told.outside[c]) + 1;
@@ -3351,7 +3401,7 @@ inline bool NoiseField::find_leak() {
             for (double& x : apart) x /= all_n;
             double s = 0;
             for (size_t g = 0; g < kGrid; ++g)
-                s += odd.at[g] = (all.odd[g] + prior_weight() * prior_all[g]) / (all.seen[kGrid] + prior_weight());
+                s += odd.at[g] = (all.odd[g] + prior_weight() * prior[g]) / (all.seen[kGrid] + prior_weight());
             for (double& x : odd.at) x /= s;
             lay_odd();
         }
@@ -3621,7 +3671,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
     // places can lower that number, never raise it: there an inherited allele may have been missed. It is held as if by
     // one event to one in ten thousand bases, about the highest of any tumour, its spectrum to what is expected of it
     // as if by ten; count: events at every fraction, those expected included
-    double held = (somatic_seen + 1) / (somatic_seen + prior_weight());
+    double held = 1;
     {
         double all = 0, clear = 0, events = 0, lone_events = 0;
         for (size_t g = 0; g < kGrid; ++g) {
@@ -3635,10 +3685,14 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
                      all_rate = (t.som_all + lone_events + 1) / (all / events);
         held *= std::min(1.0, all_rate / told_rate);
     }
-    for (size_t g = 0; g < kGrid; ++g) {
-        count[g] += prior_weight() * prior[g];
-        somatic[g] = std::max(
-            1e-300, held * count[g] / (callable * whole * detect_s[0][g] * told(leak * kF[g]) + due_s[g] + 1e4));
+    {
+        Spectrum room;
+        for (size_t g = 0; g < kGrid; ++g) {
+            count[g] += prior_weight() * prior[g];
+            room[g] = callable * whole * detect_s[0][g] * told(leak * kF[g]) + due_s[g] + 1e4;
+        }
+        share_out(count, prior_weight(), room, somatic);
+        for (double& x : somatic) x = std::max(1e-300, x * held);
     }
     // The normal's private events: the smaller the fraction, the more of them, but no more than by the law of growth,
     // which has as many above a fraction f as A / f. Against that law their number never falls with the fraction (most
@@ -3655,8 +3709,8 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
         const auto seen_at = [&](size_t g) {
             return (callable * unclear(kF[g]) + kPrivateBases) * detect_s[1][g] + due_n[g];
         };
-        for (size_t g = lowest[1]; g < kGrid; ++g) all += neutral[g] * seen_at(g);
-        for (size_t g = lowest[1]; g < kGrid; ++g) {
+        for (size_t g = lowest; g < kGrid; ++g) all += neutral[g] * seen_at(g);
+        for (size_t g = lowest; g < kGrid; ++g) {
             const double room = neutral[g] * seen_at(g);
             pool.push_back({t.priv[g] + private_n[g] * got_n[g] + room / all, room, 1});
             while (pool.size() > 1 &&
@@ -3671,7 +3725,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
         const double A = pool.front().seen / pool.front().room;
         private_seen = 0;
         size_t g = 0;
-        for (; g < lowest[1]; ++g) {
+        for (; g < lowest; ++g) {
             own_n[g] = 0;
             private_n[g] = A * neutral[g];
         }
@@ -3690,14 +3744,13 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
     }
     // The others have mirror images in the tumour, as many, plus one, at fractions known from the normal's as far as
     // those are many
-    for (size_t g = 0; g < kGrid; ++g) {
-        const double room = (callable + kPrivateBases) * detect_s[1][g] + due_n[g];
-        mirror[g] = g < lowest[0]
-                        ? 1e-300
-                        : 1e-300 + (private_seen + 1) *
-                                       (own_n[g] +
-                                        kPrivateSpectrum * (tumour_only > 1 ? t.both_t[g] / tumour_only : prior[g])) /
-                                       (private_seen + kPrivateSpectrum) / room;
+    {
+        Spectrum n, room;
+        for (size_t g = 0; g < kGrid; ++g) {
+            n[g] = own_n[g] + kPrivateSpectrum * (tumour_only > 1 ? t.both_t[g] / tumour_only : prior[g]);
+            room[g] = (callable + kPrivateBases) * detect_s[1][g] + due_n[g];
+        }
+        share_out(n, kPrivateSpectrum, room, mirror);
     }
     fit_mosaic(t);
     fit_regions(private_seen);
@@ -3769,7 +3822,7 @@ inline void NoiseField::maximise(const Tally& t, int iteration) {
                         (st == kTumourOnly || k > 0 ? 1.0 : std::max(.001, unclear(kF[g] * visibility(0, 1)))) +
                     due[ss][kk][g];
                 events[ss][kk][g] =
-                    t.art[ss][kk][g] + 1 * prior_all[g] / (3 * kNoiseClasses) + artifact[ss][kk][g] * got[ss][kk][g];
+                    t.art[ss][kk][g] + 1 * prior[g] / (3 * kNoiseClasses) + artifact[ss][kk][g] * got[ss][kk][g];
             }
         }
         for (const auto& k : t.art[ss])

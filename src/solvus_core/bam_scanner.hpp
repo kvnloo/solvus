@@ -31,7 +31,9 @@
 #include <htslib/faidx.h>
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
+#include "solvus_core/indexed_records.hpp"
 #include <htslib/sam.h>
+#include "solvus_core/bam_sequence.hpp"
 #endif
 
 namespace solvus {
@@ -42,10 +44,13 @@ inline constexpr int kMinMidMapq = 15;                 // Lower boundary of mid-
 inline constexpr int kDiscordantMapqCap = kMinMidMapq - 1; // Derived cap (14) keeping discordant pairs strictly in the low-MAPQ bin.
 inline constexpr int kSuboptMapqSlope = 2;             // Empirical conservative MAPQ slope per (AS - XS) point (Karlin-Altschul 10*log10(e)*lambda = 6.01 for (+1, -4)).
 inline constexpr int kMinNormalSnvBq = 10;             // Canonical Phred Q10 floor (P_err <= 0.1) for normal SNV pileup counting.
+inline constexpr int kLongestPairedGap = 900;          // Longest insertion or deletion the paired engine reads itself (gap::kLongestGap); longer ones are left to this scanner.
 inline constexpr int kMaxCalChunks = 16;               // Equal-basepair calibration bucket count spanning the full target region.
+inline constexpr int kNoiseTiles = 8;                  // Tiles per calibration bucket whose error dispersion is fitted on its own (at most 128 over the region).
 inline constexpr uint64_t kMinCalChunkSites = 1000;    // Minimum interior normal sites in a chunk for per-chunk robust RT-BB pooling.
 inline constexpr double kRtbbPriorKappa = 2500.0;      // Log-normal hyperprior median for kappa_sub (open C3 cliff in v0.5.0; moves tumor-only 131->142 at 0.5x/2x).
 inline constexpr double kRtbbPriorSigma = 1.5;         // Log-normal hyperprior log-SD for kappa_sub (open C3 cliff in v0.5.0; moves calls at 0.5x/2x).
+inline constexpr double kNormalKappaShare = 0.6;      // Concentration of the matched normal's errors relative to the tumor's.
 inline constexpr double kKappaSearchLo = 10.0;         // Numerical lower search bound for log-normal MAP RT-BB optimization (outside +-3.6 sigma of prior).
 inline constexpr double kKappaSearchHi = 1.0e8;        // Numerical upper search bound; MLEs reaching this limit take the exact Binomial PMF (kKappaBinomial).
 inline constexpr double kKappaBinomial = 1.0e13;       // Exact Binomial-limit sentinel passed to log_betabinom (triggers log_binom_pmf when ab > 1e12).
@@ -337,9 +342,10 @@ inline Rtbb3Fit fit_rtbb3_map(
 
 #ifdef SOLVUS_HAVE_HTSLIB
 
-inline int safe_sam_itr_next(samFile* fp, hts_itr_t* itr, bam1_t* b) {
-    int r = sam_itr_next(fp, itr, b);
+inline int safe_sam_itr_next(BamSequence& sequence, samFile* fp, IndexedRecords& itr, bam1_t* b) {
+    int r = itr.next(fp, b);
     if (r < -1) throw std::runtime_error("Corrupt or truncated BAM record");
+    if (r >= 0) sequence.decode(b);
     return r;
 }
 
@@ -352,9 +358,6 @@ struct SamHdrCloser {
 struct HtsIdxCloser {
     void operator()(hts_idx_t* x) const noexcept { if (x) hts_idx_destroy(x); }
 };
-struct HtsItrCloser {
-    void operator()(hts_itr_t* x) const noexcept { if (x) hts_itr_destroy(x); }
-};
 struct FaiCloser {
     void operator()(faidx_t* f) const noexcept { if (f) fai_destroy(f); }
 };
@@ -365,7 +368,7 @@ struct Bam1Closer {
 using SamFilePtr = std::unique_ptr<samFile, SamFileCloser>;
 using SamHdrPtr = std::unique_ptr<sam_hdr_t, SamHdrCloser>;
 using HtsIdxPtr = std::unique_ptr<hts_idx_t, HtsIdxCloser>;
-using HtsItrPtr = std::unique_ptr<hts_itr_t, HtsItrCloser>;
+using HtsItrPtr = IndexedRecords;
 using FaiPtr = std::unique_ptr<faidx_t, FaiCloser>;
 using Bam1Ptr = std::unique_ptr<bam1_t, Bam1Closer>;
 
@@ -1150,6 +1153,8 @@ struct CalStats {
     uint64_t n_reads = 0;
     uint64_t n_reads_seq = 0;
     uint64_t n_reads_no_qual = 0;
+    uint64_t n_n_reads_seq = 0;      // normal reads with a sequence, and those of them without base qualities
+    uint64_t n_n_reads_no_qual = 0;
     uint64_t n_t_fdup = 0, n_t_r1_prop = 0, n_t_r1_dup_est = 0;
     uint64_t n_n_fdup = 0, n_n_r1_prop = 0, n_n_r1_dup_est = 0;
     uint64_t n_reads_mi = 0;
@@ -1238,6 +1243,8 @@ struct CalStats {
         n_reads += o.n_reads;
         n_reads_seq += o.n_reads_seq;
         n_reads_no_qual += o.n_reads_no_qual;
+        n_n_reads_seq += o.n_n_reads_seq;
+        n_n_reads_no_qual += o.n_n_reads_no_qual;
         n_t_fdup += o.n_t_fdup; n_t_r1_prop += o.n_t_r1_prop; n_t_r1_dup_est += o.n_t_r1_dup_est;
         n_n_fdup += o.n_n_fdup; n_n_r1_prop += o.n_n_r1_prop; n_n_r1_dup_est += o.n_n_r1_dup_est;
         n_reads_mi += o.n_reads_mi;
@@ -1897,7 +1904,7 @@ struct ReadSweep {
         lease.resize(0);
     }
     template <bool realignment, typename Fn>
-    bool visit(samFile* file, hts_idx_t* index, int tid, bool umi, bool tumor, int64_t first, int64_t last,
+    bool visit(BamSequence& sequence, samFile* file, hts_idx_t* index, int tid, bool umi, bool tumor, int64_t first, int64_t last,
                int64_t lo, int64_t hi, Fn& body) {
         if (first < retired) close();
         if (lo < first || hi > last) {
@@ -1925,7 +1932,7 @@ struct ReadSweep {
             if (!pending) {
                 if (!next) next.reset(bam_init1());
                 if (!next) throw std::bad_alloc();
-                if (safe_sam_itr_next(file, it.get(), next.get()) < 0) {
+                if (safe_sam_itr_next(sequence, file, it, next.get()) < 0) {
                     eof = true;
                     break;
                 }
@@ -1977,6 +1984,7 @@ struct ReadSweep {
 // Callback returns true to continue, false to stop early.
 template <typename Fn>
 inline void for_each_read_window(
+    BamSequence& sequence,
     const ChunkReadCache& cache,
     samFile* sf,
     hts_idx_t* idx,
@@ -2003,7 +2011,7 @@ inline void for_each_read_window(
     }
     if (!sf || !idx || qtid < 0) return;
     HtsItrPtr it(sam_itr_queryi(idx, qtid, static_cast<hts_pos_t>(w_lo), static_cast<hts_pos_t>(w_hi)));
-    while (it && safe_sam_itr_next(sf, it.get(), b) >= 0) {
+    while (it && safe_sam_itr_next(sequence, sf, it, b) >= 0) {
         ReadView rv;
         if (!read_view(b, check_umi, rv)) continue;
         if (!fn(rv)) break;
@@ -2108,6 +2116,8 @@ struct NormIndelKey {
         if (ref != o.ref) return ref < o.ref;
         return alt < o.alt;
     }
+    // Bases gained or lost: the length by which the paired engine and this scanner divide the events between them.
+    int span() const noexcept { return std::abs(static_cast<int>(ref.size()) - static_cast<int>(alt.size())); }
 };
 
 // Fixed-block paged container eliminating std::vector doubling copies, shrink_to_fit reallocations,
@@ -2508,8 +2518,9 @@ class BamWindow {
         pos = static_cast<std::size_t>(std::upper_bound(rows.begin(), rows.end(), lo,
             [](hts_pos_t p, const Row& r) { return p < r.high; }) - rows.begin());
     }
-    int next(samFile* file, hts_itr_t* original, bam1_t* b) {
-        if (!window) return safe_sam_itr_next(file, original, b);
+    BamSequence sequence;
+    int next(samFile* file, HtsItrPtr& original, bam1_t* b) {
+        if (!window) return safe_sam_itr_next(sequence, file, original, b);
         while (pos < rows.size()) {
             const Row& r = rows[pos];
             if (r.record.core.pos >= to) return -1;
@@ -2526,7 +2537,7 @@ class BamWindow {
         if (offset >= 0 && bgzf_tell(stream) != offset && bgzf_seek(stream, offset, SEEK_SET) < 0)
             throw std::runtime_error("Cannot resume BAM iterator");
         for (;;) {
-            const int rc = safe_sam_itr_next(file, window.get(), b);
+            const int rc = safe_sam_itr_next(sequence, file, window, b);
             offset = bgzf_tell(stream);
             if (rc < 0) { done = true; return rc; }
             const hts_pos_t end = bam_endpos(b);
@@ -2577,6 +2588,9 @@ struct ThreadHandles {
     Bam1Ptr b;
     Bam1Ptr b2;
     ThreadScratch sc;
+    BamSequence& sequence(const samFile* file) {
+        return file == tf.get() ? t_stream.sequence : n_stream.sequence;
+    }
     bool score_snvs = true;  // false: single-base variants are called elsewhere
 
     void open(const std::string& tbam, const std::string& nbam, const std::string& ref, ScanIndices& indices) {
@@ -2602,6 +2616,8 @@ struct ThreadHandles {
         }
         fai.reset(fai_load_format(ref.c_str(), FAI_FASTA));
         if (!fai) throw std::runtime_error("Cannot open FASTA in worker");
+        t_stream.sequence = BamSequence(th.get(), fai.get());
+        n_stream.sequence = BamSequence(nh.get(), fai.get());
         b.reset(bam_init1());
         b2.reset(bam_init1());
     }
@@ -3471,6 +3487,8 @@ struct ChunkCalState {
         const uint8_t* __restrict__ seq = bam_get_seq(b);
         const uint8_t* __restrict__ qual = bam_get_qual(b);
         const bool has_qual = bam_has_qual(qual, qlen);
+        st->n_n_reads_seq += 1;
+        if (!has_qual) st->n_n_reads_no_qual += 1;
         const bool nmq30_q = has_qual && (nmq >= 30);
         const int32_t qm1 = qlen - 1;
         CalNormalSlot* __restrict__ ring = sc->cal_n_ring.data();
@@ -3638,7 +3656,7 @@ inline void calibrate_chunk(
     cal.init(h.sc, st, iv.start0, iv.end0, rs0, ntid >= 0, !(h.nf && h.ni));
     bam1_t* b = h.b.get();
     {
-        while (h.t_stream.next(h.tf.get(), itr.get(), b) >= 0) {
+        while (h.t_stream.next(h.tf.get(), itr, b) >= 0) {
             const uint16_t fl = b->core.flag;
             if (fl & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY)) continue;
             bool has_mi = false; Hash128 mih{}; uint8_t mis = 0;
@@ -3652,7 +3670,7 @@ inline void calibrate_chunk(
         }
     }
     if (ntid >= 0) {
-        while (nitr && h.n_stream.next(h.nf.get(), nitr.get(), b) >= 0) {
+        while (nitr && h.n_stream.next(h.nf.get(), nitr, b) >= 0) {
             const uint16_t fl = b->core.flag;
             if (fl & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY)) continue;
             if (b->core.qual < 25) continue;
@@ -3995,7 +4013,140 @@ inline double fit_rtbb_tumor_2d_bma(
     return (kap_anchor >= kKappaBinomial * 0.5 && std::exp(lk_bma) >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::clamp(std::exp(lk_bma), kKappaSearchLo, kap_hi);
 }
 
-inline double rtbb_snv_dp_lo(const CalStats& cs) {
+// Reference-site counts by depth and by reads that show another base, for one tile of the target region.
+struct NoiseTally {
+    std::array<uint64_t, CalStats::kRtbbSnvBins> n_rtbb_sites{}, n_rtbb_dpsum{};
+    std::array<std::array<uint64_t, 4>, CalStats::kRtbbSnvBins> n_rtbb_hist{};
+    std::array<std::array<uint64_t, CalStats::kRtbbIndK>, CalStats::kRtbbSnvBins> t_rtbb_snv_hist{};
+    NoiseTally() = default;
+    explicit NoiseTally(const CalStats& c)
+        : n_rtbb_sites(c.n_rtbb_sites), n_rtbb_dpsum(c.n_rtbb_dpsum), n_rtbb_hist(c.n_rtbb_hist), t_rtbb_snv_hist(c.t_rtbb_snv_hist) {}
+    void add_since(const CalStats& now, const NoiseTally& before) {
+        for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
+            n_rtbb_sites[bi] += now.n_rtbb_sites[bi] - before.n_rtbb_sites[bi];
+            n_rtbb_dpsum[bi] += now.n_rtbb_dpsum[bi] - before.n_rtbb_dpsum[bi];
+            for (int k = 0; k < 4; ++k) n_rtbb_hist[bi][k] += now.n_rtbb_hist[bi][k] - before.n_rtbb_hist[bi][k];
+            for (int k = 0; k < CalStats::kRtbbIndK; ++k) t_rtbb_snv_hist[bi][k] += now.t_rtbb_snv_hist[bi][k] - before.t_rtbb_snv_hist[bi][k];
+        }
+    }
+};
+
+// Overdispersion of substitution errors, tile by tile. Tiles share a law, log kappa_c ~ N(m, s^2), whose centre has the
+// log-normal hyperprior and whose spread s is the one that makes all tiles together likeliest (type-II maximum
+// likelihood). A tile's own counts move it from the centre as far as they carry information: where all tiles are alike
+// s is 0 and they are pooled, and a noisy stretch keeps its own kappa however many clean tiles surround it.
+inline constexpr int kKappaGrid = 65;  // Points on log kappa over [kKappaSearchLo, kKappaSearchHi]: a step of 0.25.
+using KappaProfile = std::vector<double>;  // log likelihood at every point; empty where nothing was counted
+inline double log_kappa_at(int j) noexcept {
+    return std::log(kKappaSearchLo) + (std::log(kKappaSearchHi) - std::log(kKappaSearchLo)) * static_cast<double>(j) / static_cast<double>(kKappaGrid - 1);
+}
+
+// max over x of f(x, log kappa) at every point of the grid, by pattern search from the neighbouring point's maximum.
+template <std::size_t D, class F>
+inline KappaProfile profile_over_kappa(double lkap0, std::array<double, D> x0, const std::array<double, D>& lo, const std::array<double, D>& hi, F&& f) {
+    KappaProfile out(kKappaGrid);
+    const double cell = log_kappa_at(1) - log_kappa_at(0);
+    const int j0 = std::clamp(static_cast<int>(std::lround((lkap0 - log_kappa_at(0)) / cell)), 0, kKappaGrid - 1);
+    auto climb = [&](std::array<double, D>& x, int j) {
+        double best = f(x, log_kappa_at(j));
+        for (double step = 0.5; step > 0.01;) {
+            bool moved = false;
+            for (std::size_t d = 0; d < D; ++d) {
+                for (double dir : {-1.0, 1.0}) {
+                    std::array<double, D> y = x;
+                    y[d] = std::clamp(x[d] + dir * step, lo[d], hi[d]);
+                    const double v = f(y, log_kappa_at(j));
+                    if (v > best) { best = v; x = y; moved = true; }
+                }
+            }
+            if (!moved) step *= 0.5;
+        }
+        out[static_cast<std::size_t>(j)] = best;
+    };
+    climb(x0, j0);
+    auto x = x0;
+    for (int j = j0 + 1; j < kKappaGrid; ++j) climb(x, j);
+    x = x0;
+    for (int j = j0 - 1; j >= 0; --j) climb(x, j);
+    return out;
+}
+
+struct DispersionFit {
+    double typical = kRtbbPriorKappa;  // geometric mean over the sites counted
+    std::vector<double> kappa;         // of every tile; the law's centre where nothing was counted
+};
+inline DispersionFit fit_dispersion(const std::vector<KappaProfile>& tile, const std::vector<double>& sites) {
+    constexpr int J = kKappaGrid;
+    const double cell = log_kappa_at(1) - log_kappa_at(0);
+    std::vector<std::array<double, J>> like;  // relative to the likeliest point
+    std::vector<int> row(tile.size(), -1);
+    for (std::size_t c = 0; c < tile.size(); ++c) {
+        if (tile[c].empty()) continue;
+        row[c] = static_cast<int>(like.size());
+        const double top = *std::max_element(tile[c].begin(), tile[c].end());
+        std::array<double, J> l{};
+        for (int j = 0; j < J; ++j) l[static_cast<std::size_t>(j)] = std::exp(tile[c][static_cast<std::size_t>(j)] - top);
+        like.push_back(l);
+    }
+    const std::size_t n = like.size();
+    std::array<double, J> prior{};
+    for (int j = 0; j < J; ++j) {
+        const double z = (log_kappa_at(j) - std::log(kRtbbPriorKappa)) / kRtbbPriorSigma;
+        prior[static_cast<std::size_t>(j)] = -0.5 * z * z;
+    }
+    // For one spread: weight of every centre, and every tile's mean log kappa under it
+    auto under = [&](double s, std::array<double, J>& w, std::vector<double>* mean) {
+        for (int m = 0; m < J; ++m) {
+            std::array<double, J> g{};
+            double sg = 0.0;
+            for (int j = 0; j < J; ++j) {
+                const double z = (j - m) * cell;
+                sg += g[static_cast<std::size_t>(j)] = (s > 0.0) ? std::exp(-0.5 * z * z / (s * s)) : (j == m ? 1.0 : 0.0);
+            }
+            double lw = prior[static_cast<std::size_t>(m)];
+            for (std::size_t c = 0; c < n; ++c) {
+                double z = 0.0, zk = 0.0;
+                for (int j = 0; j < J; ++j) {
+                    const double v = g[static_cast<std::size_t>(j)] * like[c][static_cast<std::size_t>(j)];
+                    z += v;
+                    zk += v * log_kappa_at(j);
+                }
+                lw += std::log(std::max(z / sg, 1e-300));
+                if (mean) (*mean)[c * J + static_cast<std::size_t>(m)] = z > 0.0 ? zk / z : log_kappa_at(m);
+            }
+            w[static_cast<std::size_t>(m)] = lw;
+        }
+        const double all = logsumexp_arr(w.data(), J);
+        for (double& x : w) x = std::exp(x - all);
+        return all;
+    };
+    double best = kNegInf, spread = 0.0;
+    std::array<double, J> w{};
+    for (int k = 0; k < J / 2; ++k) {
+        const double v = under(k * cell, w, nullptr);
+        if (v > best) { best = v; spread = k * cell; }
+    }
+    std::vector<double> mean(n * J);
+    under(spread, w, &mean);
+    double centre = 0.0;
+    for (int m = 0; m < J; ++m) centre += w[static_cast<std::size_t>(m)] * log_kappa_at(m);
+    DispersionFit out;
+    out.kappa.assign(tile.size(), std::exp(centre));
+    double sum = 0.0, all = 0.0;
+    for (std::size_t c = 0; c < tile.size(); ++c) {
+        if (row[c] < 0) continue;
+        double lk = 0.0;
+        for (int m = 0; m < J; ++m) lk += w[static_cast<std::size_t>(m)] * mean[static_cast<std::size_t>(row[c]) * J + static_cast<std::size_t>(m)];
+        out.kappa[c] = std::exp(lk);
+        sum += sites[c] * lk;
+        all += sites[c];
+    }
+    if (all > 0.0) out.typical = std::exp(sum / all);
+    return out;
+}
+
+template <class Tally>
+inline double rtbb_snv_dp_lo(const Tally& cs) {
     uint64_t tot_dp_all = 0;
     for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) tot_dp_all += cs.n_rtbb_dpsum[bi];
     double med_dp = 25.0;
@@ -4012,10 +4163,12 @@ inline double rtbb_snv_dp_lo(const CalStats& cs) {
     return std::min(25.0, std::max(8.0, 0.65 * med_dp));
 }
 
-inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalStats>* cal_parts = nullptr, bool has_normal = true) {
+inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalStats>* cal_parts = nullptr, bool has_normal = true,
+                                      const std::vector<NoiseTally>* noise_tiles = nullptr, std::vector<double>* tile_kappa = nullptr) {
     ChannelModel ch;
     ch.has_umi = (st.n_reads > 0 && st.n_reads_mi * 20 >= st.n_reads);
     ch.tumor_no_qual = (st.n_reads_seq > 0 && st.n_reads_no_qual == st.n_reads_seq);
+    ch.normal_no_qual = (st.n_n_reads_seq > 0 && st.n_n_reads_no_qual == st.n_n_reads_seq);
     ch.tumor_est_dup_rate = (st.n_t_r1_prop > 0) ? (static_cast<double>(st.n_t_r1_dup_est) / static_cast<double>(st.n_t_r1_prop)) : 0.0;
     ch.normal_est_dup_rate = (st.n_n_r1_prop > 0) ? (static_cast<double>(st.n_n_r1_dup_est) / static_cast<double>(st.n_n_r1_prop)) : 0.0;
     constexpr double kDiagUnmarkedDupRate = 0.03;
@@ -4067,15 +4220,22 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
     // Exact 2-component (Right-Truncated Beta-Binomial + pi_germ * Bin(n, 0.5)) MAP on k=0..3
     // computed strictly on the matched normal (interior ed >= 12, unique rep_bin == 0, overlap-deduped),
     // so kappa_sub / kappa_n are 100% invariant to tumor LOH and purity, with no null-tail trimming.
-    // When multiple calibration chunks are supplied, pool them via Student-t4 profile-deviance IRLS
-    // initialized at the site-count-weighted median (50% breakdown point) so pericentromeric or
-    // subtelomeric outlier chunks cannot drag kappa_sub down across an entire interval.
+    // Every tile of the region has its own kappa, drawn from the law that all tiles share (fit_dispersion).
     double kap_sub_hat = kRtbbPriorKappa;
-    double kap_n_hat = 0.6 * kRtbbPriorKappa;
+    double kap_n_hat = kNormalKappaShare * kRtbbPriorKappa;
+    const std::vector<NoiseTally> whole{NoiseTally(st)};
+    const std::vector<NoiseTally>& tiles = noise_tiles ? *noise_tiles : whole;
+    if (tile_kappa) tile_kappa->assign(tiles.size(), kap_sub_hat);
+    auto settle_dispersion = [&](const std::vector<KappaProfile>& tile_ll, const std::vector<double>& tile_sites) {
+        DispersionFit fit = fit_dispersion(tile_ll, tile_sites);
+        kap_sub_hat = fit.typical;
+        kap_n_hat = kNormalKappaShare * fit.typical;
+        if (tile_kappa) *tile_kappa = std::move(fit.kappa);
+    };
     if (!has_normal) {
         // Tumor-only 3-component (Right-Truncated Beta-Binomial + pi_g * Bin(n, 0.5) + pi_sh * BB(n, 0.8, 3.0))
-        // MAP over k=0..5 with Student-t4 profile-deviance chunk IRLS so somatic variants, paralog hotspots,
-        // and germline hets are jointly absorbed without dragging background sequencing/FFPE dispersion down.
+        // over k=0..5, so somatic variants, paralog hotspots, and germline hets are absorbed without dragging
+        // background sequencing/FFPE dispersion down.
         const double pi_g = ch.pi_germ_het / 3.0;
         const double lpg = std::log(pi_g);
         const double lkap0 = std::log(kRtbbPriorKappa);
@@ -4109,7 +4269,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             }
         };
 
-        auto from_cal3 = [&](const CalStats& cs) -> WtRtbb3 {
+        auto from_cal3 = [&](const auto& cs) -> WtRtbb3 {
             WtRtbb3 w;
             const double dp_lo = rtbb_snv_dp_lo(cs);
             for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
@@ -4213,105 +4373,26 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             }
         };
 
-        auto fit_mu_ps_2d = [&](const WtRtbb3& w, double lmu_i, double lkap, double lps_i, double& out_lmu, double& out_lps) {
-            out_lmu = std::clamp(lmu_i, lmu_lo, lmu_hi);
-            out_lps = std::clamp(lps_i, lps_lo, lps_hi);
-            double bv = eval_ll3(w, out_lmu, lkap, out_lps);
-            double sm = 0.25, sp = 0.35;
-            for (int r = 0; r < 6; ++r) {
-                for (int dm = -1; dm <= 1; ++dm) {
-                    for (int dp = -1; dp <= 1; ++dp) {
-                        if (dm == 0 && dp == 0) continue;
-                        double cm = std::clamp(out_lmu + dm * sm, lmu_lo, lmu_hi);
-                        double cp = std::clamp(out_lps + dp * sp, lps_lo, lps_hi);
-                        double cv = eval_ll3(w, cm, lkap, cp);
-                        if (cv > bv) { bv = cv; out_lmu = cm; out_lps = cp; }
-                    }
-                }
-                sm *= 0.5; sp *= 0.5;
-            }
+        // Likelihood of one tile at every kappa of the grid, its own error rate and shared-site rate refitted at each.
+        auto profile3 = [&](const WtRtbb3& w, double lmu_i, double lkap_i, double lps_i) {
+            return profile_over_kappa(lkap_i, std::array<double, 2>{lmu_i, lps_i}, std::array<double, 2>{lmu_lo, lps_lo},
+                                      std::array<double, 2>{lmu_hi, lps_hi}, [&](const std::array<double, 2>& x, double lkap) {
+                const double z = (lkap - lkap0) / kRtbbPriorSigma;
+                return eval_ll3(w, x[0], lkap, x[1]) + 0.5 * z * z;
+            });
         };
-
-        auto profile_dev3 = [&](const WtRtbb3& w, double lmu_c, double lkap, double lps_c) -> double {
-            const double mu = std::exp(lmu_c), kap = std::exp(lkap), ps = std::exp(lps_c);
-            const double lp0 = std::log(std::max(1e-9, 1.0 - pi_g - ps));
-            const double a = std::max(1e-300, kap * mu), b = std::max(1e-300, kap * (1.0 - mu));
-            double obs[K3]{}, exp_c[K3]{};
-            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
-                if (w.sites[bi] <= 0.0) continue;
-                double m_bi = 0.0;
-                for (int k = 0; k < K3; ++k) m_bi += w.hist[bi][k];
-                if (m_bi <= 0.0) continue;
-                const int n = w.bin_n[bi];
-                double lp[K3];
-                for (int k = 0; k < K3; ++k) lp[k] = logsumexp2(logsumexp2(lp0 + log_betabinom(k, n, a, b), w.bin_lg[bi][k]), lps_c + w.bin_lsh[bi][k]);
-                const double lz = logsumexp_arr(lp, K3);
-                for (int k = 0; k < K3; ++k) { obs[k] += w.hist[bi][k]; exp_c[k] += m_bi * std::exp(lp[k] - lz); }
+        const WtRtbb3 pooled = from_cal3(st);
+        if (pooled.tot_sites > 0.0) {
+            double best_lmu = lmu0, best_lkap = lkap0, best_lps = lps0;
+            fit_3d(pooled, best_lmu, best_lkap, best_lps);
+            std::vector<KappaProfile> tile_ll;
+            std::vector<double> tile_sites;
+            for (const NoiseTally& tl : tiles) {
+                const WtRtbb3 w = from_cal3(tl);
+                tile_ll.push_back(w.tot_sites > 0.0 ? profile3(w, best_lmu, best_lkap, best_lps) : KappaProfile{});
+                tile_sites.push_back(w.tot_sites);
             }
-            double dev = 0.0;
-            for (int k = 0; k < K3; ++k) if (obs[k] > 0.0) dev += 2.0 * obs[k] * std::log(obs[k] / std::max(exp_c[k], 1e-12));
-            return std::max(0.0, dev);
-        };
-
-        std::vector<WtRtbb3> valid_chunks;
-        if (cal_parts) {
-            for (const auto& cp : *cal_parts) {
-                uint64_t cs = 0;
-                for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) cs += cp.n_rtbb_sites[bi];
-                if (cs >= kMinCalChunkSites) valid_chunks.push_back(from_cal3(cp));
-            }
-        }
-        if (valid_chunks.size() >= 3) {
-            const size_t nc = valid_chunks.size();
-            std::vector<double> c_lmu(nc), c_lkap(nc), c_lps(nc);
-            std::vector<std::pair<double, double>> kap_wt(nc);
-            double tot_wt = 0.0;
-            for (size_t i = 0; i < nc; ++i) {
-                fit_3d(valid_chunks[i], c_lmu[i], c_lkap[i], c_lps[i]);
-                kap_wt[i] = {c_lkap[i], valid_chunks[i].tot_sites};
-                tot_wt += valid_chunks[i].tot_sites;
-            }
-            std::sort(kap_wt.begin(), kap_wt.end());
-            double acc_w = 0.0;
-            double cur_lkap = kap_wt[nc / 2].first;
-            for (const auto& kv : kap_wt) {
-                acc_w += kv.second;
-                if (acc_w >= 0.5 * tot_wt) { cur_lkap = kv.first; break; }
-            }
-            double cur_lmu = lmu0, cur_lps = lps0;
-            for (int it = 0; it < 10; ++it) {
-                WtRtbb3 pooled;
-                for (size_t i = 0; i < nc; ++i) {
-                    double lm_i = c_lmu[i], lp_i = c_lps[i];
-                    fit_mu_ps_2d(valid_chunks[i], c_lmu[i], cur_lkap, c_lps[i], lm_i, lp_i);
-                    double dev = profile_dev3(valid_chunks[i], lm_i, cur_lkap, lp_i);
-                    double wc = std::min(1.0, (kRtbbChunkDf + 3.0) / (kRtbbChunkDf + dev));
-                    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
-                        pooled.sites[bi] += wc * valid_chunks[i].sites[bi];
-                        pooled.dpsum[bi] += wc * valid_chunks[i].dpsum[bi];
-                        for (int k = 0; k < K3; ++k) pooled.hist[bi][k] += wc * valid_chunks[i].hist[bi][k];
-                    }
-                }
-                pooled.finalize(lpg);
-                if (pooled.tot_sites <= 0.0) break;
-                double next_lmu = cur_lmu, next_lkap = cur_lkap, next_lps = cur_lps;
-                fit_3d(pooled, next_lmu, next_lkap, next_lps);
-                double diff = std::abs(next_lkap - cur_lkap);
-                cur_lmu = next_lmu; cur_lkap = next_lkap; cur_lps = next_lps;
-                if (diff < 1e-3) break;
-            }
-            const double k_mle = std::exp(cur_lkap);
-            kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
-            kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
-        } else {
-            WtRtbb3 pooled = from_cal3(st);
-            if (pooled.tot_sites > 0.0) {
-                double best_lmu = lmu0, best_lkap = lkap0, best_lps = lps0;
-                fit_3d(pooled, best_lmu, best_lkap, best_lps);
-                const double k_mle = std::exp(best_lkap);
-                kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
-                kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
-            }
+            settle_dispersion(tile_ll, tile_sites);
         }
     } else {
         const double pi_g = ch.pi_germ_het / 3.0;
@@ -4342,7 +4423,7 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             }
         };
 
-        auto from_cal = [&](const CalStats& cs) -> WtRtbb {
+        auto from_cal = [&](const auto& cs) -> WtRtbb {
             WtRtbb w;
             const double dp_lo = rtbb_snv_dp_lo(cs);
             for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
@@ -4418,113 +4499,26 @@ inline ChannelModel fit_channel_model(const CalStats& st, const std::vector<CalS
             }
         };
 
-        auto fit_mu_1d = [&](const WtRtbb& w, double lmu_init, double lkap) -> double {
-            double bm = std::clamp(lmu_init, lmu_lo, lmu_hi);
-            double bv = eval_ll(w, bm, lkap, 1.0);
-            double step = 0.25;
-            for (int r = 0; r < 8; ++r) {
-                for (int d : {-1, 1}) {
-                    double cm = std::clamp(bm + d * step, lmu_lo, lmu_hi);
-                    double cv = eval_ll(w, cm, lkap, 1.0);
-                    if (cv > bv) { bv = cv; bm = cm; }
-                }
-                step *= 0.5;
-            }
-            return bm;
+        // Likelihood of one tile at every kappa of the grid, its own error rate refitted at each.
+        auto profile2 = [&](const WtRtbb& w, double lmu_i, double lkap_i) {
+            return profile_over_kappa(lkap_i, std::array<double, 1>{lmu_i}, std::array<double, 1>{lmu_lo}, std::array<double, 1>{lmu_hi},
+                                      [&](const std::array<double, 1>& x, double lkap) {
+                const double z = (lkap - lkap0) / kRtbbPriorSigma;
+                return eval_ll(w, x[0], lkap, 1.0) + 0.5 * z * z;
+            });
         };
-
-        auto profile_deviance = [&](const WtRtbb& w, double lmu_c, double lkap) -> double {
-            double mu = std::exp(lmu_c);
-            double kap = std::exp(lkap);
-            double a = kap * mu;
-            double b = kap * (1.0 - mu);
-            double obs[4] = {0.0, 0.0, 0.0, 0.0};
-            double exp_c[4] = {0.0, 0.0, 0.0, 0.0};
-            for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
-                if (w.sites[bi] <= 0.0) continue;
-                double m_bi = w.hist[bi][0] + w.hist[bi][1] + w.hist[bi][2] + w.hist[bi][3];
-                if (m_bi <= 0.0) continue;
-                int n = w.bin_n[bi];
-                double lp[4];
-                for (int k = 0; k < 4; ++k) {
-                    lp[k] = logsumexp2(log_1mp + log_betabinom(k, n, a, b), w.bin_lg[bi][k]);
-                }
-                double lz = logsumexp_arr(lp, 4);
-                for (int k = 0; k < 4; ++k) {
-                    obs[k] += w.hist[bi][k];
-                    exp_c[k] += m_bi * std::exp(lp[k] - lz);
-                }
+        const WtRtbb pooled = from_cal(st);
+        if (pooled.tot_sites > 0.0) {
+            double best_lmu = lmu0, best_lkap = lkap0;
+            fit_2d(pooled, best_lmu, best_lkap);
+            std::vector<KappaProfile> tile_ll;
+            std::vector<double> tile_sites;
+            for (const NoiseTally& tl : tiles) {
+                const WtRtbb w = from_cal(tl);
+                tile_ll.push_back(w.tot_sites > 0.0 ? profile2(w, best_lmu, best_lkap) : KappaProfile{});
+                tile_sites.push_back(w.tot_sites);
             }
-            double dev = 0.0;
-            for (int k = 0; k < 4; ++k) {
-                if (obs[k] > 0.0) {
-                    dev += 2.0 * obs[k] * std::log(obs[k] / std::max(exp_c[k], 1e-12));
-                }
-            }
-            return std::max(0.0, dev);
-        };
-
-        std::vector<WtRtbb> valid_chunks;
-        if (cal_parts) {
-            for (const auto& cp : *cal_parts) {
-                uint64_t cs = 0;
-                for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) cs += cp.n_rtbb_sites[bi];
-                if (cs >= kMinCalChunkSites) valid_chunks.push_back(from_cal(cp));
-            }
-        }
-
-        if (valid_chunks.size() >= 3) {
-            const size_t nc = valid_chunks.size();
-            std::vector<double> c_lmu(nc), c_lkap(nc);
-            std::vector<std::pair<double, double>> kap_wt(nc);
-            double tot_wt = 0.0;
-            for (size_t i = 0; i < nc; ++i) {
-                fit_2d(valid_chunks[i], c_lmu[i], c_lkap[i]);
-                kap_wt[i] = {c_lkap[i], valid_chunks[i].tot_sites};
-                tot_wt += valid_chunks[i].tot_sites;
-            }
-            std::sort(kap_wt.begin(), kap_wt.end());
-            double acc_w = 0.0;
-            double cur_lkap = kap_wt[nc / 2].first;
-            for (const auto& kv : kap_wt) {
-                acc_w += kv.second;
-                if (acc_w >= 0.5 * tot_wt) { cur_lkap = kv.first; break; }
-            }
-            double cur_lmu = lmu0;
-            // Student-t4 IRLS over per-chunk profile deviance (df_cells = 2 after profiling mu_c and total)
-            for (int it = 0; it < 10; ++it) {
-                WtRtbb pooled;
-                for (size_t i = 0; i < nc; ++i) {
-                    double lm_i = fit_mu_1d(valid_chunks[i], c_lmu[i], cur_lkap);
-                    double dev = profile_deviance(valid_chunks[i], lm_i, cur_lkap);
-                    double wc = std::min(1.0, (kRtbbChunkDf + 2.0) / (kRtbbChunkDf + dev));
-                    for (int bi = 0; bi < CalStats::kRtbbSnvBins; ++bi) {
-                        pooled.sites[bi] += wc * valid_chunks[i].sites[bi];
-                        pooled.dpsum[bi] += wc * valid_chunks[i].dpsum[bi];
-                        for (int k = 0; k < 4; ++k) pooled.hist[bi][k] += wc * valid_chunks[i].hist[bi][k];
-                    }
-                }
-                pooled.finalize(log_pg);
-                if (pooled.tot_sites <= 0.0) break;
-                double next_lmu = cur_lmu, next_lkap = cur_lkap;
-                fit_2d(pooled, next_lmu, next_lkap);
-                double diff = std::abs(next_lkap - cur_lkap);
-                cur_lmu = next_lmu;
-                cur_lkap = next_lkap;
-                if (diff < 1e-3) break;
-            }
-            double k_mle = std::exp(cur_lkap);
-            kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
-            kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
-        } else {
-            WtRtbb pooled = from_cal(st);
-            if (pooled.tot_sites > 0.0) {
-                double best_lmu = lmu0, best_lkap = lkap0;
-                fit_2d(pooled, best_lmu, best_lkap);
-                double k_mle = std::exp(best_lkap);
-                kap_sub_hat = (k_mle >= kKappaSearchHi * 0.99) ? kKappaBinomial : std::max(kKappaSearchLo, k_mle);
-                kap_n_hat = (kap_sub_hat >= kKappaBinomial * 0.5) ? kKappaBinomial : std::max(kKappaSearchLo, 0.6 * kap_sub_hat);
-            }
+            settle_dispersion(tile_ll, tile_sites);
         }
     }
 
@@ -5517,7 +5511,7 @@ inline void prescan_normal_indel_tile(
     HtsItrPtr itr(sam_itr_queryi(h.ni.get(), ntid, static_cast<hts_pos_t>(t_lo), static_cast<hts_pos_t>(t_hi)));
     if (itr) {
         h.n_stream.query(h.nf.get(), h.ni.get(), ntid, t_lo, t_hi);
-        while (h.n_stream.next(h.nf.get(), itr.get(), h.b.get()) >= 0) {
+        while (h.n_stream.next(h.nf.get(), itr, h.b.get()) >= 0) {
             bam1_t* pb = h.b.get();
             const uint16_t fl = pb->core.flag;
             if (fl & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FQCFAIL)) continue;
@@ -5669,7 +5663,7 @@ inline void finish_chunk_post_ch(
                 std::vector<SvSaHit> hits;
                 for (const auto& w : sv_wins) {
                     HtsItrPtr it(sam_itr_queryi(idx, qtid, static_cast<hts_pos_t>(w.first), static_cast<hts_pos_t>(w.second)));
-                    while (it && safe_sam_itr_next(sf, it.get(), b) >= 0) {
+                    while (it && safe_sam_itr_next(h.sequence(sf), sf, it, b) >= 0) {
                         uint16_t fl = b->core.flag;
                         if (fl & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY)) continue;
                         bool has_mi = false; Hash128 mih{}; uint8_t mis = 0;
@@ -5698,7 +5692,7 @@ inline void finish_chunk_post_ch(
                             extract_sa_del_hits(b, iv.chrom.c_str(), iv.chrom.size(), hits);
                         }
                         std::vector<SvSaHit> cigar_dels;
-                        extract_cigar_del_hits(b, 900, cigar_dels);
+                        extract_cigar_del_hits(b, kLongestPairedGap, cigar_dels);
                         if (!is_tumor && !cigar_dels.empty()) {
                             hits.insert(hits.end(), cigar_dels.begin(), cigar_dels.end());
                         }
@@ -5883,8 +5877,8 @@ inline void finish_chunk_post_ch(
             auto* file = tumor ? h.tf.get() : h.nf.get();
             auto* index = tumor ? h.ti.get() : h.ni.get();
             const int id = tumor ? tid : ntid_ra;
-            if (!sweep.visit<true>(file, index, id, ch.has_umi, tumor, first, last, lo, hi, body))
-                for_each_read_window(empty_cache, file, index, id, ch.has_umi, b, lo, hi, body);
+            if (!sweep.visit<true>(h.sequence(file), file, index, id, ch.has_umi, tumor, first, last, lo, hi, body))
+                for_each_read_window(h.sequence(file), empty_cache, file, index, id, ch.has_umi, b, lo, hi, body);
         };
         for (auto& kv : norm_indels) {
             auto& lc = kv.second;
@@ -6665,7 +6659,7 @@ inline void process_chunk(
     bam1_t* fb = fb_holder.get(); // separate record for rare uncached streaming fallback while t_itr/n_itr hold lookahead
     HtsItrPtr t_itr(sam_itr_queryi(h.ti.get(), tid, static_cast<hts_pos_t>(iv.start0), static_cast<hts_pos_t>(iv.start0 + Lsv)));
     h.t_stream.query(h.tf.get(), h.ti.get(), tid, iv.start0, iv.start0 + Lsv);
-    bool t_has = t_itr && (h.t_stream.next(h.tf.get(), t_itr.get(), tb) >= 0);
+    bool t_has = t_itr && (h.t_stream.next(h.tf.get(), t_itr, tb) >= 0);
 
     int ntid_chunk = -1;
     HtsItrPtr n_itr;
@@ -6675,11 +6669,11 @@ inline void process_chunk(
         if (ntid_chunk >= 0) {
             n_itr.reset(sam_itr_queryi(h.ni.get(), ntid_chunk, static_cast<hts_pos_t>(iv.start0), static_cast<hts_pos_t>(iv.start0 + Lclip)));
             h.n_stream.query(h.nf.get(), h.ni.get(), ntid_chunk, iv.start0, iv.start0 + Lclip);
-            n_has = n_itr && (h.n_stream.next(h.nf.get(), n_itr.get(), nb) >= 0);
+            n_has = n_itr && (h.n_stream.next(h.nf.get(), n_itr, nb) >= 0);
         }
     }
     ChunkCalState cal_st;
-    const bool do_cal = (cal_out != nullptr) && (t_itr != nullptr);
+    const bool do_cal = cal_out && t_itr;
     if (do_cal) cal_st.init(sc, *cal_out, iv.start0, iv.end0, rs0, ntid_chunk >= 0, !has_normal);
     bool local_n_saw_mi = false;
     sc.t_win.reset(iv.start0, iv.start0);
@@ -6840,8 +6834,8 @@ inline void process_chunk(
                 const int64_t anc = rp - 1;
                 if (mq >= 5 && anc >= iv.start0 && anc < iv.start0 + Lext) {
                     if (t_indel[anc - iv.start0] < 65535) ++t_indel[anc - iv.start0];
-                    if (t_long_del && ln > 900 && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
-                    if (ln > 900 && ln <= kMaxSvDelLen) has_sv_cigar_del = true;
+                    if (t_long_del && ln > kLongestPairedGap && t_long_del[anc - iv.start0] < 65535) ++t_long_del[anc - iv.start0];
+                    if (ln > kLongestPairedGap && ln <= kMaxSvDelLen) has_sv_cigar_del = true;
                 }
                 rp += ln;
             } else if (op == BAM_CSOFT_CLIP) {
@@ -6873,7 +6867,7 @@ inline void process_chunk(
         if (has_sv_clip || has_sv_cigar_del) {
             sv_hits_buf.clear();
             if (has_sv_clip) extract_sa_del_hits(b, iv.chrom.c_str(), iv.chrom.size(), sv_hits_buf);
-            if (has_sv_cigar_del) extract_cigar_del_hits(b, 900, sv_hits_buf);
+            if (has_sv_cigar_del) extract_cigar_del_hits(b, kLongestPairedGap, sv_hits_buf);
             if (!sv_hits_buf.empty()) {
                 int mq_sp = effective_mapq_split(b);
                 const char* qn = bam_get_qname(b);
@@ -7386,9 +7380,9 @@ inline void process_chunk(
                 };
                 auto& sweep = is_tumor ? t_pile : n_pile;
                 if ((!repeat && !sweep.it) ||
-                    !sweep.visit<false>(sf, idx, qtid, use_umi, is_tumor, w.first, iv.start0 + Lext,
+                    !sweep.visit<false>(h.sequence(sf), sf, idx, qtid, use_umi, is_tumor, w.first, iv.start0 + Lext,
                                         w.first, w.second, observe))
-                    for_each_read_window(cache, sf, idx, qtid, use_umi, fb, w.first, w.second, observe);
+                    for_each_read_window(h.sequence(sf), cache, sf, idx, qtid, use_umi, fb, w.first, w.second, observe);
             }
         };
 
@@ -7593,7 +7587,7 @@ inline void process_chunk(
                         if (idiff_a < kMinClipIndelLen) continue;
                         NormIndelKey nk;
                         if (!make_norm_key(anc, is_del, dlen, iseq, nk)) continue;
-                        if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 900) continue;
+                        if (!h.score_snvs && nk.span() <= kLongestPairedGap) continue;
                         auto& ri = raw_indels[nk];
                         ri.is_del = is_del;
                         ri.t_alt_raw += t_raw_cnt[static_cast<std::size_t>(a)];
@@ -7665,7 +7659,7 @@ inline void process_chunk(
             const std::string iseq = hit.is_del ? std::string{} : sc.cseq_buf.substr(static_cast<std::size_t>(slen - hit.len), static_cast<std::size_t>(hit.len));
             NormIndelKey nk;
             if (!make_norm_key(anc, hit.is_del, hit.is_del ? hit.len : 0, iseq, nk)) return true;
-            if (!h.score_snvs && static_cast<int>(nk.ref.size()) - static_cast<int>(nk.alt.size()) <= 900) return true;
+            if (!h.score_snvs && nk.span() <= kLongestPairedGap) return true;
             if (!is_tumor && !cache.active && raw_indels.find(nk) == raw_indels.end()) return true;
             bool has_mi = false; Hash128 mih{}; uint8_t mis = 0;
             Hash128 qh{}, mol_h{}; uint8_t mq = 0, f1r2 = 0, is_rev = 0, is_r2 = 0;
@@ -7720,7 +7714,7 @@ inline void process_chunk(
                 wins.emplace_back(lc_pos.front(), lc_pos.back() + 1);
             }
             for (const auto& w : wins) {
-                for_each_read_window(cache, sf, idx, qtid, use_umi, fb, w.first, w.second, [&](const ReadView& rv) -> bool {
+                for_each_read_window(h.sequence(sf), cache, sf, idx, qtid, use_umi, fb, w.first, w.second, [&](const ReadView& rv) -> bool {
                     if (rv.pos < w.first || rv.pos >= w.second) return true;
                     if (!std::binary_search(lc_pos.begin(), lc_pos.end(), rv.pos)) return true;
                     return handle_rv(rv);
@@ -7738,7 +7732,7 @@ inline void process_chunk(
         // (a) Advance tumor iterator past tile_e
         while (t_has && tb->core.pos < tile_e) {
             ingest_tumor_read(tb, t_max_rend, true);
-            t_has = (h.t_stream.next(h.tf.get(), t_itr.get(), tb) >= 0);
+            t_has = (h.t_stream.next(h.tf.get(), t_itr, tb) >= 0);
         }
         const int64_t t_frontier = t_has ? tb->core.pos : (iv.start0 + Lsv);
         sc.t_win.end0 = t_frontier;
@@ -7749,13 +7743,17 @@ inline void process_chunk(
             const int64_t n_target = std::max(tile_e + 4, t_max_rend);
             while (n_has && nb->core.pos < n_target) {
                 ingest_normal_read(nb);
-                n_has = (h.n_stream.next(h.nf.get(), n_itr.get(), nb) >= 0);
+                n_has = (h.n_stream.next(h.nf.get(), n_itr, nb) >= 0);
             }
             n_frontier = n_has ? nb->core.pos : (iv.start0 + Lclip);
             sc.n_win.end0 = n_frontier;
 
-            // (c) Non-destructively finalize is_germ_alt up to min(L, n_frontier - iv.start0)
-            const int64_t germ_lim = std::min(L, n_frontier - iv.start0);
+            // Tags are valid up to the next normal alignment, but this ring
+            // represents only [n_flush, n_flush + n_rsz). Every ingested
+            // endpoint fits. Advancing farther would replay counts and part
+            // of a reference-depth difference sequence across coverage gaps.
+            const int64_t germ_lim = std::min({L, n_frontier - iv.start0,
+                                               n_flush + static_cast<int64_t>(n_rsz)});
             const uint16_t* n_cnt_p = sc.r_n_cnt.data();
             const int32_t* n_dr_p = sc.r_n_dref_hi.data();
             for (; n_germ_done < germ_lim; ++n_germ_done) {
@@ -7963,7 +7961,7 @@ inline void process_chunk(
     // Drain remaining tumor reads in [iv.start0 + Lclip, iv.start0 + Lsv) for SV SA split reads
     while (t_has) {
         ingest_tumor_read(tb, t_max_rend, false);
-        t_has = (h.t_stream.next(h.tf.get(), t_itr.get(), tb) >= 0);
+        t_has = (h.t_stream.next(h.tf.get(), t_itr, tb) >= 0);
     }
     t_itr.reset();
     n_itr.reset();
@@ -8189,7 +8187,7 @@ inline void process_chunk(
             std::string& cseq = sc.cseq_buf;
             const ChunkReadCache& cache = empty_cache;
             for (const auto& w : wins) {
-                for_each_read_window(cache, sf, idx, qtid, use_umi, b, w.first, w.second, [&](const ReadView& rv) -> bool {
+                for_each_read_window(h.sequence(sf), cache, sf, idx, qtid, use_umi, b, w.first, w.second, [&](const ReadView& rv) -> bool {
                     bool has_mi = (rv.has_mi != 0); Hash128 mih = rv.mih; uint8_t mis = rv.mi_strand;
                     const int32_t qlen = rv.qlen;
                     const uint32_t nc = rv.n_cigar;
@@ -8718,6 +8716,10 @@ inline ScanResult scan_and_call_htslib(
     // so calibration uses 100% of the target region regardless of whether input is 1 chromosome or 250k BED intervals.
     int n_cal = std::min(n_chunks, kMaxCalChunks);
     std::vector<std::vector<int>> cal_buckets(static_cast<std::size_t>(n_cal));
+    // Error dispersion is told tile by tile, kNoiseTiles of them to a bucket, so a noisy stretch is never averaged away.
+    std::vector<NoiseTally> noise_tiles(static_cast<std::size_t>(n_cal * kNoiseTiles));
+    std::vector<int> noise_tile(static_cast<std::size_t>(n_chunks), 0);
+    std::vector<double> tile_kappa;
     std::vector<int> cal_idx(static_cast<std::size_t>(n_cal), -1);
     std::vector<int> cal_slot(static_cast<std::size_t>(n_chunks), -1);
     const bool use_fused_cal = (n_chunks <= kMaxCalChunks * 2);
@@ -8728,6 +8730,7 @@ inline ScanResult scan_and_call_htslib(
             int bi = static_cast<int>((cum_bp * n_cal) / denom_bp);
             if (bi >= n_cal) bi = n_cal - 1;
             cal_buckets[static_cast<std::size_t>(bi)].push_back(ci);
+            noise_tile[static_cast<std::size_t>(ci)] = std::min(static_cast<int>((cum_bp * n_cal * kNoiseTiles) / denom_bp), n_cal * kNoiseTiles - 1);
             cum_bp += std::max<int64_t>(0, chunks[static_cast<std::size_t>(ci)].end0 - chunks[static_cast<std::size_t>(ci)].start0);
         }
         if (known != nullptr) {
@@ -8862,24 +8865,35 @@ inline ScanResult scan_and_call_htslib(
         ictx.pmap = to_has_pon ? &pmap : nullptr;
     };
 
+    // The channel as it is at one chunk: everything learned from all of them, with the dispersion of its own tile.
+    auto channel_at = [&](int ci) {
+        ChannelModel ch = res.channel;
+        const double kap = tile_kappa[static_cast<std::size_t>(noise_tile[static_cast<std::size_t>(ci)])];
+        ch.kappa_sub.fill(kap);
+        ch.kappa_n.fill(kNormalKappaShare * kap);
+        if (!has_normal) ch.rep_snv_kappa[0] = kap;
+        return ch;
+    };
+
     auto run_finish_deferred = [&](ThreadHandles& th, int ci, int slot) {
         auto& def = cal_deferred[static_cast<std::size_t>(slot)];
         auto& co = chunk_outs[static_cast<std::size_t>(ci)];
         const auto& ivc = chunks[static_cast<std::size_t>(ci)];
+        const ChannelModel here = channel_at(ci);
         LocusCounts lc_tmp;
         def.deferred_snvs.consume_and_free([&](const CompactDeferredSnv& ds) {
             ds.unpack(lc_tmp);
             ingest_candidate_compact(
                 co, ivc.chrom, ivc.seg_id, ds.pos0,
                 nullptr, nullptr, lc_tmp,
-                res.channel, ictx
+                here, ictx
             );
         });
         for (const auto& ov : def.deferred_overflow) {
             ingest_candidate_compact(
                 co, ivc.chrom, ivc.seg_id, ov.pos0,
                 &ov.ref, &ov.alt, ov.counts,
-                res.channel, ictx
+                here, ictx
             );
         }
         std::vector<CandidateCall>().swap(def.deferred_overflow);
@@ -8893,7 +8907,7 @@ inline ScanResult scan_and_call_htslib(
         const int64_t Lsv = (ivc.end0 - ivc.start0) + kRightIndelPad + kMaxSvDelLen;
         const int64_t rs0 = std::max<int64_t>(0, ivc.start0 - kPad);
         fetch_ref_and_idx(th.fai.get(), ivc.chrom, rs0, ivc.start0 + Lsv + kPad, th.sc.ref, th.sc.ref_idx);
-        finish_chunk_post_ch(th, ivc, res.channel, ictx, has_normal, def.tid, def.ntid, th.sc.ref, rs0,
+        finish_chunk_post_ch(th, ivc, here, ictx, has_normal, def.tid, def.ntid, th.sc.ref, rs0,
                              def.t_sv_sa, def.norm_indels, def.ra_t_pool, def.ra_n_pool, get_npd(ivc.chrom), co);
         def.clear();
     };
@@ -8923,6 +8937,7 @@ inline ScanResult scan_and_call_htslib(
                 const auto& bkt = cal_buckets[static_cast<std::size_t>(i)];
                 for (std::size_t j = 0; j < bkt.size(); ++j) {
                     const int ci = bkt[j];
+                    const NoiseTally before(cal_parts[static_cast<std::size_t>(i)]);
                     if (use_fused_cal && j == 0 && cal_slot[static_cast<std::size_t>(ci)] == i) {
                         bool n_mi = false;
                         process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
@@ -8933,6 +8948,7 @@ inline ScanResult scan_and_call_htslib(
                     } else {
                         calibrate_chunk(th, chunks[static_cast<std::size_t>(ci)], cal_parts[static_cast<std::size_t>(i)]);
                     }
+                    noise_tiles[static_cast<std::size_t>(noise_tile[static_cast<std::size_t>(ci)])].add_since(cal_parts[static_cast<std::size_t>(i)], before);
                 }
                 cal_n_saw_mi[static_cast<std::size_t>(i)] = static_cast<uint8_t>(n_mi_any);
             } catch (const std::exception& ex) {
@@ -8948,7 +8964,7 @@ inline ScanResult scan_and_call_htslib(
                     merged_cal.add(cal_parts[static_cast<std::size_t>(i)]);
                     if (cal_n_saw_mi[static_cast<std::size_t>(i)]) any_n_mi = true;
                 }
-                res.channel = fit_channel_model(merged_cal, &cal_parts, has_normal);
+                res.channel = fit_channel_model(merged_cal, &cal_parts, has_normal, &noise_tiles, &tile_kappa);
                 init_post_cal_ctx();
                 // Fused calibration pass parsed MI/RX unconditionally; exact iff ch.has_umi is true OR zero MI/RX tags appeared.
                 cal_reusable = use_fused_cal && (res.channel.has_umi || (merged_cal.n_reads_mi == 0 && !any_n_mi));
@@ -9029,7 +9045,7 @@ inline ScanResult scan_and_call_htslib(
             if (!ok || !cal_ok) continue;
             const int i = rem_chunks[static_cast<std::size_t>(oi)];
             try {
-                process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, &ictx, has_normal,
+                process_chunk(th, chunks[static_cast<std::size_t>(i)], channel_at(i), &ictx, has_normal,
                               chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, loc_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(i)].chrom));
             } catch (const std::exception& ex) {
                 #pragma omp critical
@@ -9051,6 +9067,7 @@ inline ScanResult scan_and_call_htslib(
             const auto& bkt = cal_buckets[static_cast<std::size_t>(i)];
             for (std::size_t j = 0; j < bkt.size(); ++j) {
                 const int ci = bkt[j];
+                const NoiseTally before(cal_parts[static_cast<std::size_t>(i)]);
                 if (use_fused_cal && j == 0 && cal_slot[static_cast<std::size_t>(ci)] == i) {
                     bool n_mi = false;
                     process_chunk(th, chunks[static_cast<std::size_t>(ci)], empty_ch, nullptr, has_normal,
@@ -9061,10 +9078,11 @@ inline ScanResult scan_and_call_htslib(
                 } else {
                     calibrate_chunk(th, chunks[static_cast<std::size_t>(ci)], cal_parts[static_cast<std::size_t>(i)]);
                 }
+                noise_tiles[static_cast<std::size_t>(noise_tile[static_cast<std::size_t>(ci)])].add_since(cal_parts[static_cast<std::size_t>(i)], before);
             }
             merged_cal.add(cal_parts[static_cast<std::size_t>(i)]);
         }
-        res.channel = fit_channel_model(merged_cal, &cal_parts, has_normal);
+        res.channel = fit_channel_model(merged_cal, &cal_parts, has_normal, &noise_tiles, &tile_kappa);
         init_post_cal_ctx();
         cal_reusable = use_fused_cal && (res.channel.has_umi || (merged_cal.n_reads_mi == 0 && !any_n_mi));
         th.sc.release_calibration();
@@ -9086,7 +9104,7 @@ inline ScanResult scan_and_call_htslib(
         }
         for (int i = 0; i < n_chunks; ++i) {
             if (cal_reusable && cal_slot[static_cast<std::size_t>(i)] >= 0) continue;
-            process_chunk(th, chunks[static_cast<std::size_t>(i)], res.channel, &ictx, has_normal,
+            process_chunk(th, chunks[static_cast<std::size_t>(i)], channel_at(i), &ictx, has_normal,
                           chunk_outs[static_cast<std::size_t>(i)], nullptr, nullptr, nullptr, global_tdp_hist.data(), get_npd(chunks[static_cast<std::size_t>(i)].chrom));
         }
     }
@@ -9159,12 +9177,13 @@ inline ScanResult scan_and_call_htslib(
             if (co.deferred_dup_cands.empty()) continue;
             const auto& ivc = chunks[static_cast<std::size_t>(ci)];
             const double mu_loc = (co.log_tn_sum + 20.0 * mu_ltn_global) / (static_cast<double>(co.log_tn_cnt) + 20.0);
+            const ChannelModel here = channel_at(ci);
             for (auto& dc : co.deferred_dup_cands) {
                 dc.counts.log_tn_loc = mu_loc;
                 ingest_candidate_compact(
                     co, ivc.chrom, ivc.seg_id, dc.pos0,
                     &dc.ref, &dc.alt, dc.counts,
-                    res.channel, ictx, true
+                    here, ictx, true
                 );
             }
             std::vector<CandidateCall>().swap(co.deferred_dup_cands);
@@ -9444,7 +9463,8 @@ inline ScanResult scan_and_call_htslib(
                 for (int ci = 0; ci < n_chunks; ++ci) {
                     auto& co = chunk_outs[static_cast<std::size_t>(ci)];
                     co.full_sites.for_each_mut([&](CompactFullSite& fs) { update_compact_full_tin(fs, co, res.channel); });
-                    co.eb_sites.for_each_mut([&](CompactEbSite& eb) { update_compact_eb_tin(eb, res.channel); });
+                    const ChannelModel here = channel_at(ci);
+                    co.eb_sites.for_each_mut([&](CompactEbSite& eb) { update_compact_eb_tin(eb, here); });
                 }
             }
         }
@@ -9799,6 +9819,7 @@ struct Task {
 
 template <typename Fn>
 inline void visit_clean_snp_bases(
+    BamSequence& sequence,
     samFile* fp,
     hts_idx_t* idx,
     int tid,
@@ -9812,7 +9833,7 @@ inline void visit_clean_snp_bases(
         static_cast<hts_pos_t>(sorted_pos.front()),
         static_cast<hts_pos_t>(sorted_pos.back() + 1)
     ));
-    while (itr && safe_sam_itr_next(fp, itr.get(), b) >= 0) {
+    while (itr && safe_sam_itr_next(sequence, fp, itr, b) >= 0) {
         if (b->core.flag & kSkipFlags) continue;
         if (effective_mapq(b) < kMinMapq) continue;
         const int32_t qlen = b->core.l_qseq;
@@ -9888,7 +9909,7 @@ inline void run_task(
     nobs.reserve(m * 16);
     std::vector<std::array<uint32_t, 4>> alt_cnt(m, {0, 0, 0, 0});
     visit_clean_snp_bases(
-        h.nf.get(), h.ni.get(), ntid, task.pos, h.b.get(),
+        h.n_stream.sequence, h.nf.get(), h.ni.get(), ntid, task.pos, h.b.get(),
         [&](const char* qn, int32_t li, uint8_t qb) {
             if (ref_b[static_cast<std::size_t>(li)] >= 0 && static_cast<int8_t>(qb) != ref_b[static_cast<std::size_t>(li)]) {
                 ++alt_cnt[static_cast<std::size_t>(li)][qb];
@@ -10066,7 +10087,7 @@ inline void run_task(
     std::vector<FragObs> tobs;
     tobs.reserve(p_scan.size() * 16);
     visit_clean_snp_bases(
-        h.tf.get(), h.ti.get(), ttid, p_scan, h.b.get(),
+        h.t_stream.sequence, h.tf.get(), h.ti.get(), ttid, p_scan, h.b.get(),
         [&](const char* qn, int32_t bi, uint8_t qb) {
             const std::size_t oi = static_cast<std::size_t>(p_orig[static_cast<std::size_t>(bi)]);
             const int8_t bv = static_cast<int8_t>(qb);

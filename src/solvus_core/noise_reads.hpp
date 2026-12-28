@@ -11,6 +11,7 @@
 // one's molecules, so the rate at which they land on the same coordinates is the rate of coincidences.
 #include <htslib/faidx.h>
 #include <htslib/sam.h>
+#include "solvus_core/indexed_records.hpp"
 
 #include <atomic>
 #include <bit>
@@ -25,6 +26,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "solvus_core/bam_sequence.hpp"
 #include "solvus_core/noise_field.hpp"
 #include "solvus_core/periodic_intervals.hpp"
 #include "solvus_core/working_set.hpp"
@@ -85,6 +87,7 @@ inline int base_code(char c) {
             return -1;
     }
 }
+constexpr uint8_t kNoQuality = 30;  // what a base counts as where the file gives no quality
 constexpr int8_t kNibble[16] = {-1, 0, 1, -1, 2, -1, -1, -1, 3, -1, -1, -1, -1, -1, -1, -1};
 
 struct Reference {  // sequence around a window; positions are genomic
@@ -302,7 +305,7 @@ struct ReadSet {  // the reads of one library over one window
         r.page = pages.size() - 1;
         auto* start = pages.back().take(bytes);
         std::memcpy(start, seq + r.origin / 2, packed);
-        if (missing) std::fill_n(start + packed, n, uint8_t{30});
+        if (missing) std::fill_n(start + packed, n, kNoQuality);
         else std::memcpy(start + packed, qual + r.origin, n);
         if (!whole) {
             // Sort ties by the complete unprojected molecule, including the
@@ -384,13 +387,13 @@ inline uint64_t raw_content(const Read& r, const uint8_t* seq, const uint8_t* qu
                  static_cast<uint64_t>(r.mapq) * 2 + r.second;
     const auto add = [&h](const uint8_t* p, size_t n, bool uniform) {
         uint64_t x = 0;
-        if (uniform) std::memset(&x, 30, sizeof x);
+        if (uniform) std::memset(&x, kNoQuality, sizeof x);
         for (; n >= 8; p += 8, n -= 8) {
             if (!uniform) std::memcpy(&x, p, 8);
             h = mix(h + x);
         }
         x = 0;
-        for (size_t i = 0; i < n; ++i) x = x << 8 | (uniform ? 30u : p[i]);
+        for (size_t i = 0; i < n; ++i) x = x << 8 | (uniform ? kNoQuality : p[i]);
         h = mix(h + x);
     };
     add(seq, (static_cast<size_t>(r.length) + 1) / 2, false);
@@ -583,7 +586,8 @@ class Stream {
   public:
     bool look_for_barcodes = false, survey = false;
     int64_t reads = 0, barcoded = 0;
-    Stream(Alignments& input, Occurrences& count, size_t number) : file(input), live(count), library(number) {}
+    Stream(Alignments& input, Occurrences& count, size_t number, const faidx_t* fasta)
+        : file(input), live(count), library(number), sequence(input.header.get(), fasta) {}
     void seek(const std::string& chrom, int64_t start, int64_t end) {
         stop = end + kMargin;
         held.clear();
@@ -666,7 +670,8 @@ class Stream {
     Alignments& file;
     Occurrences& live;
     size_t library;
-    Handle<hts_itr_t> it;
+    BamSequence sequence;
+    IndexedRecords it;
     Handle<bam1_t> next = Handle<bam1_t>(bam_init1());
     ReadSet held;
     static constexpr int64_t kFar = int64_t{1} << 62;
@@ -679,11 +684,13 @@ class Stream {
     bool more = false;
     bool advance() {  // to the next read worth looking at
         int rc;
-        while ((rc = sam_itr_next(file.file.get(), it.get(), next.get())) >= 0) {
+        while ((rc = it.next(file.file.get(), next.get())) >= 0) {
             const auto& c = next->core;
             if (!(c.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FSUPPLEMENTARY | BAM_FDUP)) &&
-                c.l_qseq > 0 && c.n_cigar > 0)
+                c.l_qseq > 0 && c.n_cigar > 0) {
+                sequence.decode(next.get());
                 return true;
+            }
         }
         if (rc < -1) throw std::runtime_error("truncated or corrupt alignment file");
         return false;
@@ -2581,6 +2588,7 @@ class Window {
                 s.ref = static_cast<uint8_t>(rb);
                 s.alt = static_cast<uint8_t>(a);
                 s.cls = static_cast<uint8_t>(pyrimidine_class(rb, a));
+                if (const int g = germline[at(p)]; g >= 0 && g != a) s.other = static_cast<uint8_t>(g);
                 for (int rev = 0; rev < 2; ++rev) s.ctx[rev] = static_cast<int16_t>(std::max(0, context(p, a, rev)));
                 s.group = static_cast<uint8_t>(std::max(context_group(s.ctx[0]), context_group(s.ctx[1])));
                 s.cell = static_cast<uint8_t>(locus_cell(p));
@@ -2601,8 +2609,8 @@ class Window {
                 const int64_t p = iv.start + m.at;
                 const auto& c = counts[w][at(p)];
                 const uint32_t k = c[m.allele], d = total(c);
-                if (germline[at(p)] == m.allele || (chosen[i] >> m.allele & 1) || (k >= lone_share() * d && k >= 3))
-                    continue;
+                if (germline[at(p)] >= 0 || (chosen[i] >> m.allele & 1) || (k >= lone_share() * d && k >= 3))
+                    continue;  // where the person carries another base, errors are not those of the reference's
                 const int rb = ref.at(p);
                 const bool rev = level(m.code, kStrand);
                 ++tot.codes[w].errors[m.code * 12 + static_cast<uint32_t>(substitution(rb, m.allele))];
@@ -2745,7 +2753,7 @@ struct Worker {  // every thread opens its own files
         : tumour(t, f, opened),
           normal(m, f, opened + 1),
           fasta(fai_load(f.c_str())),
-          stream{Stream(tumour, live, 0), Stream(normal, live, 1)} {
+          stream{Stream(tumour, live, 0, fasta.get()), Stream(normal, live, 1, fasta.get())} {
         if (!fasta) throw std::runtime_error("cannot open reference " + f);
     }
     // examines [first, last) of the windows, in order: neighbours are read in one go, a pile-up in as many pieces as it

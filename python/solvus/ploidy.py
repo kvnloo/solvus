@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
+from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize_scalar
 from scipy.special import betainc, gammaln
 
@@ -54,8 +55,15 @@ _NULL_LOG_BF_THRESH = math.log(10.0)  # Jeffreys strong-evidence Bayes factor th
 _PSI_GRID_MIN = 1.40  # Minimum candidate undoubled ploidy (pure recent WGD domain is 2 * _PSI_GRID_MIN = 2.80)
 _PSI_GRID_MAX = 4.70  # Maximum candidate ploidy on the canonical 2D Bayes-factor quadrature grid
 _WGD_HYPERDIPLOID_SPAN = 0.20  # Smooth ramp width above diploid psi=2.0 for evolved post-WGD karyotype class
-_CONC_MIN = 15.0  # Lower bound on Beta-Binomial concentration so high-imbalance samples reach interior MLE
-_CONC_MAX = 5000.0
+_CONC_MIN = 2.0  # Beta(1, 1): below this the site-frequency law turns U-shaped, which no diploid heterozygote follows
+_CONC_MAX = 5000.0  # Above this the Beta-Binomial is Binomial at sequencing depths (the Binomial limit is its own atom)
+_CONC_NODES = np.geomspace(_CONC_MIN, _CONC_MAX, 15)  # INFRA: log-spaced nodes where BAF likelihoods are evaluated exactly
+_CONC_FINE = np.geomspace(_CONC_MIN, _CONC_MAX, 240)  # INFRA: quadrature support of the learned concentration law
+_CONC_INTERP = CubicSpline(np.log(_CONC_NODES), np.eye(_CONC_NODES.size), axis=0)(np.log(_CONC_FINE))  # nodes -> support
+# Variance degrees of freedom per value of a median absolute deviation: its asymptotic Gaussian efficiency, and the
+# same for first differences of white noise, whose lag-1 correlation of -1/2 costs a factor 1 + 0.3675 / 2.
+_MAD_DF = 0.3675
+_DIFF_MAD_DF = _MAD_DF / (1.0 + 0.5 * _MAD_DF)
 _SIGMA_DELTA_LRR = 0.12  # Weakly informative Gaussian prior SD on global log2-ratio offset delta_lrr (~8.7% depth shift)
 _DELTA_LRR_BOUND = 0.5  # Search-window half-width for global log2-ratio offset optimization (> 4 * _SIGMA_DELTA_LRR)
 _LOG_W0X = -math.log(3.0)  # Uninformative equal prior over {0x undoubled, 2x pure WGD, 2x evolved post-WGD}
@@ -84,6 +92,40 @@ def _logsumexp(a: np.ndarray, axis: int = -1, keepdims: bool = False) -> np.ndar
     if not keepdims:
         out = np.squeeze(out, axis=axis)
     return out
+
+
+def _eb_group_scales(scales: np.ndarray, df: np.ndarray) -> np.ndarray:
+    """Posterior noise scale of each group (chromosome) under a learned inverse-chi-squared law across groups.
+
+    s_c^2 | sigma_c^2 ~ sigma_c^2 chi2(df_c) / df_c and sigma_c^2 ~ inv-chi2(d0, s0^2), so s_c^2 is marginally scaled F.
+    (d0, s0) maximise that likelihood: equally noisy groups give d0 -> inf (one pooled scale), unequal groups a small d0
+    (each keeps its own scale), and a group with few values always leans on s0.
+    """
+    s2 = np.asarray(scales, dtype=np.float64) ** 2
+    d = np.asarray(df, dtype=np.float64)
+    ok = (s2 > 0.0) & (d > 0.0)
+    if not ok.any():
+        return np.sqrt(s2)
+    x, dk = s2[ok], d[ok]
+    order = np.lexsort((dk, x))  # fixed summation order: relabelling the groups cannot change a bit
+    x, dk = x[order], dk[order]
+    d0 = np.geomspace(0.1, 1.0e6, 141)[:, None]
+    lo = np.full_like(d0, math.log(float(x.min())))
+    hi = np.full_like(d0, math.log(float(x.max())))
+    target = float(np.sum(dk))
+    for _ in range(60):  # bisection on the monotone score equation for s0^2 at each d0
+        mid = 0.5 * (lo + hi)
+        up = np.sum((d0 + dk) * dk * x / (d0 * np.exp(mid) + dk * x), axis=1, keepdims=True) > target
+        lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+    log_v = 0.5 * (lo + hi)
+    ll = np.sum(
+        gammaln(0.5 * (d0 + dk)) - gammaln(0.5 * d0) + 0.5 * dk * (np.log(dk * x / d0) - log_v)
+        - 0.5 * (d0 + dk) * np.log1p(dk * x / (d0 * np.exp(log_v))),
+        axis=1,
+    )
+    bi = int(np.argmax(ll))
+    d0_b, v_b = float(d0[bi, 0]), math.exp(float(log_v[bi, 0]))
+    return np.sqrt((d0_b * v_b + d * s2) / (d0_b + d))
 
 
 def _allowed_states(max_cn: int = _MAX_TOTAL_CN) -> tuple[np.ndarray, np.ndarray]:
@@ -396,6 +438,88 @@ def _estimate_baf_conc_pair(
 
 
 
+def _baf_table(
+    alt: np.ndarray, dp: np.ndarray, ps: np.ndarray | None, phase: np.ndarray | None,
+    seg_offsets: np.ndarray, p_grid: np.ndarray, sw_err: float, conc: float, threads: int,
+) -> np.ndarray:
+    """Segment x major-allele-frequency BAF log-likelihoods at one concentration (conc = 0 is Binomial)."""
+    if _core is not None:
+        return _core.precompute_baf_table(alt, dp, ps, phase, seg_offsets, p_grid, sw_err, conc, threads)
+    n_segs = seg_offsets.size - 1
+    out = np.zeros((n_segs, p_grid.size), dtype=np.float64)
+    for s in range(n_segs):
+        lo, hi = int(seg_offsets[s]), int(seg_offsets[s + 1])
+        if ps is not None and phase is not None:
+            out[s] = [_twin.phased_baf_loglik(alt[lo:hi], dp[lo:hi], ps[lo:hi], phase[lo:hi], float(pm), sw_err, conc) for pm in p_grid]
+        elif hi > lo:
+            n = dp[lo:hi, None].astype(np.float64)
+            k = np.clip(alt[lo:hi, None].astype(np.float64), 0.0, n)
+            e = [_log_binom_and_trunc(k, n, p[None, :], 0, conc)[0] for p in (p_grid, 1.0 - p_grid)]
+            out[s] = np.sum(np.logaddexp(e[0], e[1]) + _LOG_HALF, axis=0)
+    return out
+
+
+def _fit_mixing_law(lik: np.ndarray) -> tuple[float, np.ndarray]:
+    """Nonparametric maximum-likelihood mixing weights over the columns of a (units, support) likelihood matrix."""
+    w = np.full(lik.shape[1], 1.0 / lik.shape[1])
+    prev = -np.inf
+    while True:
+        mix = lik @ w
+        cur = float(np.sum(np.log(mix)))
+        if not cur - prev >= 1.0e-3:  # nats over the whole sample
+            return cur, w
+        prev = cur
+        w = w * np.mean(lik / mix[:, None], axis=0)
+
+
+def _baf_tables_by_law(node_tables: np.ndarray, p_grid: np.ndarray) -> list[np.ndarray]:
+    """Segment BAF likelihoods with the Beta-Binomial concentration of each segment integrated out, one table per law.
+
+    node_tables holds log L_s(p | conc) at the _CONC_NODES and, last, the Binomial limit; between nodes log L is smooth in
+    log(conc) and spline-interpolated. A law w over concentrations is shared by all segments and turns the nodes into one
+    table log sum_c w_c L_s(p | c). Excess allelic spread can be noise or imbalance, so the sample does not settle w alone.
+    Two readings of it are returned, both nonparametric maximum-likelihood (Kiefer-Wolfowitz) laws, and the diploid null
+    and every tumor model choose between the same two: beside the imbalance spread that fits the sample best, which
+    credits small excess to noise, and with each segment's imbalance unrestricted, which credits it to imbalance.
+    """
+    n_segs = node_tables.shape[1]
+    informative = np.flatnonzero(np.any(node_tables != 0.0, axis=(0, 2)))
+    if informative.size == 0:
+        return [np.zeros((n_segs, p_grid.size), dtype=np.float64)]
+    # Content order, so that relabelling segments cannot change a bit of the fitted law
+    seg = np.array(sorted(informative.tolist(), key=lambda s: node_tables[:, s].tobytes()), dtype=np.int64)
+
+    def support_ll(rows: np.ndarray) -> np.ndarray:
+        t = np.transpose(node_tables[:, rows], (1, 0, 2))  # (rows, nodes, p)
+        return np.concatenate([np.matmul(_CONC_INTERP, t[:, :-1]), t[:, -1:]], axis=1)  # (rows, support, p)
+
+    dp_w = _trapz_weights(p_grid)
+    sp_grid = (0.0, *np.geomspace(0.5 * float(np.max(np.diff(p_grid))), float(p_grid[-1] - p_grid[0]), 10))
+    kern = np.zeros((p_grid.size, len(sp_grid) + 1), dtype=np.float64)
+    for j, sp in enumerate(sp_grid):
+        k = _build_baf_kernel(p_grid, sp)
+        kern[:, j] = k[0] if k is not None else np.eye(1, p_grid.size)[0]
+    kern[:, -1] = dp_w / float(np.sum(dp_w))
+    chunks = [seg[i:i + 64] for i in range(0, seg.size, 64)]
+    lik = []
+    for rows in chunks:
+        ll = support_ll(rows)
+        ll -= np.max(ll, axis=(1, 2), keepdims=True)
+        lik.append(np.matmul(np.exp(np.maximum(ll, -700.0)), kern))
+    m_all = np.concatenate(lik, axis=0)  # (segments, support, imbalance SD); last column is the outlier component
+    outlier = m_all[:, :, -1]
+    by_spread = [(1.0 - _OUTLIER_FRAC) * m_all[:, :, j] + _OUTLIER_FRAC * outlier for j in range(len(sp_grid))]
+    own = max((_fit_mixing_law(m) for m in by_spread), key=lambda f: f[0])[1]
+    unrestricted = _fit_mixing_law(outlier)[1]
+    log_w = np.log(np.maximum(np.stack([own, unrestricted]), 1.0e-300))
+    out = np.zeros((len(log_w), n_segs, p_grid.size), dtype=np.float64)
+    for rows in chunks:
+        ll = support_ll(rows)
+        for t, lw in zip(out, log_w):
+            t[rows] = _logsumexp(ll + lw[None, :, None], axis=1)
+    return list(out)
+
+
 def _estimate_switch_error(
     alt: np.ndarray, dp: np.ndarray, ps: np.ndarray, phase: np.ndarray,
     seg_offsets: np.ndarray, conc: float,
@@ -450,9 +574,17 @@ def _interp_baf_rows(baf_table: np.ndarray, p_grid: np.ndarray, p_query: np.ndar
 
 
 class _StatePriorTable:
-    """Cached normalized karyotype log-priors: undoubled (0x) and doubled (2x WGD)."""
+    """Cached normalized karyotype log-priors: undoubled (0x) and doubled (2x WGD).
 
-    def __init__(self, sa: np.ndarray, sb: np.ndarray) -> None:
+    With altered set, it is instead the one-class prior of a mostly unaltered karyotype: a segment keeps the state every
+    segment started from, (1, 1) or after genome doubling (2, 2), with probability 1 - altered, and otherwise draws from
+    the 0x law, or after doubling from the evolved post-WGD law.
+    """
+
+    def __init__(self, sa: np.ndarray, sb: np.ndarray, altered: float | None = None, wgd: bool = False) -> None:
+        self.altered = altered
+        self.wgd = wgd
+        self.k_start = int(np.flatnonzero((sa == (2 if wgd else 1)) & (sb == (2 if wgd else 1)))[0])
         self.sa = sa
         self.sb = sb
         self.ct = (sa + sb).astype(np.float64)
@@ -477,6 +609,25 @@ class _StatePriorTable:
         self.log_fact_ch = gammaln(ch + 1.0)
         self.log_part_ch = np.log((sa + sb) // 4 + 1.0)
         self.log_hd_w = math.log(_HOMDEL_PRIOR_W)
+
+    def doubled(self, psi: float) -> bool:
+        """Whether the doubled classes are active at this ploidy."""
+        return self.altered is None and psi > 2.0 + 1.0e-6
+
+    def ploidy_allowed(self, psi: float) -> bool:
+        """Whether losing, or maximally amplifying, every altered segment brackets this mean ploidy."""
+        start = 4.0 if self.wgd else 2.0
+        lo, hi = start * (1.0 - self.altered), start + (_MAX_TOTAL_CN - start) * self.altered
+        return lo - 1.0e-9 <= psi <= hi + 1.0e-9 and (not self.wgd or psi > 2.0 + 1.0e-6)
+
+    def log_prior_main(self, psi: float) -> np.ndarray:
+        """Prior of the first (or, with altered set, only) karyotype class."""
+        if self.altered is None:
+            return self.log_prior_0x(psi)
+        lp = math.log(self.altered) + (self.log_prior_2x_post(psi) if self.wgd else self.log_prior_0x(psi))
+        if self.altered < 1.0:
+            lp[self.k_start] = np.logaddexp(math.log1p(-self.altered), lp[self.k_start])
+        return lp
 
     def log_prior_0x(self, psi: float) -> np.ndarray:
         """Analytically normalized zero-suppressed Poisson(c; psi) / (floor(c/2) + 1) prior."""
@@ -523,13 +674,45 @@ _LOG_OUTLIER = math.log(_OUTLIER_FRAC)
 _HALF_LRR_DF1 = 0.5 * (_LRR_T_DF + 1.0)
 
 
-def _box_t4_logpdf(d: np.ndarray, sig: np.ndarray, alpha: float = 0.0) -> np.ndarray:
+class _ScaleLaw(NamedTuple):
+    """Uneven LRR noise: a segment's Student-t4 scale is ratio[j] >= 1 times the common one with probability exp(log_w[j])."""
+
+    log_w: tuple[float, ...]
+    ratio: tuple[float, ...]
+
+
+def _lrr_scale_law(lrr: np.ndarray, se: np.ndarray) -> _ScaleLaw:
+    """Nonparametric maximum-likelihood law of LRR noise scales across segments around their median."""
+    grid = _SIGMA_SEG_GRID[::3]
+    sig = np.sqrt(se[:, None] ** 2 + grid ** 2 + _SIGMA_LRR_FLOOR ** 2)
+    d = (lrr - float(np.median(lrr)))[:, None]
+    ll = np.logaddexp(_LOG_INLIER + _box_t4_logpdf(d, sig), _LOG_OUTLIER + _outlier_lrr_logpdf(d, sig))
+    w = _fit_mixing_law(np.exp(ll - np.max(ll, axis=1, keepdims=True)))[1]
+    keep = w > 0.01  # INFRA: atoms holding under 1% of the segments cost time and move no call
+    w, scale = w[keep] / float(np.sum(w[keep])), np.sqrt(grid[keep] ** 2 + _SIGMA_LRR_FLOOR ** 2)
+    ratio = scale / float(scale[0])  # the common scale is the quietest segments', so no ratio undercuts the noise floor
+    return _ScaleLaw(tuple(np.log(w).tolist()), tuple(ratio.tolist()))
+
+
+def _outlier_lrr_logpdf(d: np.ndarray, sig: np.ndarray) -> np.ndarray:
+    """Broad Student-t3 density of polymorphic or paralogous segments, shared by both hypotheses."""
+    sig_out = np.maximum(_OUTLIER_SIGMA_FLOOR, 3.0 * sig)
+    return _OUTLIER_T_C - np.log(sig_out) - 0.5 * (_OUTLIER_T_DF + 1.0) * np.log1p((d * d) / (_OUTLIER_T_DF * sig_out * sig_out))
+
+
+def _box_t4_logpdf(d: np.ndarray, sig: np.ndarray, alpha: float | _ScaleLaw = 0.0) -> np.ndarray:
     """Exact algebraic log-density of Uniform(-w, +w) * (sig_t * t_4) with w = alpha * sig_t.
 
     At alpha == 0 this reduces identically to Student-t(df=4, scale=sig); as alpha increases
     it smoothly spans platykurtic flat-top distributions up to exact Uniform while keeping
-    Student-t_4 heavy tails outside [-w, +w] with zero cancellation in the upper tail.
+    Student-t_4 heavy tails outside [-w, +w] with zero cancellation in the upper tail. A _ScaleLaw in
+    place of alpha mixes t_4 densities over the segments' own noise scales, relative to sig.
     """
+    if isinstance(alpha, _ScaleLaw):
+        out = alpha.log_w[0] + _box_t4_logpdf(d, sig * alpha.ratio[0])
+        for lw, r in zip(alpha.log_w[1:], alpha.ratio[1:]):
+            out = np.logaddexp(out, lw + _box_t4_logpdf(d, sig * r))
+        return out
     if alpha <= 1.0e-9:
         return _STUDENT_T_C - np.log(sig) - _HALF_LRR_DF1 * np.log1p((d * d) / (_LRR_T_DF * sig * sig))
     inv_norm = 1.0 / math.sqrt(1.0 + (alpha * alpha) / 3.0)
@@ -576,7 +759,7 @@ def _eval_marginal_cn_pre(
     lrr: np.ndarray, sig: np.ndarray, lo_c: np.ndarray, lp0: np.ndarray,
     lp2p: np.ndarray | None, lp2m: np.ndarray | None,
     baf_conv: np.ndarray, p_grid: np.ndarray, priors: _StatePriorTable,
-    rho: float, psi: float, alpha: float = 0.0,
+    rho: float, psi: float, alpha: float | _ScaleLaw = 0.0,
 ) -> float:
     """Fast scalar marginal CN log-likelihood reusing precomputed sig, lo_c, and class priors across rho searches."""
     dg = max(rho * psi + 2.0 * (1.0 - rho), 1.0e-3)
@@ -585,7 +768,7 @@ def _eval_marginal_cn_pre(
     p_maj = np.clip((rho * priors.sa + (1.0 - rho)) / ds, float(p_grid[0]), float(p_grid[-1]))
     ll_emit = _box_t4_logpdf(lrr[:, None] - mu[None, :], sig[:, None], alpha) + _interp_baf_rows(baf_conv, p_grid, p_maj)
     tot0 = float(np.sum(np.logaddexp(_LOG_INLIER + _logsumexp(lp0[None, :] + ll_emit, axis=1), lo_c)))
-    lw0, lw2p, lw2m = _class_log_weights(psi)
+    lw0, lw2p, lw2m = _class_log_weights(psi, lp2p is not None)
     if lp2p is not None and lp2m is not None:
         tot2p = float(np.sum(np.logaddexp(_LOG_INLIER + _logsumexp(lp2p[None, :] + ll_emit, axis=1), lo_c)))
         tot2m = float(np.sum(np.logaddexp(_LOG_INLIER + _logsumexp(lp2m[None, :] + ll_emit, axis=1), lo_c)))
@@ -596,7 +779,7 @@ def _eval_marginal_cn_pre(
 def _eval_marginal_cn(
     lrr: np.ndarray, se: np.ndarray, baf_conv: np.ndarray, p_grid: np.ndarray,
     priors: _StatePriorTable, rho: float, psi: float, sig_seg: float,
-    ll_baf_out: np.ndarray, alpha: float = 0.0,
+    ll_baf_out: np.ndarray, alpha: float | _ScaleLaw = 0.0,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Exact marginalized CN log-likelihood over discrete states and {0x, 2x} karyotype classes."""
     sig = np.sqrt(se * se + sig_seg * sig_seg + _SIGMA_LRR_FLOOR * _SIGMA_LRR_FLOOR)
@@ -613,10 +796,10 @@ def _eval_marginal_cn(
     ll_out = _OUTLIER_T_C - np.log(sig_out) - 0.5 * (_OUTLIER_T_DF + 1.0) * np.log1p((lrr * lrr) / (_OUTLIER_T_DF * sig_out * sig_out)) + ll_baf_out
 
     lo_c = _LOG_OUTLIER + ll_out
-    lp0 = priors.log_prior_0x(psi)
+    lp0 = priors.log_prior_main(psi)
     comp0 = lp0[None, :] + ll_emit
     tot0 = float(np.sum(np.logaddexp(_LOG_INLIER + _logsumexp(comp0, axis=1), lo_c)))
-    if psi > 2.0 + 1.0e-6:
+    if priors.doubled(psi):
         lp2p = priors.log_prior_2x(psi)
         lp2m = priors.log_prior_2x_post(psi)
         comp2p = lp2p[None, :] + ll_emit
@@ -640,10 +823,10 @@ def _eval_marginal_cn(
 
 
 def _best_sigma_p(
-    lrr: np.ndarray, se: np.ndarray, baf_convs: dict[float, np.ndarray], sp_cands: tuple[float, ...],
+    lrr: np.ndarray, se: np.ndarray, baf_convs: dict[tuple[int, float], np.ndarray], sp_cands: tuple[tuple[int, float], ...],
     p_grid: np.ndarray, priors: _StatePriorTable, rho: float, psi: float, sig_seg: float,
-    ll_baf_out: np.ndarray, alpha: float = 0.0,
-) -> float:
+    ll_baf_out: np.ndarray, alpha: float | _ScaleLaw = 0.0,
+) -> tuple[int, float]:
     """Select maximizing sigma_p while computing LRR emissions once across all candidates."""
     if len(sp_cands) <= 1:
         return sp_cands[0]
@@ -655,8 +838,8 @@ def _best_sigma_p(
     ll_l = _box_t4_logpdf(lrr[:, None] - mu[None, :], sig[:, None], alpha)
     sig_out = np.maximum(_OUTLIER_SIGMA_FLOOR, 3.0 * sig)
     lo_c = _LOG_OUTLIER + _OUTLIER_T_C - np.log(sig_out) - 0.5 * (_OUTLIER_T_DF + 1.0) * np.log1p((lrr * lrr) / (_OUTLIER_T_DF * sig_out * sig_out)) + ll_baf_out
-    has_2x = psi > 2.0 + 1.0e-6
-    lp0 = priors.log_prior_0x(psi)[None, :] + ll_l
+    has_2x = priors.doubled(psi)
+    lp0 = priors.log_prior_main(psi)[None, :] + ll_l
     lp2p = (priors.log_prior_2x(psi)[None, :] + ll_l) if has_2x else None
     lp2m = (priors.log_prior_2x_post(psi)[None, :] + ll_l) if has_2x else None
     best_sp = sp_cands[0]
@@ -680,7 +863,7 @@ def _best_sigma_p(
 def _profile_sigma_seg_alphas(
     lrr: np.ndarray, se: np.ndarray, baf_conv: np.ndarray, p_grid: np.ndarray,
     priors: _StatePriorTable, rho: float, psi: float, sig_grid: np.ndarray,
-    ll_baf_out: np.ndarray, alphas: tuple[float, ...] = _LRR_BOX_ALPHAS,
+    ll_baf_out: np.ndarray, alphas: tuple[float | _ScaleLaw, ...] = _LRR_BOX_ALPHAS,
 ) -> tuple[list[float], list[float]]:
     """Vectorized profile maximization of sigma_seg for each boxcar-t4 shape alpha in alphas.
 
@@ -694,8 +877,8 @@ def _profile_sigma_seg_alphas(
     ds = ds_u[priors.ct_inv]
     p_maj = np.clip((rho * priors.sa + (1.0 - rho)) / ds, float(p_grid[0]), float(p_grid[-1]))
     ll_b = _interp_baf_rows(baf_conv, p_grid, p_maj)  # (S, K)
-    has_2x = psi > 2.0 + 1.0e-6
-    lp0 = priors.log_prior_0x(psi)
+    has_2x = priors.doubled(psi)
+    lp0 = priors.log_prior_main(psi)
     lp2p = priors.log_prior_2x(psi) if has_2x else None
     lp2m = priors.log_prior_2x_post(psi) if has_2x else None
     n_s = lrr.size
@@ -739,7 +922,7 @@ def _profile_sigma_seg_alphas(
             eb_g[:, gi, :] = np.sum(eb_s[:, idx, :], axis=1)
     del eb_s
 
-    need_t = n_s > 0 and any(al <= 1.0e-9 for al in alphas)
+    need_t = n_s > 0 and any(al == 0.0 for al in alphas)
     d2_u: np.ndarray | None = None
     inv_df_sig2: np.ndarray | None = None
     base_sig: np.ndarray | None = None
@@ -755,7 +938,7 @@ def _profile_sigma_seg_alphas(
 
     for al in alphas:
         t_all = np.zeros((n_m, n_c), dtype=np.float64)
-        if al <= 1.0e-9 and d2_u is not None and inv_df_sig2 is not None and base_sig is not None and u_buf is not None and el_buf is not None:
+        if al == 0.0 and d2_u is not None and inv_df_sig2 is not None and base_sig is not None and u_buf is not None and el_buf is not None:
             for s0 in range(0, n_s, _PROFILE_SEG_CHUNK):
                 s1 = min(n_s, s0 + _PROFILE_SEG_CHUNK)
                 sc = s1 - s0
@@ -794,7 +977,7 @@ def _profile_sigma_seg_alphas(
 def _best_sigma_seg(
     lrr: np.ndarray, se: np.ndarray, baf_conv: np.ndarray, p_grid: np.ndarray,
     priors: _StatePriorTable, rho: float, psi: float, sig_grid: np.ndarray,
-    ll_baf_out: np.ndarray, alpha: float = 0.0,
+    ll_baf_out: np.ndarray, alpha: float | _ScaleLaw = 0.0,
 ) -> float:
     """Vectorized profile maximization of segment-level excess LRR SD sigma_seg."""
     _, sigs = _profile_sigma_seg_alphas(lrr, se, baf_conv, p_grid, priors, rho, psi, sig_grid, ll_baf_out, alphas=(alpha,))
@@ -819,6 +1002,8 @@ def _eval_diploid_null(
     ll_baf0_list: np.ndarray | list[np.ndarray],
     ll_baf_out: np.ndarray,
     sigma_delta: float | None = None,
+    shapes: tuple[float | _ScaleLaw, ...] = _LRR_BOX_ALPHAS,
+    shape_lw: tuple[float, ...] = _LRR_BOX_LOG_W,
 ) -> float:
     """Diploid null H0 marginalized over boxcar-t4 shape alpha and profiled over (sigma_seg, sigma_p, delta_lrr)."""
     sd = _SIGMA_DELTA_LRR if sigma_delta is None else float(sigma_delta)
@@ -833,7 +1018,7 @@ def _eval_diploid_null(
     inv_odf_s2 = 1.0 / (_OUTLIER_T_DF * sig_out * sig_out)
     half_odf1 = 0.5 * (_OUTLIER_T_DF + 1.0)
 
-    def _at_delta(dl: float, al: float) -> float:
+    def _at_delta(dl: float, al: float | _ScaleLaw) -> float:
         r = lrr - dl
         ll_l = _box_t4_logpdf(r[:, None], sig, al)
         ll_out = _LOG_OUTLIER + _OUTLIER_T_C - log_so - half_odf1 * np.log1p((r[:, None] ** 2) * inv_odf_s2) + ll_baf_out[:, None]
@@ -846,7 +1031,7 @@ def _eval_diploid_null(
         return best_sp_v
 
     if sd <= 0.0 or lrr.size == 0:
-        per_a = np.array([_at_delta(0.0, al) + lw for al, lw in zip(_LRR_BOX_ALPHAS, _LRR_BOX_LOG_W)], dtype=np.float64)
+        per_a = np.array([_at_delta(0.0, al) + lw for al, lw in zip(shapes, shape_lw)], dtype=np.float64)
         return float(_logsumexp(per_a, axis=0))
 
     med = float(np.median(lrr))
@@ -856,7 +1041,7 @@ def _eval_diploid_null(
         [0.0, med],
     ]), -_DELTA_LRR_BOUND, _DELTA_LRR_BOUND))
     per_a_vals: list[float] = []
-    for al, lw in zip(_LRR_BOX_ALPHAS, _LRR_BOX_LOG_W):
+    for al, lw in zip(shapes, shape_lw):
         vals = [_at_delta(float(dl), al) for dl in dgrid]
         bi = int(np.argmax(vals))
         best = vals[bi]
@@ -874,7 +1059,7 @@ def _eval_diploid_null(
 def _best_delta_lrr(
     lrr: np.ndarray, se: np.ndarray, baf_conv: np.ndarray, p_grid: np.ndarray,
     priors: _StatePriorTable, rho: float, psi: float, sig_seg: float,
-    ll_baf_out: np.ndarray, d_cur: float = 0.0, wide: bool = False, alpha: float = 0.0,
+    ll_baf_out: np.ndarray, d_cur: float = 0.0, wide: bool = False, alpha: float | _ScaleLaw = 0.0,
 ) -> float:
     """Two-stage vectorized profile maximization of global LRR offset delta_lrr ~ N(0, _SIGMA_DELTA_LRR^2)."""
     sd = float(_SIGMA_DELTA_LRR)
@@ -886,8 +1071,8 @@ def _best_delta_lrr(
     mu = np.log2(ds / dg)
     p_maj = np.clip((rho * priors.sa + (1.0 - rho)) / ds, float(p_grid[0]), float(p_grid[-1]))
     ll_b = _interp_baf_rows(baf_conv, p_grid, p_maj)
-    has_2x = psi > 2.0 + 1.0e-6
-    lp0 = priors.log_prior_0x(psi)
+    has_2x = priors.doubled(psi)
+    lp0 = priors.log_prior_main(psi)
     lp2p = priors.log_prior_2x(psi) if has_2x else None
     lp2m = priors.log_prior_2x_post(psi) if has_2x else None
     sig_out = np.maximum(_OUTLIER_SIGMA_FLOOR, 3.0 * sig)
@@ -932,15 +1117,20 @@ def _best_delta_lrr(
 
 
 def _coarse_marginal_grid(
-    lrr: np.ndarray, se: np.ndarray, baf_convs: dict[float, np.ndarray], p_grid: np.ndarray,
+    lrr: np.ndarray, se: np.ndarray, baf_convs: dict[tuple[int, float], np.ndarray], p_grid: np.ndarray,
     priors: _StatePriorTable, rho_grid: np.ndarray, psi_grid: np.ndarray, ll_baf_out: np.ndarray,
-    sigma_p_grid: tuple[float, ...],
+    sigma_p_grid: tuple[tuple[int, float], ...],
     weights: np.ndarray | None = None,
+    quiet: tuple[_StatePriorTable, ...] = (),
+    log_w_t4: float = _LRR_BOX_LOG_W[0],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Batched-BLAS marginalized 2D (rho, psi) grid over {0x, 2x_pure, 2x_post}, all sigma_p, sigma_seg, and delta_lrr."""
+    """Batched-BLAS marginalized 2D (rho, psi) grid over {0x, 2x_pure, 2x_post}, all sigma_p, sigma_seg, and delta_lrr.
+
+    Layer 0 holds the three broadly altered classes; layer j the j-th mostly unaltered prior in quiet, at the mean ploidies
+    its altered fraction allows."""
     n_r, n_p, n_s = rho_grid.size, psi_grid.size, lrr.size
-    best_sc = np.full((n_r, n_p), -1.0e300, dtype=np.float64)
-    best_dc = np.zeros((n_r, n_p), dtype=np.float64)
+    best_sc = np.full((1 + len(quiet), n_r, n_p), -1.0e300, dtype=np.float64)
+    best_dc = np.zeros((1 + len(quiet), n_r, n_p), dtype=np.float64)
     if n_s == 0:
         return best_sc, best_dc
     sd = float(_SIGMA_DELTA_LRR)
@@ -969,12 +1159,17 @@ def _coarse_marginal_grid(
     hi = np.clip(np.searchsorted(p_grid, p_maj, side="right"), 1, ng - 1)
     lo = hi - 1
     frac = (p_maj - p_grid[lo]) / np.maximum(p_grid[hi] - p_grid[lo], 1.0e-15)
-    log2_ds = np.log2(ds)
     log2_dgs = np.log2(np.maximum(rho_grid[:, None] * psi_grid[None, :] + 2.0 * (1.0 - rho_grid[:, None]), 1.0e-3))
 
     lps0 = np.stack([priors.log_prior_0x(float(p)) for p in psi_grid], axis=0)
     lps2p = np.stack([priors.log_prior_2x(float(p)) for p in psi_grid], axis=0)
     lps2m = np.stack([priors.log_prior_2x_post(float(p)) for p in psi_grid], axis=0)
+    quiet_at = [
+        [
+            j + 1 for j, q in enumerate(quiet) if q.ploidy_allowed(float(p))
+        ]
+        for p in psi_grid
+    ]
 
     bcs_arr = np.stack([baf_convs[sp] for sp in sigma_p_grid], axis=0)  # (n_sp, S, ng)
     n_sp = bcs_arr.shape[0]
@@ -986,74 +1181,62 @@ def _coarse_marginal_grid(
     sig_o = np.maximum(_OUTLIER_SIGMA_FLOOR, 3.0 * sig_m)
     log_so = np.log(sig_o)
     inv_odf_s2 = 1.0 / (_OUTLIER_T_DF * sig_o * sig_o)
-    half_df1 = 0.5 * (_LRR_T_DF + 1.0)
     half_odf1 = 0.5 * (_OUTLIER_T_DF + 1.0)
     llo_by_d = [
         _LOG_OUTLIER + _OUTLIER_T_C - log_so - half_odf1 * np.log1p(((lrr - float(dl))[:, None] ** 2) * inv_odf_s2) + ll_baf_out[:, None]
         for dl in d_coarse
     ]  # each (S, M)
-    log_w_t4 = float(_LRR_BOX_LOG_W[0])  # Align coarse alpha=0 score with box-t4 BMA scale in H0
 
-    # Exact algebraic Student-t4 kernel: exp(-2.5*log1p(x)) == 1 / ((1+x)^2 * sqrt(1+x)) (zero log1p/exp in inner loop)
+    # Exact algebraic Student-t4 kernel: exp(-2.5*log1p(x)) == 1 / ((1+x)^2 * sqrt(1+x)) (zero log1p/exp in inner loop).
+    # States with equal total copy number share one LRR density, and every mostly unaltered prior mixes the same sums
+    # (starting state, 0x or post-WGD law), so each segment costs one log1p per prior against its outlier component.
     base_ll_m = _LOG_INLIER + _STUDENT_T_C - log_sig_m  # (S, M)
+    by_ct = np.zeros((priors.ct.size, priors.uniq_ct.size), dtype=np.float64)
+    by_ct[np.arange(priors.ct.size), priors.ct_inv] = 1.0
+    log2_ds_u = np.log2(np.maximum(rho_grid[:, None] * priors.uniq_ct[None, :] + 2.0 * (1.0 - rho_grid[:, None]), 1.0e-3))
     chunk = 256
     for ir in range(n_r):
-        lo_k = lo[ir]
-        hi_k = hi[ir]
-        fr_k = frac[ir]
-        baf_sksp = np.transpose(
-            bcs_arr[:, :, lo_k] * (1.0 - fr_k)[None, None, :] + bcs_arr[:, :, hi_k] * fr_k[None, None, :],
-            (1, 2, 0),
-        )
+        lo_k, hi_k, fr_k = lo[ir], hi[ir], frac[ir]
+        baf_k = bcs_arr[:, :, lo_k] * (1.0 - fr_k) + bcs_arr[:, :, hi_k] * fr_k  # (n_sp, S, K)
+        mb = np.max(baf_k, axis=2)  # (n_sp, S)
+        eb_k = np.exp(np.maximum(baf_k - mb[:, :, None], -700.0))
         for ip in range(n_p):
-            has_2x = float(psi_grid[ip]) > 2.0 + 1.0e-6
-            b0 = baf_sksp + lps0[ip][None, :, None]
-            mb0 = np.max(b0, axis=1)
-            eb0 = np.exp(np.clip(b0 - mb0[:, None, :], -700.0, 0.0))
-            if has_2x:
-                b2p = baf_sksp + lps2p[ip][None, :, None]
-                mb2p = np.max(b2p, axis=1)
-                eb2p = np.exp(np.clip(b2p - mb2p[:, None, :], -700.0, 0.0))
-                b2m = baf_sksp + lps2m[ip][None, :, None]
-                mb2m = np.max(b2m, axis=1)
-                eb2m = np.exp(np.clip(b2m - mb2m[:, None, :], -700.0, 0.0))
-                eb_all = np.concatenate([eb0, eb2p, eb2m], axis=2)  # (S, K, 3*n_sp)
-                mb_all = np.concatenate([mb0, mb2p, mb2m], axis=1)  # (S, 3*n_sp)
-            else:
-                eb_all = eb0
-                mb_all = mb0
-            mu_k = log2_ds[ir] - float(log2_dgs[ir, ip])
-            best_v = -1.0e300
-            best_d = 0.0
-            n_col = eb_all.shape[2]
+            psi = float(psi_grid[ip])
+            has_2x = psi > 2.0 + 1.0e-6
+            lps = (lps0[ip], lps2p[ip], lps2m[ip]) if has_2x else (lps0[ip],)
+            # (S, U, classes * n_sp): prior-weighted BAF likelihood of each total copy number
+            eb_u = np.concatenate([np.transpose((eb_k * np.exp(np.maximum(lp, -700.0))) @ by_ct, (1, 2, 0)) for lp in lps], axis=2)
+            lw = _class_log_weights(psi, has_2x)
+            starts = [(wgd, [j for j in quiet_at[ip] if quiet[j - 1].wgd == wgd]) for wgd in (False, True)]
+            starts = [(wgd, js) for wgd, js in starts if js]
+            mu_u = log2_ds_u[ir] - float(log2_dgs[ir, ip])
             for id_ in range(n_d):
                 dl = float(d_coarse[id_])
-                pd = float(prior_d[id_])
-                t_all = np.zeros((n_m, n_col), dtype=np.float64)
+                t_all = np.zeros((n_m, len(lps) * n_sp), dtype=np.float64)
+                t_quiet = {j: np.zeros((n_m, n_sp), dtype=np.float64) for j in quiet_at[ip]}
+                out_sum = np.sum(llo_by_d[id_], axis=0)[:, None]  # (M, 1)
                 for s0 in range(0, n_s, chunk):
                     s1 = min(n_s, s0 + chunk)
-                    d2 = ((lrr[s0:s1] - dl)[:, None] - mu_k[None, :]) ** 2
+                    d2 = ((lrr[s0:s1] - dl)[:, None] - mu_u[None, :]) ** 2
                     u = 1.0 + d2[:, None, :] * inv_df_s2[s0:s1, :, None]
-                    el = 1.0 / (u * u * np.sqrt(u))  # Exact Student-t4 (df=4) kernel
-                    s_prod = np.matmul(el, eb_all[s0:s1])  # (chunk, M, n_col)
-                    # Fuse log(s_prod) + logaddexp into 1 log + 1 exp via base_c = base_ll_m + mb_all:
-                    in_ll = base_ll_m[s0:s1, :, None] + mb_all[s0:s1, None, :] + np.log(np.maximum(s_prod, 1.0e-300))
-                    t_all += np.sum(np.logaddexp(in_ll, llo_by_d[id_][s0:s1, :, None]), axis=0)
-                if has_2x:
-                    t0 = t_all[:, :n_sp]
-                    t2p = t_all[:, n_sp:2 * n_sp]
-                    t2m = t_all[:, 2 * n_sp:]
-                    lw0, lw2p, lw2m = _class_log_weights(float(psi_grid[ip]), True)
-                    tot = np.logaddexp(lw0 + t0, np.logaddexp(lw2p + t2p, lw2m + t2m)) + pd + log_w_t4
-                else:
-                    lw0, _, _ = _class_log_weights(float(psi_grid[ip]), False)
-                    tot = lw0 + t_all + pd + log_w_t4
-                v = float(np.max(tot))
-                if v > best_v:
-                    best_v = v
-                    best_d = dl
-            best_sc[ir, ip] = best_v
-            best_dc[ir, ip] = best_d
+                    el = 1.0 / (u * u * np.sqrt(u))  # (chunk, M, U)
+                    ratio = np.exp(np.minimum((base_ll_m[s0:s1] - llo_by_d[id_][s0:s1])[:, :, None] + mb[:, s0:s1].T[:, None, :], 700.0))
+                    s_prod = np.matmul(el, eb_u[s0:s1]).reshape(s1 - s0, n_m, len(lps), n_sp)
+                    t_all += np.sum(np.log1p(ratio[:, :, None, :] * s_prod), axis=0).reshape(n_m, -1)
+                    for wgd, js in starts:
+                        k_start = quiet[js[0] - 1].k_start
+                        keep = ratio * el[:, :, priors.ct_inv[k_start], None] * eb_k[:, s0:s1, k_start].T[:, None, :]
+                        draw = ratio * s_prod[:, :, 2 if wgd else 0]
+                        for j in js:
+                            t_quiet[j] += np.sum(np.log1p(keep + quiet[j - 1].altered * (draw - keep)), axis=0)
+                t_cls = (t_all + out_sum).reshape(n_m, len(lps), n_sp)
+                offset = float(prior_d[id_]) + log_w_t4
+                tot = _logsumexp(t_cls + np.array(lw[:len(lps)])[None, :, None], axis=1)
+                peaks = [float(np.max(tot)), *(float(np.max(t_quiet[j] + out_sum)) for j in quiet_at[ip])]
+                for lay, v in zip([0, *quiet_at[ip]], peaks):
+                    if v + offset > best_sc[lay, ir, ip]:
+                        best_sc[lay, ir, ip] = v + offset
+                        best_dc[lay, ir, ip] = dl
     return best_sc, best_dc
 
 
@@ -1761,9 +1944,9 @@ def segment_bins_joint(
             bin_baf_w[has_b] = w_sum[has_b]
 
     runs: list[np.ndarray] = []
-    lrr_d1: list[np.ndarray] = []
-    lrr_d2: list[np.ndarray] = []
-    baf_d1: list[np.ndarray] = []
+    lrr_d1: dict[str, list[np.ndarray]] = {}
+    lrr_d2: dict[str, list[np.ndarray]] = {}
+    baf_d1: dict[str, list[np.ndarray]] = {}
     i = 0
     while i < n_bins:
         if not vm[i]:
@@ -1775,46 +1958,44 @@ def segment_bins_joint(
         ridx = np.arange(i, j, dtype=np.int64)
         runs.append(ridx)
         lv = lrr[ridx]
-        if lv.size >= 2:
-            lrr_d1.append(np.diff(lv))
-        if lv.size >= 3:
-            lrr_d2.append(lv[2:] - lv[:-2])
+        lrr_d1.setdefault(ch_arr[i], []).append(np.diff(lv))
+        lrr_d2.setdefault(ch_arr[i], []).append(lv[2:] - lv[:-2])
         bv = bin_baf[ridx]
         bw = bin_baf_w[ridx]
         bok = np.isfinite(bv[:-1]) & np.isfinite(bv[1:])
-        if bok.any():
-            scale = np.sqrt(1.0 / bw[:-1][bok] + 1.0 / bw[1:][bok])
-            baf_d1.append((bv[1:][bok] - bv[:-1][bok]) / scale)
+        scale = np.sqrt(1.0 / np.maximum(bw[:-1][bok], 1.0) + 1.0 / np.maximum(bw[1:][bok], 1.0))
+        baf_d1.setdefault(ch_arr[i], []).append((bv[1:][bok] - bv[:-1][bok]) / scale)
         i = j
 
-    # Step-change-invariant diff-MAD noise scale with AR(1) Bartlett variance inflation
-    if lrr_d1:
-        d1 = np.concatenate(lrr_d1)
-        s1_l = 1.4826 * float(np.median(np.abs(d1))) / math.sqrt(2.0)
-        r1_l = 0.0
-        if lrr_d2:
-            d2 = np.concatenate(lrr_d2)
-            if d2.size >= 10 and s1_l > 1.0e-6:
-                s2_l = 1.4826 * float(np.median(np.abs(d2))) / math.sqrt(2.0)
-                r1_l = float(np.clip((s2_l * s2_l) / (s1_l * s1_l) - 1.0, 0.0, 0.70))
-        sig_l = max(s1_l * math.sqrt(1.0 + r1_l) / max(1.0 - r1_l, 0.30), 0.02)
-    else:
-        sig_l = 0.05
+    # Step-change-invariant diff-MAD noise scale of each chromosome, shrunk by the law of scales across chromosomes
+    def _chrom_scales(diffs: dict[str, list[np.ndarray]]) -> dict[str, float]:
+        vals = {c: np.concatenate(v) for c, v in diffs.items()}
+        vals = {c: v for c, v in vals.items() if v.size > 0}
+        mads = np.array([1.4826 * float(np.median(np.abs(v))) for v in vals.values()], dtype=np.float64)
+        sc = _eb_group_scales(mads, _DIFF_MAD_DF * np.array([v.size for v in vals.values()], dtype=np.float64))
+        return dict(zip(vals, sc.tolist()))
 
-    if baf_d1:
-        bd = np.concatenate(baf_d1)
-        sig_b_unit = max(1.4826 * float(np.median(np.abs(bd))), 0.15)
-    else:
-        sig_b_unit = 0.35
+    sig_l = {c: v / math.sqrt(2.0) for c, v in _chrom_scales(lrr_d1).items()}
+    sig_b = _chrom_scales(baf_d1)
+    # AR(1) Bartlett variance inflation from the scale-free lag-2 / lag-1 ratio, common to all chromosomes
+    infl = 1.0
+    if any(v > 1.0e-6 for v in sig_l.values()):
+        z1 = np.concatenate([d / max(sig_l[c], 1.0e-6) for c, v in lrr_d1.items() for d in v if d.size > 0])
+        z2 = np.concatenate([d / max(sig_l[c], 1.0e-6) for c, v in lrr_d2.items() if c in sig_l for d in v])
+        m1 = float(np.median(np.abs(z1)))
+        if z2.size >= 10 and m1 > 0.0:
+            r1_l = float(np.clip((float(np.median(np.abs(z2))) / m1) ** 2 - 1.0, 0.0, 0.70))
+            infl = math.sqrt(1.0 + r1_l) / max(1.0 - r1_l, 0.30)
 
     total_valid = sum(int(r.size) for r in runs)
     pen = float(pen_mult) * math.log(max(total_valid, 10))
 
     out_segs: list[tuple[str, int, int, np.ndarray]] = []
     for ridx in runs:
-        zl = lrr[ridx] / sig_l
+        ch = ch_arr[int(ridx[0])]
+        zl = lrr[ridx] / max(sig_l.get(ch, 0.05) * infl, 0.02)
         vb = np.isfinite(bin_baf[ridx])
-        zb = np.where(vb, bin_baf[ridx] / sig_b_unit, 0.0)
+        zb = np.where(vb, bin_baf[ridx] / max(sig_b.get(ch, 0.35), 0.15), 0.0)
         wb = np.where(vb, bin_baf_w[ridx], 0.0)
         for a, b in _pelt_joint(zl, zb, wb, pen, min_seg=max(1, int(min_seg))):
             bidx = ridx[a:b]
@@ -1924,16 +2105,11 @@ def _infer_cnv_ploidy_impl(
     sw_err = _estimate_switch_error(salt, sdp, sps, sph, seg_offsets, conc) if (is_phased and sps is not None and sph is not None) else 0.02
 
     p_grid = _BAF_P_GRID
-    if _core is not None:
-        baf_table = _core.precompute_baf_table(salt, sdp, sps, sph, seg_offsets, p_grid, sw_err, conc, nt)
-    else:
-        baf_table = np.zeros((n_segs, p_grid.size), dtype=np.float64)
-        for s in range(n_segs):
-            lo, hi = int(seg_offsets[s]), int(seg_offsets[s + 1])
-            ps_s = sps[lo:hi] if (is_phased and sps is not None) else np.zeros(hi - lo, dtype=np.int64)
-            ph_s = sph[lo:hi] if (is_phased and sph is not None) else np.zeros(hi - lo, dtype=np.int8)
-            for g, pm in enumerate(p_grid):
-                baf_table[s, g] = _twin.phased_baf_loglik(salt[lo:hi], sdp[lo:hi], ps_s, ph_s, float(pm), sw_err, conc)
+    baf_tables = _baf_tables_by_law(
+        np.stack([_baf_table(salt, sdp, sps, sph, seg_offsets, p_grid, sw_err, c, nt) for c in (*_CONC_NODES.tolist(), 0.0)]),
+        p_grid,
+    )
+    baf_table = baf_tables[0]
 
     # Order valid segments deterministically by content key for exact zero-drift shuffle invariance
     ok_idx = np.flatnonzero(ok_seg)
@@ -1967,21 +2143,44 @@ def _infer_cnv_ploidy_impl(
         log_pw = np.log(np.maximum(dp_w / max(float(p_grid[-1] - p_grid[0]), 1.0e-12), 1.0e-300))
         ll_bo_raw = _logsumexp(btv + log_pw[None, :], axis=1)
 
-    sigma_p_grid = _sigma_p_grid_for_sample(btv, p_grid, ll_bo_raw)
-    sp_kernels = {sp: _build_baf_kernel(p_grid, sp) for sp in sigma_p_grid}
-    baf_convs = {sp: _convolve_baf_table(btv, p_grid, sp, sp_kernels[sp]) for sp in sigma_p_grid}
+    # BAF noise models, keyed (concentration law, segment imbalance SD) and profiled alike under both hypotheses
+    sigma_p_by_law = [tuple((li, sp) for sp in _sigma_p_grid_for_sample(t[v_ord], p_grid, ll_bo_raw)) for li, t in enumerate(baf_tables)]
+    sigma_p_grid = tuple(key for keys in sigma_p_by_law for key in keys)
+    baf_convs = {(li, sp): _convolve_baf_table(baf_tables[li][v_ord], p_grid, sp) for li, sp in sigma_p_grid}
     # Model-level nested diploid null H0 marginalized over boxcar-t4 shape alpha and profiled
     # symmetrically over sigma_seg >= 0, sigma_p in sigma_p_grid, and delta_lrr ~ N(0, _SIGMA_DELTA_LRR^2).
     del conc_null
-    null_ll = _eval_diploid_null(lv, sev, [baf_convs[sp][:, 0] for sp in sigma_p_grid], ll_bo_raw)
+    # LRR residual shapes, a third of the weight each: Student-t4, flat-topped, and unevenly noisy segments
+    shapes = (*_LRR_BOX_ALPHAS, _lrr_scale_law(lv, sev))
+    shape_lw = (*(lw + math.log(2.0 / 3.0) for lw in _LRR_BOX_LOG_W), -math.log(3.0))
+    null_ll = _eval_diploid_null(
+        lv, sev, [baf_convs[sp][:, 0] for sp in sigma_p_grid], ll_bo_raw, shapes=shapes, shape_lw=shape_lw,
+    )
     sa, sb = _allowed_states(_MAX_TOTAL_CN)
     priors = _StatePriorTable(sa, sb)
 
     # Canonical 2D (rho, psi) quadrature grid (psi hits 2.00 exactly for WGD boundary)
     rho_grid = np.concatenate([np.geomspace(0.015, 0.24, 20), np.linspace(0.28, 0.96, 12)])
     psi_grid = np.linspace(_PSI_GRID_MIN, _PSI_GRID_MAX, 23)
-    scores, best_dc = _coarse_marginal_grid(lv, sev, baf_convs, p_grid, priors, rho_grid, psi_grid, ll_bo_raw, sigma_p_grid, weights=wv)
-    modes = _extract_candidate_modes(scores, rho_grid, psi_grid)
+    # Karyotype layers: broadly altered (layer 0, half the prior weight), and mostly unaltered from a diploid or a doubled
+    # start (a quarter each) with an unknown altered fraction, uniform on [1 / segments, 1] and integrated by trapezoids
+    # on octave-spaced nodes. Without the latter two, each unaltered segment would count as evidence against a tumor.
+    altered = np.geomspace(1.0 / n_valid, 1.0, 1 + int(math.ceil(math.log2(n_valid))))
+    altered_w = _trapz_weights(altered)
+    altered_lw = np.log(altered_w / float(np.sum(altered_w))) + math.log(0.25)
+    layer_priors = (priors, *(_StatePriorTable(sa, sb, altered=float(f), wgd=wgd) for wgd in (False, True) for f in altered))
+    layer_lw = np.concatenate([[_LOG_HALF], altered_lw, altered_lw])
+    scores, best_dc = _coarse_marginal_grid(
+        lv, sev, baf_convs, p_grid, priors, rho_grid, psi_grid, ll_bo_raw, sigma_p_grid, weights=wv, quiet=layer_priors[1:],
+        log_w_t4=shape_lw[0],
+    )
+    scores += layer_lw[:, None, None]
+    best_quiet = 1 + np.argmax(scores[1:], axis=0)
+    modes = [(r0, p0, 0) for r0, p0 in _extract_candidate_modes(scores[0], rho_grid, psi_grid)]
+    for r0, p0 in _extract_candidate_modes(np.max(scores[1:], axis=0), rho_grid, psi_grid):
+        lay = int(best_quiet[int(np.argmin(np.abs(rho_grid - r0))), int(np.argmin(np.abs(psi_grid - p0)))])
+        if scores[lay].max() > -1.0e299:
+            modes.append((r0, p0, lay))
 
     has_snv_in = snv_seg is not None and snv_dp_t is not None and snv_alt_t is not None and len(snv_seg) > 0
     if has_snv_in:
@@ -2022,14 +2221,10 @@ def _infer_cnv_ploidy_impl(
 
     sd_lrr = float(_SIGMA_DELTA_LRR)
     sig_fine = _SIGMA_SEG_GRID
-    n_sp = len(sigma_p_grid)
-    sp_init_cands = tuple(dict.fromkeys((
-        sigma_p_grid[0],
-        sigma_p_grid[min(n_sp - 1, 3)],
-        sigma_p_grid[min(n_sp - 1, 5)],
-    )))
+    sp_init_cands = tuple(dict.fromkeys(keys[min(len(keys) - 1, i)] for keys in sigma_p_by_law for i in (0, 3, 5)))
 
-    def _refine_mode(r0: float, p0: float, dl0: float, fixed_sp: float | None = None) -> dict[str, Any]:
+    def _refine_mode(r0: float, p0: float, dl0: float, fixed_sp: tuple[int, float] | None = None, layer: int = 0) -> dict[str, Any]:
+        priors = layer_priors[layer]
         r, p, dl = r0, p0, dl0
         lv_d = lv - dl
         sp = (
@@ -2037,9 +2232,9 @@ def _infer_cnv_ploidy_impl(
             if fixed_sp is not None
             else _best_sigma_p(lv_d, sev, baf_convs, sp_init_cands, p_grid, priors, r, p, 0.02, ll_bo_raw, alpha=0.0)
         )
-        al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, baf_convs[sp], p_grid, priors, r, p, sig_fine, ll_bo_raw)
-        bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, _LRR_BOX_LOG_W)]))
-        alpha = _LRR_BOX_ALPHAS[bi_a]
+        al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, baf_convs[sp], p_grid, priors, r, p, sig_fine, ll_bo_raw, alphas=shapes)
+        bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, shape_lw)]))
+        alpha = shapes[bi_a]
         ss = al_sigs[bi_a]
         if sd_lrr > 0.0:
             dl = _best_delta_lrr(lv, sev, baf_convs[sp], p_grid, priors, r, p, ss, ll_bo_raw, dl, wide=True, alpha=alpha)
@@ -2057,8 +2252,8 @@ def _infer_cnv_ploidy_impl(
             sig_m = np.sqrt(sev * sev + ss * ss + _SIGMA_LRR_FLOOR * _SIGMA_LRR_FLOOR)
             sig_om = np.maximum(_OUTLIER_SIGMA_FLOOR, 3.0 * sig_m)
             lo_cm = _LOG_OUTLIER + _OUTLIER_T_C - np.log(sig_om) - 0.5 * (_OUTLIER_T_DF + 1.0) * np.log1p((lv_d * lv_d) / (_OUTLIER_T_DF * sig_om * sig_om)) + ll_bo_raw
-            has_2x_m = p > 2.0 + 1.0e-6
-            lp0_m = priors.log_prior_0x(p)
+            has_2x_m = priors.doubled(p)
+            lp0_m = priors.log_prior_main(p)
             lp2p_m = priors.log_prior_2x(p) if has_2x_m else None
             lp2m_m = priors.log_prior_2x_post(p) if has_2x_m else None
             opt = minimize_scalar(
@@ -2078,48 +2273,50 @@ def _infer_cnv_ploidy_impl(
         if sd_lrr > 0.0:
             dl = _best_delta_lrr(lv, sev, bc, p_grid, priors, r, p, ss, ll_bo_raw, dl, wide=False, alpha=alpha)
             lv_d = lv - dl
-        al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, bc, p_grid, priors, r, p, sig_fine, ll_bo_raw)
-        bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, _LRR_BOX_LOG_W)]))
-        alpha_new = _LRR_BOX_ALPHAS[bi_a]
+        al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, bc, p_grid, priors, r, p, sig_fine, ll_bo_raw, alphas=shapes)
+        bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, shape_lw)]))
+        alpha_new = shapes[bi_a]
         if alpha_new != alpha:
             alpha = alpha_new
             ss = al_sigs[bi_a]
             if sd_lrr > 0.0:
                 dl = _best_delta_lrr(lv, sev, bc, p_grid, priors, r, p, ss, ll_bo_raw, dl, wide=False, alpha=alpha)
                 lv_d = lv - dl
-            al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, bc, p_grid, priors, r, p, sig_fine, ll_bo_raw)
-            bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, _LRR_BOX_LOG_W)]))
-            alpha = _LRR_BOX_ALPHAS[bi_a]
+            al_lls, al_sigs = _profile_sigma_seg_alphas(lv_d, sev, bc, p_grid, priors, r, p, sig_fine, ll_bo_raw, alphas=shapes)
+            bi_a = int(np.argmax([v + lw for v, lw in zip(al_lls, shape_lw)]))
+            alpha = shapes[bi_a]
         ss = al_sigs[bi_a]
         _, comp, best_lp = _eval_marginal_cn(lv_d, sev, bc, p_grid, priors, r, p, ss, ll_bo_raw, alpha=alpha)
-        ll_cn = float(_logsumexp(np.asarray([v + lw for v, lw in zip(al_lls, _LRR_BOX_LOG_W)], dtype=np.float64), axis=0))
+        ll_cn = float(_logsumexp(np.asarray([v + lw for v, lw in zip(al_lls, shape_lw)], dtype=np.float64), axis=0))
         if sd_lrr > 0.0:
             ll_cn -= 0.5 * (dl / sd_lrr) ** 2
+        ll_cn += float(layer_lw[layer])
         bk = np.argmax(comp, axis=1)
         nm_v, nn_v = sa[bk].astype(np.int32), sb[bk].astype(np.int32)
         psi_hat = float(np.sum(wv * (nm_v + nn_v)) / w_sum)
         is_wgd = float(np.sum(wv[nm_v >= 2]) / w_sum) >= 0.50
         return {
             "rho": r, "psi": psi_hat, "psi_marg": p, "ss": ss, "sp": sp, "dl": dl, "alpha": alpha,
-            "ll_cn": ll_cn, "is_wgd": is_wgd, "nm_v": nm_v, "nn_v": nn_v, "lp": best_lp,
+            "ll_cn": ll_cn, "is_wgd": is_wgd, "nm_v": nm_v, "nn_v": nn_v, "lp": best_lp, "layer": layer,
         }
 
     cn_modes: list[dict[str, Any]] = []
-    for r0, p0 in modes:
+    for r0, p0, lay in modes:
         ir = int(np.argmin(np.abs(rho_grid - r0)))
         ip = int(np.argmin(np.abs(psi_grid - p0)))
-        m = _refine_mode(r0, p0, float(best_dc[ir, ip]), fixed_sp=None)
-        if any(abs(m["rho"] - x["rho"]) < 0.015 and abs(m["psi"] - x["psi"]) < 0.05 and m["is_wgd"] == x["is_wgd"] for x in cn_modes):
+        m = _refine_mode(r0, p0, float(best_dc[lay, ir, ip]), fixed_sp=None, layer=lay)
+        if any(m["layer"] == x["layer"] and abs(m["rho"] - x["rho"]) < 0.015 and abs(m["psi"] - x["psi"]) < 0.05 and m["is_wgd"] == x["is_wgd"] for x in cn_modes):
             continue
         cn_modes.append(m)
 
     # Preserve self-consistent halved WGD gauge twins at moderate BAF dispersion so sharp low-sp
     # high-ploidy Farey attractors cannot hide their lower-ploidy twin before joint SNV scoring.
     cn_modes.sort(key=lambda x: (-x["ll_cn"], x["psi"], x["rho"]))
-    sp_twin = sigma_p_grid[min(n_sp - 1, 4)]
     for x in cn_modes[:3]:
         p_half = 0.5 * x["psi"]
         if p_half >= 1.25:
+            law_keys = sigma_p_by_law[x["sp"][0]]
+            sp_twin = law_keys[min(len(law_keys) - 1, 4)]
             r_half = float(np.clip(2.0 * x["rho"] / (1.0 + x["rho"]), 0.015, 0.995))
             m = _refine_mode(r_half, p_half, 0.0, fixed_sp=sp_twin)
             if not any(abs(m["rho"] - y["rho"]) < 0.015 and abs(m["psi"] - y["psi"]) < 0.05 and m["is_wgd"] == y["is_wgd"] for y in cn_modes):
@@ -2160,7 +2357,10 @@ def _infer_cnv_ploidy_impl(
     jw /= float(np.sum(jw))
     dp_psi = _trapz_weights(psi_grid) / np.maximum(psi_grid, 0.5)
     dp_psi /= float(np.sum(dp_psi))
-    log_w_rp = np.log(np.maximum(jw, 1.0e-300))[:, None] + np.log(np.maximum(dp_psi, 1.0e-300))[None, :]
+    # Within a layer the ploidy prior covers the ploidies its altered fraction allows
+    psi_w = np.where(scores[:, 0, :] > -1.0e299, dp_psi[None, :], 0.0)
+    psi_w /= np.maximum(np.sum(psi_w, axis=1, keepdims=True), 1.0e-300)
+    log_w_rp = np.log(np.maximum(jw, 1.0e-300))[None, :, None] + np.log(np.maximum(psi_w, 1.0e-300))[:, None, :]
     # Incorporate continuous box-t4-marginalized refined mode peaks within the quadrature domain
     bf_scores = scores.copy()
     rho_lo, rho_hi = float(rho_grid[0]), float(rho_grid[-1])
@@ -2171,8 +2371,8 @@ def _infer_cnv_ploidy_impl(
         if (rho_lo - 1.0e-6 <= rx <= rho_hi + 1.0e-6) and (psi_lo - 1.0e-6 <= pm_x <= psi_hi + 1.0e-6):
             ir_m = int(np.argmin(np.abs(rho_grid - rx)))
             ip_m = int(np.argmin(np.abs(psi_grid - pm_x)))
-            if float(x["ll_cn"]) > bf_scores[ir_m, ip_m]:
-                bf_scores[ir_m, ip_m] = float(x["ll_cn"])
+            if float(x["ll_cn"]) > bf_scores[x["layer"], ir_m, ip_m]:
+                bf_scores[x["layer"], ir_m, ip_m] = float(x["ll_cn"])
     log_bf_cn = float(_logsumexp((bf_scores + log_w_rp).ravel())) - null_ll
     if has_snv and best["snv_fit"] is not None:
         null_snv = _null_snv_bic(vs_s, vd_s, va_s, n_valid, snv_conc, float(best["rho"]))
@@ -2192,14 +2392,14 @@ def _infer_cnv_ploidy_impl(
     psi = float(best["psi"])
     dl_best = float(best["dl"])
     # Final per-segment MAP state assignment across ALL segments (including w == 0)
-    bc_all = _convolve_baf_table(baf_table, p_grid, best["sp"], sp_kernels.get(best["sp"]))
+    bc_all = _convolve_baf_table(baf_tables[best["sp"][0]], p_grid, best["sp"][1])
     sig_all = np.sqrt(se_all * se_all + best["ss"] ** 2 + _SIGMA_LRR_FLOOR ** 2)
     dg = max(rho * best["psi_marg"] + 2.0 * (1.0 - rho), 1.0e-3)
     ds = np.maximum(rho * priors.ct + 2.0 * (1.0 - rho), 1.0e-3)
     mu_all = np.log2(ds / dg) + dl_best
     pm_all = np.clip((rho * sa + (1.0 - rho)) / ds, float(p_grid[0]), float(p_grid[-1]))
     d_all = lrr[:, None] - mu_all[None, :]
-    ll_l_all = _box_t4_logpdf(d_all, sig_all[:, None], float(best.get("alpha", 0.0)))
+    ll_l_all = _box_t4_logpdf(d_all, sig_all[:, None], best["alpha"])
     ll_b_all = _interp_baf_rows(bc_all, p_grid, pm_all)
     bk_all = np.argmax(best["lp"][None, :] + ll_l_all + ll_b_all, axis=1)
     nm_out = sa[bk_all].astype(np.int32, copy=True)

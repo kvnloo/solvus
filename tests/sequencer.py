@@ -47,6 +47,7 @@ class Molecule:
     doubts: list = field(default_factory=list)  # (place in the molecule, base quality), where it is not that of the others
     mapping: int | None = None  # its mapping quality, where it is not that of the others
     beyond: tuple = ()  # what its two reads show behind its ends: bases of the adapter
+    damage: tuple = ()  # (base that is read as another one, this one, places in the molecule)
 
 
 @dataclass
@@ -109,10 +110,11 @@ def some_edit(rng, ref, p, gap):
     return Edit(p, n, "") if rng.random() < 0.5 else Edit(p, 0, "".join("ACGT"[b] for b in rng.integers(0, 4, n)))
 
 
-def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, share=0.5, in_normal=0.0, read=150, insert=(380, 60), error=1e-3, stutter=0.12, extra=(), het=1e-3, kept=(1.0, 1.0), long=0, old=()):
+def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, share=0.5, in_normal=0.0, read=150, insert=(380, 60), error=1e-3, stutter=0.12, extra=(), het=1e-3, kept=(1.0, 1.0), long=0, old=(), damaged=(0.0, 0.0)):
     """share: of the tumour's molecules, those with a planted variant; in_normal: of the normal's molecules, those of the tumour;
     kept: of the molecules of the second copy, those that the tumour and the normal still have; long: bases of a molecule that is
-    read from one end to the other, 0: pairs of reads; old: inherited edits to plant, and on which copy each is, 2 for both"""
+    read from one end to the other, 0: pairs of reads; old: inherited edits to plant, and on which copy each is, 2 for both;
+    damaged: of the C on one strand of a molecule, those read as T"""
     rng = np.random.default_rng(seed)
     ref, where, born, taken = person(rng, size, repeats, het)
     planted = [left_most(ref, e) for e in extra]
@@ -158,6 +160,8 @@ def sample(seed, size=200_000, depth=(40, 40), repeats=100, snvs=0, gaps=0, shar
             parts = [(0, size_)] if long else [(0, min(read, size_)), (max(0, size_ - read), min(read, size_))]
             errors = [(int(p), int(rng.integers(1, 4))) for p in rng.integers(0, size_, rng.poisson(error * size_))]
             out.molecules.append(Molecule(library, at, parts, edits, errors, size_))
+            if damaged[library]:
+                out.molecules[-1].damage = (*("CT" if rng.random() < 0.5 else "GA"), np.flatnonzero(rng.random(size_) < damaged[library]).tolist())
     return out
 
 
@@ -179,6 +183,10 @@ def written(s: Sample, m: Molecule, first: int, n: int, flank: int = 6):
     text.append(ref[at : at + m.size - q])
     pieces.append((q, at, m.size - q))
     text = list("".join(text))
+    if m.damage:
+        was, reads, places = m.damage
+        for p in places:
+            text[p] = reads if text[p] == was else text[p]
     for p, by in m.errors:
         text[p] = "ACGT"["ACGT".index(text[p]) + by - 4]
     last, joined = first + n, []

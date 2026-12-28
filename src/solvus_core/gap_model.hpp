@@ -712,6 +712,9 @@ class Model : public Beforehand {
         int kind;
     };
     Trust trust_;
+    // The shares of new alleles follow those of new single bases, as far as gaps bear that out: else they may be any
+    struct { std::array<double, kShares> told{}, any{}; double met_told = 1, met_any = 1, as_told = .5; } origin_;  // met: chance to see one, on average
+
     CopyMap map_;
     Hints hints_;
     int threads_;
@@ -740,6 +743,10 @@ class Model : public Beforehand {
     }
     void first_laws(std::vector<Site>& site, std::vector<Counts>& counts);
     void shares(const std::vector<Site>& site);
+    void mix_shares() {
+        for (size_t k = 0; k < kShares; ++k) law.share[k] = origin_.as_told * origin_.told[k] + (1 - origin_.as_told) * origin_.any[k];
+    }
+    void whose_shares(const std::vector<Site>& site, const std::vector<Verdict>& verdict);
     void misplaced(const Counts& t);
     void differences(const std::vector<Site>& site, const std::vector<Verdict>& verdict, const std::vector<Planted>& planted, bool full);
     std::vector<Planted> plant(const std::vector<Site>& site, const std::vector<Verdict>& verdict, int n) const;
@@ -757,7 +764,7 @@ class Model : public Beforehand {
             number[static_cast<size_t>(order[i])] = static_cast<int>(i);
         }
         w.text = std::move(text);
-        for (Molecule& m : w.molecule) m.text = static_cast<uint16_t>(number[m.text]);
+        for (Molecule& m : w.molecule) m.text = static_cast<uint32_t>(number[m.text]);
     }
     // Doubtful sites vouch for each other: the more there are the more common new gaps seem, and the surer each is called. So
     // a site counts by how convincing it is
@@ -805,6 +812,7 @@ inline void Model::learn(const std::vector<Window>& windows) {
         if (more) {
             planted = plant(site, verdict, last ? 2000 : 600);
             if (round == kFirst) law.rate = std::max(law.rate, law.prior_rate);
+            whose_shares(site, verdict);
             rates(site, verdict, planted, last ? 400 : 100);
             what_is_alike(site, verdict);
             what_is_mistaken(site, verdict);
@@ -976,9 +984,45 @@ inline void Model::shares(const std::vector<Site>& site) {
         for (int k = 0; k < kShares; ++k) sum += law.share[k] = (found[k] + width[k] / widths) / (seen[k] + seen_share / (all + 1e-2));
         for (double& x : law.share) x /= sum;
     }
+    origin_.met_told = origin_.met_any = 1e-9;
+    for (size_t k = 0; k < kShares; ++k) {
+        origin_.told[k] = law.share[k];
+        origin_.any[k] = width[k] / widths;
+        origin_.met_told += origin_.told[k] * seen[k];
+        origin_.met_any += origin_.any[k] * seen[k];
+    }
+    mix_shares();
     law.prior_rate = std::clamp(hints_.rate / std::max(seen_share, 1e-3), 1e-9, 10.);
     law.rate = law.prior_rate;
     law.leak = hints_.leak;
+}
+
+// Single bases may tell little of the shares of gaps: thousands of them at one share do not make a gap at another one rarer
+// than it is. How many gaps go by them and how many by none, over the chance to see either, with half of one of each known
+// beforehand
+inline void Model::whose_shares(const std::vector<Site>& site, const std::vector<Verdict>& verdict) {
+    struct One {
+        double weight, told, any, old;
+    };
+    std::vector<One> one;
+    for (size_t i = 0; i < site.size(); ++i) {
+        const Verdict& v = verdict[i];
+        if (v.changed < 0 || site[i].lost) continue;
+        const double told = log_under(v.fresh, origin_.told.data()) + std::log(law.rate), any = log_under(v.fresh, origin_.any.data()) + std::log(law.rate), old = as_old(v), most = std::max({told, any, old});
+        one.push_back({site[i].weight, std::exp(told - most), std::exp(any - most), std::exp(old - most)});
+    }
+    for (int it = 0; it < 200; ++it) {
+        double by_told = .5, by_any = .5;
+        for (const One& x : one) {
+            const double a = origin_.as_told * x.told, b = (1 - origin_.as_told) * x.any, y = a + b > 0 ? x.weight * convincing((a + b) / (a + b + x.old)) / (a + b) : 0;
+            by_told += y * a / origin_.met_told;
+            by_any += y * b / origin_.met_any;
+        }
+        const double next = by_told / (by_told + by_any), moved = std::fabs(next - origin_.as_told);
+        origin_.as_told = next;
+        if (moved < 1e-6) break;
+    }
+    mix_shares();
 }
 
 // How often inherited copies differ and by how much, and which kinds of repeats a tumour changes more often than people do
@@ -1204,7 +1248,7 @@ inline std::vector<Model::Planted> Model::plant(const std::vector<Site>& site, c
                     Molecule x = m;
                     x.n = 1;
                     const auto known = std::find(planted.text.begin(), planted.text.end(), t);
-                    x.text = static_cast<uint16_t>(known - planted.text.begin());
+                    x.text = static_cast<uint32_t>(known - planted.text.begin());
                     if (known == planted.text.end()) planted.text.push_back(std::move(t));
                     x.quality = static_cast<uint32_t>(planted.quality.size());
                     planted.quality.insert(planted.quality.end(), q.begin(), q.end());

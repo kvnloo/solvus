@@ -37,12 +37,9 @@ constexpr int kElsewhere = 7;
 constexpr int kQualityLevels = 34;  // three phred units each; two mates that agree add theirs up
 
 struct Molecule {
-    uint16_t text = 0;         // which of the window's strings it shows
-    uint8_t library = 0;       // tumour or normal
-    uint8_t copy = 0;          // of the chromosome: one or two as the phase block numbers them, 0: not known
-    uint8_t reverse = 0, votes = 0, look = 0;  // strand; how clearly its bases name the copy, 0 to 2; one of kLooks
-    uint8_t second = 0;        // the second mate of its pair
-    uint8_t inside = 0;        // whether it starts among bases that stand there twice with a long gap: it may be from either copy
+    uint32_t text = 0;  // which string; a single window can have one distinct string per molecule
+    uint8_t library : 1 = 0, copy : 2 = 0, reverse : 1 = 0, votes : 2 = 0, second : 1 = 0, inside : 1 = 0;
+    uint8_t look = 0;  // one of kLooks
     int n = 1;                 // how many independent molecules are alike, in the same units as site depth
     uint32_t quality = 0;  // where its qualities begin in the window's array: one for each base and one more on either side
 };
@@ -156,10 +153,12 @@ class Blocks {
 struct Worker {  // every thread opens its own files
     Alignments file[2];
     Handle<faidx_t> fasta;
+    BamSequence sequence[2];
     Handle<bam1_t> record = Handle<bam1_t>(bam_init1());
     Worker(const std::string& tumour, const std::string& normal, const std::string& reference, const Alignments* opened)
         : file{Alignments(tumour, reference, opened), Alignments(normal, reference, opened + 1)}, fasta(fai_load(reference.c_str())) {
         if (!fasta) throw std::runtime_error("cannot open reference " + reference);
+        for (int i = 0; i < 2; ++i) sequence[i] = BamSequence(file[i].header.get(), fasta.get());
     }
 };
 
@@ -325,11 +324,11 @@ class Tile {
         L.unplaced.assign(static_cast<size_t>(width_) + 1, 0);
         const int tid = bam_name2id(file.header.get(), chrom_.c_str());
         if (tid < 0) return;
-        Handle<hts_itr_t> it(sam_itr_queryi(file.index.get(), tid, ref_.start, ref_.end()));
+        IndexedRecords it(sam_itr_queryi(file.index.get(), tid, ref_.start, ref_.end()));
         if (!it) return;
         bam1_t* b = w.record.get();
         int r;
-        while ((r = sam_itr_next(file.file.get(), it.get(), b)) >= 0) {
+        while ((r = it.next(file.file.get(), b)) >= 0) {
             const uint16_t flag = b->core.flag;
             if (flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP | BAM_FSUPPLEMENTARY)) continue;
             if (next_asked(b->core.pos - kMargin) >= bam_endpos(b) + kMargin) continue;  // reads between the intervals tell nothing
@@ -338,7 +337,8 @@ class Tile {
                 --L.unplaced[static_cast<size_t>(std::clamp<int64_t>(bam_endpos(b) - ref_.start, 0, width_))];
                 continue;
             }
-            if (b->core.l_qseq <= 0 || *bam_get_qual(b) == 0xff) continue;  // without qualities a read does not say how sure it is
+            if (b->core.l_qseq <= 0) continue;
+            w.sequence[l].decode(b);
             Read q{};
             q.cigar = static_cast<uint32_t>(L.cigar.size());
             int p = static_cast<int>(b->core.pos - ref_.start), at = 0, first = -1;  // position in the tile and in the read; first base that is kept
@@ -378,7 +378,9 @@ class Tile {
                 const int8_t c = noise::kNibble[bam_seqi(s, first + i)];
                 to[i] = c < 0 ? 4 : static_cast<uint8_t>(c);
             }
-            for (int i = 0; i < q.length; ++i) to[i] = static_cast<uint8_t>(to[i] | std::min<uint8_t>(y[i], 60) >> 1 << 3);
+            // a read without qualities does not say how sure it is: it counts as in the calls of single bases
+            const bool missing = *bam_get_qual(b) == 0xff;
+            for (int i = 0; i < q.length; ++i) to[i] = static_cast<uint8_t>(to[i] | (missing ? noise::kNoQuality : std::min<uint8_t>(y[i], 60)) >> 1 << 3);
             L.read.push_back(q);
         }
         if (r < -1) throw std::runtime_error("cannot read alignments of " + chrom_);
@@ -1688,12 +1690,12 @@ class Tile {
             if (t != ref) order.push_back({-static_cast<int>(v.size()), &t});
         std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (const auto& [k, t] : order) {
-            for (size_t i : who[*t]) w.molecule[i].text = static_cast<uint16_t>(w.text.size());
+            for (size_t i : who[*t]) w.molecule[i].text = static_cast<uint32_t>(w.text.size());
             w.text.push_back(*t);
         }
         std::erase_if(w.molecule, [](const Molecule& m) { return !m.n; });
         put_together(w);
-        return w.text.size() < 65535;
+        return true;
     }
 
     // Aligners rather change some bases at the end of a read than open a gap there. So a read that ends soon behind the place

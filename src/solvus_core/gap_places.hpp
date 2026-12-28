@@ -98,8 +98,9 @@ class Trust {
 constexpr int kAlleles = 24;  // strings of a window that are looked at as alleles
 
 struct Group {  // molecules that tell the same
-    uint16_t text = 0;
-    uint8_t library = 0, copy = 0, reverse = 0, votes = 0, kin = 0, inside = 0;
+    uint32_t text = 0;
+    uint8_t library : 1 = 0, copy : 2 = 0, reverse : 1 = 0, votes : 2 = 0, inside : 1 = 0;
+    uint8_t kin = 0;
     float n = 0;
 };
 struct Shares {  // the tumour's share of the first copy: at most two values and the logarithm of their chance
@@ -166,7 +167,7 @@ class Preparer {
         std::vector<uint8_t> tier(w.molecule.size() * s.tiers, 0);
         for (size_t i = 0; i < w.molecule.size(); ++i) {
             const Molecule& m = w.molecule[i];
-            one[i].g = {static_cast<uint16_t>(s.left_of[m.text]), m.library, m.copy, m.reverse, m.votes, static_cast<uint8_t>(kin_of(m.look)), m.inside, static_cast<float>(m.n)};
+            one[i].g = {static_cast<uint32_t>(s.left_of[m.text]), m.library, m.copy, m.reverse, m.votes, m.inside, static_cast<uint8_t>(kin_of(m.look)), static_cast<float>(m.n)};
             one[i].number = static_cast<uint32_t>(i);
             for (size_t a = 0; a < s.allele.size(); ++a) {
                 uint8_t* t = &tier[i * s.tiers + s.tier_at[a]];
